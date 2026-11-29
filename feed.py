@@ -233,7 +233,6 @@ class RestFeed:
         except Exception as e:
             log.warning(f"回退快照失败: {e}")
             return {}
-        now_ts = time.time()
         out = {}
         for sym, q in (raw or {}).items():
             if not q:
@@ -247,7 +246,7 @@ class RestFeed:
                 "low": q.get("low"),
                 "volume": q.get("volume") or 0,
                 "amount": q.get("amount"),
-                "timestamp": now_ts,
+                "timestamp": q.get("timestamp"),
                 "name": q.get("name"),
                 # 回退源 market.fetch_quotes 输出 change_pct 已是百分数, 直接透传
                 "change_pct": _to_float(q.get("change_pct")),
@@ -433,7 +432,7 @@ def _row_to_quote(row):
     }
 
 
-def _df_to_samples(df):
+def _df_to_samples(df, *, include_ohlc=False):
     if df is None or getattr(df, "empty", True):
         return []
     time_col = "trade_time" if "trade_time" in df.columns else (
@@ -454,7 +453,13 @@ def _df_to_samples(df):
             ts = _parse_ts(raw)
         if ts is None:
             continue
-        samples.append({"ts": ts, "price": price, "volume": cum_vol})
+        sample = {"ts": ts, "price": price, "volume": cum_vol}
+        if include_ohlc:
+            for field in ("open", "high", "low"):
+                value = _to_float(row.get(field))
+                if value is not None and value > 0:
+                    sample[field] = value
+        samples.append(sample)
     return samples
 
 

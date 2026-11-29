@@ -29,6 +29,10 @@
 
   function clamp(v, lo, hi) { return Math.min(Math.max(v, lo), hi); }
 
+  function shanghaiDay(nowMs) {
+    return new Date((nowMs == null ? Date.now() : nowMs) + 8 * 3600000).toISOString().slice(0, 10);
+  }
+
   function num(v) {
     if (v == null || v === '') return null;
     var n = Number(v);
@@ -375,6 +379,7 @@
 
   global.VisualMarketClock = {
     MarketClock: MarketClock,
+    shanghaiDay: shanghaiDay,
     localSessionFallback: localSessionFallback,
     countdownText: countdownText,
     safetyMs: safetyMs,

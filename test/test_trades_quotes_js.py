@@ -335,10 +335,11 @@ console.log(JSON.stringify(results));
         self.assertTrue(data["warn"]["warn"], "止盈/保本顺序不合法仍要高亮")
 
     def test_chandelier_risk_cell(self):
-        from datetime import datetime
-        d = datetime.now().strftime("%Y-%m-%d")
+        d = "2026-11-18"
         script = """
 const results = {};
+const VisualMarketClock = { shanghaiDay: () => '2026-11-18' };
+%(today_iso)s
 const VisualLive = { price: v => (v == null ? '—' : String(v)) };
 function escHtml(s) { return String(s || ''); }
 %(fmt_price)s
@@ -358,6 +359,7 @@ results.closed = formatRiskPrices({
 console.log(JSON.stringify(results));
 """ % {
             "today": d,
+            "today_iso": _extract_fn(self.trades, "todayISO"),
             "risk_set_status": _extract_fn(self.trades, "riskSetStatus"),
             "fmt_price": _extract_fn(self.trades, "fmtPrice"),
             "fmt_gap": _extract_fn(self.trades, "fmtGapPct"),

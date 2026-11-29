@@ -2244,9 +2244,7 @@ function pickOpenPosition(trades) {
 /** 持仓风控价: 取「有风控价的最新一笔持仓」—— 与监控页 list_monitored_positions 同一
  *  取数口径。多笔持仓只用一笔, 不跨交易把不同仓位的价位拼成三条线。无则返回 null。 */
 function localDay() {
-  const d = new Date();
-  const p = n => String(n).padStart(2, '0');
-  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  return VisualMarketClock.shanghaiDay();
 }
 
 function pickOpenRiskPrices(trades) {
@@ -2255,13 +2253,13 @@ function pickOpenRiskPrices(trades) {
       || (r.exit_mode === 'chandelier' && Number(r.atr_n) > 0));
   if (!t) { STATE.riskItems = null; return null; }
   if (t.exit_mode === 'chandelier' && Number(t.atr_n) > 0) {
-    const fresh = t.ch_asof === localDay();
-    const stop = fresh && t.ch_stop != null ? Number(t.ch_stop) : Number(t.stop_loss);
-    const items = [{ key: 'stop_loss', label: (fresh && t.ch_armed) ? '保本止损' : '盘中止损', colorKey: 'riskSl' }];
+    const snapshot = t.ch_asof && t.ch_asof <= localDay();
+    const stop = snapshot && t.ch_stop != null ? Number(t.ch_stop) : Number(t.stop_loss);
+    const items = [{ key: 'stop_loss', label: (snapshot && t.ch_armed) ? '保本止损' : '盘中止损', colorKey: 'riskSl' }];
     const out = {};
     if (Number.isFinite(stop) && stop > 0) out.stop_loss = stop;
-    const close = fresh ? Number(t.ch_close) : NaN;
-    const binding = fresh && (t.ch_reason === '吊灯回撤' || t.ch_reason === '20日新低')
+    const close = snapshot ? Number(t.ch_close) : NaN;
+    const binding = snapshot && (t.ch_reason === '吊灯回撤' || t.ch_reason === '20日新低')
       && Number.isFinite(close) && close > stop;
     if (binding) {
       out.close_line = close;
@@ -2301,7 +2299,8 @@ function holdingTip(pos) {
       const v = risk[it.key];
       if (v != null) parts.push(it.label + ' ' + fmtPrice3(v));
     });
-    if (pos.ch_held != null) parts.push('持有 ' + pos.ch_held + ' 日');
+    if (pos.ch_asof === localDay() && pos.ch_held != null) parts.push('持有 ' + pos.ch_held + ' 日');
+    if (pos.ch_asof && pos.ch_asof < localDay()) parts.push('沿用 ' + pos.ch_asof);
   } else RISK_ITEMS.forEach(it => {
     const v = Number(pos[it.key]);
     if (pos[it.key] != null && Number.isFinite(v) && v > 0) parts.push(it.label + ' ' + fmtPrice3(v));
@@ -2336,13 +2335,30 @@ function setTrades(list) {
 /** 风控线的 markLine data 项 (只取填了值的档位): 与现价线同款虚线+标签, 独立配色
  *  并带上名称; 标签挂在线下方 (insideStartBottom) 避让现价签, 实际位置由签位槽给定。
  *  价格不在当前可见区间时 ECharts 本就不渲染该线 (markLine 也不参与主轴范围计算)。 */
-function buildRiskLineItems() {
+function chartRiskScale(bars, quote) {
+  const data = STATE.klineData;
+  if (STATE.period === 'intraday' || data?.meta?.adjust !== 'hfq') return 1;
+  if (data.symbol !== STATE.symbol) return null;
+  quote = quote || marketStore.quotes[STATE.symbol] || data.quote;
+  const day = chartQuoteDay(quote);
+  const daily = STATE.period === '1d' ? (bars || data.klines)?.at(-1) : STATE._riskDaily?.bar;
+  if (!day || daily?.date !== day || (STATE.period !== '1d' && STATE._riskDaily?.symbol !== STATE.symbol)) return null;
+  // 同日开盘价在盘中不再变化。末价/末根收盘价可能来自不同采样时刻。
+  if (daily.open > 0 && quote.open > 0) return daily.open / quote.open;
+  if (quote.quote_status === 'close_confirmed' && quote.last_price > 0 && daily.close > 0
+      && daily.volume > 0 && daily.volume === quote.volume) return daily.close / quote.last_price;
+  return null;
+}
+
+function buildRiskLineItems(bars, quote) {
   const risk = STATE.risk;
   if (!riskOn() || !risk) return [];
+  const scale = chartRiskScale(bars, quote);
+  if (!scale) return [];
   const items = (STATE.riskItems && STATE.riskItems.length) ? STATE.riskItems : RISK_ITEMS;
   return items.filter(it => risk[it.key] != null).map(it => {
     const price = risk[it.key];
-    return priceLineItem(price, C()[it.colorKey], it.label + ' ' + fmtPrice3(price),
+    return priceLineItem(price * scale, C()[it.colorKey], it.label + ' ' + fmtPrice3(price),
       'insideStartBottom', it.key, C().riskFg);
   });
 }
@@ -2351,7 +2367,7 @@ function buildRiskLineItems() {
  *  (现价线放最后, 画在风控线之上); 无持仓时与改动前一致, 只画现价线。
  *  全量建图与增量 setOption 都走它, 保证 data 项顺序与 index 一致。 */
 function buildKlineMarkLines(bars, quote) {
-  const risk = buildRiskLineItems();
+  const risk = buildRiskLineItems(bars, quote);
   const last = buildLastPriceLine(bars, quote);
   if (!risk.length) return last;
   const data = risk.slice();
@@ -2474,10 +2490,11 @@ function layoutPriceTagSlots(bars, quote) {
   // 面板栏「风控线」关掉时不出线, 也就不该占位 —— 否则画线层的框签会被看不见的签推开。
   const riskPriority = { stop_loss: 1, breakeven: 2, take_profit: 3, close_line: 2 };
   const riskItems = (STATE.riskItems && STATE.riskItems.length) ? STATE.riskItems : RISK_ITEMS;
-  if (riskOn()) riskItems.forEach(it => {
+  const scale = riskOn() && STATE.risk ? chartRiskScale(src, quote) : null;
+  if (scale) riskItems.forEach(it => {
     const price = STATE.risk ? STATE.risk[it.key] : null;
     if (price == null) return;
-    const lineY = c.yOf(price);
+    const lineY = c.yOf(price * scale);
     if (lineY < c.top || lineY > c.bottom) return;
     items.push({ key: it.key, y: lineY + TAG_HUG, lineY, price, priority: riskPriority[it.key] || 4 });
   });
@@ -3137,6 +3154,40 @@ async function loadTrades(symbol, force = false) {
   finally {
     if (STATE._tradesPending?.seq === seq) STATE._tradesPending = null;
   }
+}
+
+/** 长开图表跨过早盘计算时刻后，从本地交易库取回新的吊灯快照。 */
+function refreshChandelierSnapshot() {
+  if (document.hidden || STATE.symbol !== STATE._marketLoadedSymbol || !STATE.trades
+      || marketClock.state.isTradingDay === false || Date.now() - (STATE._lastChRefresh || 0) < 60000) return;
+  const today = localDay();
+  if (!STATE.trades.some(t => t.status === 'open' && t.exit_mode === 'chandelier'
+      && t.atr_n > 0 && (t.ch_asof !== today || !t.ch_basis_verified))) return;
+  STATE._lastChRefresh = Date.now();
+  loadTrades(STATE.symbol);
+}
+
+// 后复权周/月 K 的开盘是整周/整月开盘，须取同标的当日日 K 来换算风控线。
+async function refreshRiskDailyAnchor() {
+  const { symbol, period, klineData } = STATE;
+  if (document.hidden || !STATE.risk || !['1w', '1M'].includes(period)
+      || klineData?.symbol !== symbol || klineData.meta?.adjust !== 'hfq') return;
+  const day = chartQuoteDay(marketStore.quotes[symbol] || klineData.quote);
+  if (!day || (STATE._riskDaily?.symbol === symbol && STATE._riskDaily.bar?.date === day)) return;
+  const previous = STATE._riskDailyRequest;
+  if (previous?.symbol === symbol && previous.day === day && Date.now() - previous.at < 60000) return;
+  const request = { symbol, day, at: Date.now() };
+  STATE._riskDailyRequest = request;
+  try {
+    const resp = await fetch('/api/kline/tail?period=1d&adjust=hfq&n=1&symbol=' + encodeURIComponent(symbol));
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const bar = data.bars?.at(-1);
+    if (STATE._riskDailyRequest !== request || STATE.symbol !== symbol || data.symbol !== symbol
+        || data.meta?.adjust !== 'hfq' || bar?.date !== day) return;
+    STATE._riskDaily = { symbol, bar };
+    if (STATE.klineData?.symbol === symbol && ['1w', '1M'].includes(STATE.period)) updateChart(false);
+  } catch (_) { /* 后复权风控线待同日日 K 到达后再绘制 */ }
 }
 
 // ── 筹码分布: 日/周/月K 股票; 日线口径, 盘中约 60s 重算一次 ──
@@ -10575,6 +10626,8 @@ document.addEventListener('DOMContentLoaded', () => {
   setInterval(() => {
     // 已平仓统计按自己的 TTL 刷新，收盘后仍可能录入交易。
     maybeRefreshHalfKelly();
+    refreshChandelierSnapshot();
+    refreshRiskDailyAnchor();
     if (!canAutoRefresh()) {
       refreshHeldQuote();
       refreshClosedDailyBar();

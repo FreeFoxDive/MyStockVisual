@@ -93,6 +93,9 @@ class MonitorReliabilityTest(unittest.TestCase):
         with mock.patch.object(monitor.feed_mod, "RestFeed", lambda *a, **k: _FakeFeed()), \
              mock.patch.object(monitor.market_hours, "in_session", lambda now: True), \
              mock.patch.object(monitor.market_hours, "now", lambda: datetime(2026, 9, 11, 10, 0, 0)), \
+             mock.patch.object(monitor, "check_chandelier_morning"), \
+             mock.patch.object(monitor, "catch_up_chandelier"), \
+             mock.patch.object(monitor, "check_chandelier_final"), \
              mock.patch.object(monitor, "_check_hold_expire", lambda **k: None), \
              mock.patch.object(monitor.trades, "list_monitored_positions",
                                side_effect=RuntimeError("boom")), \

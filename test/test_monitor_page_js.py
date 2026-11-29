@@ -31,7 +31,7 @@ EXPECTED_ALERT_TYPES = {
     "sl_breached", "tp_reached", "breakeven_hit", "be_broken", "limit_up_sealed",
     "hold_exit_am", "hold_exit_pm", "accel_down", "accel_up",
     "trendline_break", "trendline_break_up", "price_alert", "risk_missing",
-    "ch_stop", "ch_close_1449", "ch_close_1454",
+    "ch_stop", "ch_pending", "ch_close_1449", "ch_close_1454", "ch_close_final", "ch_close_clear",
 }
 # 选股任务的通知类型 (写库在 api/screener.py, 与持仓告警同一张 monitor_alerts 表)
 SCREENER_ALERT_TYPES = {"screener_start", "screener_progress", "screener_done",
@@ -363,12 +363,31 @@ class CondTextBehaviorTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端行为测试")
 class ChandelierBadgesTest(unittest.TestCase):
+    def test_stale_protection_survives_shanghai_day_change(self):
+        src = MONITOR_HTML.read_text(encoding="utf-8")
+        clock = _VISUAL_DIR / "static" / "js" / "market-clock.js"
+        script = _extract_fn(src, "localDay") + _extract_fn(src, "condBadges") + """
+require(process.argv[1]);
+process.env.TZ = 'America/New_York';
+Date.now = () => Date.parse('2026-11-18T01:40:00Z');
+const fmt=String, escAttr=String, assert=require('node:assert/strict');
+assert.equal(localDay(),'2026-11-18');
+const base={exit_mode:'chandelier',atr_n:.5,stop_loss:9.25,ch_stop:10.3,
+  ch_armed:1,ch_close:10.6,ch_held:4,ch_expire:1};
+const today=condBadges({...base,ch_asof:'2026-11-18'},10.5);
+assert.ok(today.includes('保本开') && today.includes('持有4日'));
+const stale=condBadges({...base,ch_asof:'2026-11-17'},10.5);
+assert.ok(stale.includes('保本开') && stale.includes('10.3') && stale.includes('10.6'));
+assert.ok(!stale.includes('持有4日') && !stale.includes('badge expired'));
+"""
+        subprocess.run(["node", "-e", script, str(clock)], capture_output=True, check=True)
+
     def test_chandelier_badges_replace_old_tp_be(self):
         src = MONITOR_HTML.read_text(encoding="utf-8")
-        from datetime import datetime
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = "2026-11-18"
         script = (
             "function fmt(v) { return v == null ? '—' : Number(v).toFixed(2); }\n"
+            + "const VisualMarketClock = { shanghaiDay: () => '2026-11-18' };\n"
             + "function escAttr(s) { return String(s || ''); }\n"
             + _extract_fn(src, "localDay") + "\n"
             + _extract_fn(src, "condBadges") + "\n"

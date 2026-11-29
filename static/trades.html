@@ -1193,22 +1193,21 @@ function fmtGapPct(level, last) {
 
 function formatRiskPrices(t, curPrice) {
   if (t && t.exit_mode === 'chandelier' && Number(t.atr_n) > 0) {
+    const scale = Number(t.ch_entry_scale) || 1;
     const rows = [
-      ['N', t.atr_n],
-      ['初始止损', t.stop_loss],
-      ['保本价', t.breakeven],
+      ['N', t.atr_n * scale],
+      ['初始止损', t.stop_loss * scale],
+      ['保本价', t.breakeven * scale],
     ];
     const html = rows.map(([label, val]) =>
       `<span class="k">${label}</span>${fmtPrice(val)}`).join('<br>');
-    const line = (t.status === 'open' && t.ch_close != null && t.ch_asof)
-      ? (() => {
-          const d = new Date();
-          const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-          if (t.ch_asof !== today) return '';
-          return `<br><span class="k">收盘线</span>${fmtPrice(t.ch_close)}`
-            + (t.ch_reason ? ` ${escHtml(t.ch_reason)}` : '');
-        })()
-      : '';
+    const today = todayISO();
+    let line = '';
+    if (t.status === 'open' && t.ch_asof && t.ch_asof <= today && t.ch_close > 0) {
+      line = `<br><span class="k">收盘线</span>${fmtPrice(t.ch_close)}`
+        + (t.ch_reason ? ` ${escHtml(t.ch_reason)}` : '')
+        + (t.ch_asof < today ? `（沿用 ${escHtml(t.ch_asof)}）` : '');
+    }
     return { html: html + line, warn: riskSetStatus(t) !== 'ok' };
   }
   const status = riskSetStatus(t);
@@ -1251,9 +1250,16 @@ function selectedTradeModel() {
   return state.models.find(m => String(m.id) === String(id)) || null;
 }
 
+function legacyModelTrade() {
+  const trade = state.trades.find(t => t.id === state.editingId);
+  const model = selectedTradeModel();
+  return model && model.exit_mode === 'chandelier' && trade?.model_id === model.id
+    && trade.atr_n == null ? trade : null;
+}
+
 function isChandelierTrade() {
   const m = selectedTradeModel();
-  return !!(m && m.exit_mode === 'chandelier');
+  return !!(m && m.exit_mode === 'chandelier' && legacyModelTrade()?.type !== 'batch');
 }
 
 function chandelierGem(symbol) {
@@ -1262,6 +1268,14 @@ function chandelierGem(symbol) {
 }
 
 function onTradeModelChange() {
+  const original = state.trades.find(t => t.id === state.editingId);
+  if (original?.exit_mode === 'chandelier' && original.atr_n > 0 && !isChandelierTrade()) {
+    const risk = collectRiskPrices();
+    if (!risk.take_profit && +risk.stop_loss === original.stop_loss && +risk.breakeven === original.breakeven) {
+      document.getElementById('t-stop-loss').value = '';
+      document.getElementById('t-breakeven').value = '';
+    }
+  }
   refreshChandelierPreview();
 }
 
@@ -1274,7 +1288,7 @@ function refreshChandelierPreview() {
   if (ch) ch.style.display = on ? '' : 'none';
   if (legend) {
     legend.textContent = on
-      ? '吊灯（填 N，初始止损和保本价自动算出）'
+      ? (legacyModelTrade() ? '原持仓沿用原风控，填写 N 可启用吊灯' : '吊灯（填 N，初始止损和保本价自动算出）')
       : '风控价格（可选，须三个都填或都空）';
   }
   if (!on) return;
@@ -2157,10 +2171,7 @@ function notifyTradeChange() {
 
 // ═══════════════ 录入/编辑弹窗 ═══════════════
 function todayISO() {
-  const d = new Date();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${d.getFullYear()}-${m}-${day}`;
+  return VisualMarketClock.shanghaiDay();
 }
 
 function setTradeDateMaxs() {
@@ -2582,8 +2593,8 @@ async function saveTrade() {
     const riskErr = validateRiskPrices(risk);
     if (riskErr) { err(riskErr); return; }
   } else {
-    const n = parseFloat(document.getElementById('t-atr-n').value);
-    if (!(n > 0)) { err('请填写 N'); return; }
+    const n = document.getElementById('t-atr-n').value.trim();
+    if (!(Number(n) > 0) && !(n === '' && legacyModelTrade()?.type === 'simple')) { err('请填写 N'); return; }
     const entryPx = parseFloat(document.getElementById('t-entry-price').value);
     if (!(entryPx > 0)) { err('请填写买入价'); return; }
   }
@@ -2621,7 +2632,7 @@ async function saveTrade() {
       entry_reason: entryReason,
       entry_note: document.getElementById('t-entry-note').value.trim(),
       model_id: modelId ? parseInt(modelId, 10) : null,
-      ...(chandelier ? { atr_n: parseFloat(document.getElementById('t-atr-n').value) } : risk),
+      ...(chandelier ? { atr_n: document.getElementById('t-atr-n').value.trim() || null } : risk),
     };
     if (status === 'closed') {
       body.exit_price = parseFloat(document.getElementById('t-exit-price').value);

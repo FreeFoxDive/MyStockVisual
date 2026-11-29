@@ -55,19 +55,20 @@ COOLDOWN_ACCEL_SEC = 30 * 60
 DAILY_ONCE = frozenset({
     "breakeven_hit", "be_broken", "sl_breached", "tp_reached", "limit_up_sealed",
     "hold_exit_am", "hold_exit_pm", "risk_missing",
-    "ch_stop", "ch_close_1449", "ch_close_1454",
+    "ch_stop", "ch_pending", "ch_close_1449", "ch_close_1454",
 })
 ACCEL_TYPES = frozenset({"accel_down", "accel_up"})
 HOLD_EXIT_TYPES = frozenset({"hold_exit_am", "hold_exit_pm"})
 # 去重键带 trade_id 的类型: 同一标的的多笔持仓各自提醒, 互不遮挡
 PER_TRADE_TYPES = HOLD_EXIT_TYPES | {
-    "risk_missing", "ch_stop", "ch_close_1449", "ch_close_1454",
+    "risk_missing", "ch_stop", "ch_pending", "ch_close_1449", "ch_close_1454",
 }
 CH_MORNING_START = (9, 0)
 CH_MORNING_END = (9, 15)
 # 每个窗口两分钟，躲开一轮 60 秒的行情退避。当天每个窗口只提醒一次。
 CH_CLOSE_SLOTS = ((14, 49, "ch_close_1449"), (14, 54, "ch_close_1454"))
 CH_CATCHUP_RETRY_SEC = 300
+CH_QUOTE_MAX_AGE = 120        # 尾盘预警窗口长度；跨窗口的旧报价不能触发本窗口提醒
 HOLD_EXIT_AM = (10, 0)         # 到期日上午提醒
 HOLD_EXIT_AM_END = (11, 30)
 HOLD_EXIT_PM = (14, 0)         # 到期日下午提醒
@@ -137,13 +138,15 @@ def _set_status(**kwargs):
 # ── 价格序列 ──
 def append_sample(symbol, ts, price, volume):
     """timestamp 没前进则跳过, 避免重复采样点。"""
-    if price is None or price <= 0 or ts is None:
+    price = _positive_number(price)
+    ts = _positive_number(ts)
+    if price is None or ts is None:
         return False
     buf = _buffers.setdefault(symbol, deque())
     if buf and ts <= buf[-1]["ts"]:
         return False
-    buf.append({"ts": float(ts), "price": float(price), "volume": int(volume or 0)})
-    cutoff = float(ts) - BUFFER_SECONDS
+    buf.append({"ts": ts, "price": price, "volume": int(_positive_number(volume) or 0)})
+    cutoff = ts - BUFFER_SECONDS
     while buf and buf[0]["ts"] < cutoff:
         buf.popleft()
     return True
@@ -314,41 +317,173 @@ def chandelier_position(position) -> bool:
 
 
 def _chandelier_today(position, today):
-    """当日快照里的盘中止损 / 保本开关 / 收盘线。还没跑早盘时退回初始止损。"""
+    """早盘补算期间沿用最近一次保护线，持有日到期只取当天结果。"""
     fresh = position.get("ch_asof") == today
-    if fresh and position.get("ch_stop"):
+    usable = position.get("ch_asof") and position["ch_asof"] <= today
+    if usable and position.get("ch_stop"):
         stop = float(position["ch_stop"])
         armed = bool(position.get("ch_armed"))
     else:
         stop = position.get("stop_loss")
         stop = float(stop) if stop else None
         armed = False
-    close = float(position["ch_close"]) if fresh and position.get("ch_close") else None
-    reason = position.get("ch_reason") if fresh else None
+    close = float(position["ch_close"]) if usable and position.get("ch_close") else None
+    reason = position.get("ch_reason") if usable else None
     expire = bool(position.get("ch_expire")) if fresh else False
     return stop, armed, close, reason, expire
 
 
-def _evaluate_chandelier_stop(position, metrics, now_dt):
-    """盘中只盯盘中止损。跌破或开盘跳空跌破，当天一条「卖出」。"""
-    p = metrics.get("price")
-    if p is None:
-        return []
+_ch_raw_closes = {}
+_ch_raw_close_day = None
+
+
+def _closed_raw_price(symbol, previous, today):
+    """早盘快照缺失时核对昨日实际收盘。仅此回退路径需要取数，失败按补算间隔重试。"""
+    import market
+
+    global _ch_raw_close_day
+    if _ch_raw_close_day != today:
+        _ch_raw_closes.clear()
+        _ch_raw_close_day = today
+    key = symbol, previous
+    cached, retry = _ch_raw_closes.get(key, (None, 0))
+    if cached or time.monotonic() < retry:
+        return cached
+    try:
+        bar = market.get_daily_bars(symbol, [previous]).get(previous) or {}
+        close = _positive_number(bar.get("close")) if bar.get("date") == previous else None
+    except Exception as exc:
+        log.warning("吊灯缺少可核对的昨日收盘 %s %s: %s", symbol, previous, exc)
+        close = None
+    _ch_raw_closes[key] = close, time.monotonic() + CH_CATCHUP_RETRY_SEC
+    return close
+
+
+def align_chandelier_quote(position, quote, today, persist=True):
+    """用今日行情的除权昨收校准盘前历史价格口径。交易所昨收与历史末收须为同一日。"""
+    asof = position.get("ch_asof")
+    if position.get("entry_date", "") >= today or position.get("ch_pending"):
+        return position
+    prev_close = _positive_number(quote.get("prev_close"))
+    if asof != today:
+        # 补算失败并不撤回保本。只在两日价格单位能核实时沿用旧线；
+        # 不把暂用的线写成当天完整快照，以便行情恢复后重算真正的今日线。
+        previous = market_hours.last_trading_day(datetime.fromisoformat(today) - timedelta(days=1))
+        previous = previous.date().isoformat() if previous else None
+        if not prev_close or not previous:
+            return None
+        if asof:
+            if asof != previous or not position.get("ch_basis_verified"):
+                return None
+        elif position.get("entry_date") != previous:
+            return None
+        raw_close = _closed_raw_price(position["symbol"], previous, today)
+        if not raw_close:
+            return None
+        ratio = prev_close / raw_close
+        return {**position, **{key: position[key] * ratio for key in ("ch_stop", "ch_close", "stop_loss")
+                               if position.get(key) is not None}}
+    if position.get("ch_basis_verified"):
+        return position
+    reference = _positive_number(position.get("ch_reference_close"))
+    if not (reference and prev_close):
+        # 盘后调用方可用双口径日 K 重建。盘中等待带昨收的快照。
+        return None
+    ratio = prev_close / reference
+    levels = {
+        "stop": position["ch_stop"] * ratio,
+        "armed": bool(position.get("ch_armed")),
+        "close": position["ch_close"] * ratio,
+        "reason": position["ch_reason"], "held": position["ch_held"],
+        "expire": bool(position.get("ch_expire")),
+        "reference_close": prev_close, "basis_verified": True,
+        "entry_scale": position["ch_entry_scale"] * ratio,
+    }
+    if persist and not trades.save_chandelier_snapshot(position["id"], today, levels, expected=position):
+        return None
+    return {**position, **{f"ch_{key}": value for key, value in levels.items()}}
+
+
+def _positive_number(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def chandelier_quote_metrics(q, now_dt):
+    """只用本轮有成交的交易所快照；盘中止损不依赖采样缓存。"""
+    price = _positive_number(q.get("last_price"))
+    ts = _positive_number(q.get("timestamp"))
+    if not price or not ts or not _positive_number(q.get("volume")):
+        return None
+    now_ts = now_dt.replace(tzinfo=_CST).timestamp()
+    if not 0 <= now_ts - ts <= CH_QUOTE_MAX_AGE:
+        return None
+    return {
+        "price": price,
+        "open": _positive_number(q.get("open")),
+        "high": _positive_number(q.get("high")),
+        "low": _positive_number(q.get("low")),
+        "prev_close": _positive_number(q.get("prev_close")),
+    }
+
+
+def chandelier_locked(metrics, limits=None, symbol=""):
+    """当天高、低、现价均在跌停价则封板。缺官方限价时与海龟日线回放口径一致。"""
+    down = _positive_number((limits or {}).get("limit_down"))
+    if down is None:
+        import chandelier
+
+        prev = _positive_number(metrics.get("prev_close"))
+        if prev is None:
+            return False
+        down = round(prev * (0.80 if chandelier.gem_board(symbol) else 0.90), 2)
+    price = _positive_number(metrics.get("price"))
+    if price is None or abs(price - down) >= EPS_PRICE:
+        return False
+    # 行情源缺高低价时，跌停价上已有的最新成交不足以证明开板。
+    return all(abs((_positive_number(metrics.get(k)) or price) - down) < EPS_PRICE
+               for k in ("open", "high", "low"))
+
+
+def _evaluate_chandelier_stop(position, metrics, now_dt, limits=None, *, price_label="现价"):
+    """T+1 起按日内最低价判硬止损。一字跌停先记原因，开板再提醒。"""
+    p = _positive_number(metrics.get("price"))
     today = now_dt.strftime("%Y-%m-%d")
+    if p is None or (position.get("entry_date") or "")[:10] >= today:
+        return []
+    if "volume" in metrics and not _positive_number(metrics["volume"]):
+        return []
+    pending = position.get("ch_pending")
+    if pending:
+        if (position.get("ch_pending_day") or "") > today:
+            return []
+        if chandelier_locked(metrics, limits, position["symbol"]):
+            return []
+        return [{"alert_type": "ch_stop", "price": p,
+                 "detail": f"开板可卖 {pending} {price_label}{p:.2f}"}]
     stop, armed, _close, _reason, _expire = _chandelier_today(position, today)
     if not stop or stop <= 0:
         return []
-    opened = metrics.get("open")
-    same_day = (position.get("entry_date") or "")[:10] >= today
-    through = p <= stop or (not same_day and opened is not None and opened <= stop)
-    if not through:
+    opened = _positive_number(metrics.get("open"))
+    low = _positive_number(metrics.get("low"))
+    if min(p, opened or p, low or p) > stop:
         return []
-    kind = "保本止损" if armed else "初始止损"
-    gap = " 跳空" if (not same_day and opened is not None and opened <= stop and p > stop) else ""
+    reason = f"{'保本止损' if armed else '初始止损'}{stop:.2f}"
+    if chandelier_locked(metrics, limits, position["symbol"]):
+        return [{"alert_type": "ch_pending", "price": p, "pending_reason": reason,
+                 "detail": f"跌停封板，待开板卖出 {reason} {price_label}{p:.2f}"}]
+    trigger = ""
+    if opened and opened <= stop:
+        trigger = f" 跳空开盘{opened:.2f}"
+    elif low and p > stop:
+        trigger = f" 盘中最低{low:.2f}"
     return [{
         "alert_type": "ch_stop",
         "price": p,
-        "detail": f"卖出 {kind}{stop:.2f} 现价{p:.2f}{gap}",
+        "detail": f"卖出 {reason}{trigger} {price_label}{p:.2f}",
     }]
 
 
@@ -362,31 +497,118 @@ def chandelier_close_slot(now_dt):
     return None
 
 
-def evaluate_chandelier_close(position, price, now_dt):
-    """收盘线高于盘中止损且现价跌破，或今天满 15 个有量交易日。"""
-    slot = chandelier_close_slot(now_dt)
-    if not slot or not chandelier_position(position) or price is None:
-        return []
-    today = now_dt.strftime("%Y-%m-%d")
-    # 买入当日不出收盘线。回放从次日才开始用这条线。
-    if (position.get("entry_date") or "")[:10] >= today:
-        return []
+def _chandelier_close_reason(position, price, today):
+    """海龟顺序：收盘严格跌破当日的线优先，其次有量持仓日到期。"""
+    if not chandelier_position(position) or (position.get("entry_date") or "")[:10] >= today:
+        return None
     stop, _armed, close, reason, expire = _chandelier_today(position, today)
-    if not stop:
+    if close is not None and stop is not None and close > stop and price < close:
+        return f"{reason}{close:.2f}"
+    if expire:
+        return f"持有{position['ch_held']}日到期"
+    return None
+
+
+def evaluate_chandelier_close(position, price, now_dt):
+    """尾盘两次独立预警；此时的价格只能作为待确认信号。"""
+    slot = chandelier_close_slot(now_dt)
+    if not slot or price is None:
         return []
-    below = (
-        close is not None and close > stop + 1e-9 and price < close - 1e-9
-    )
-    if not below and not expire:
+    reason = _chandelier_close_reason(position, price, now_dt.date().isoformat())
+    if not reason:
         return []
-    if expire and below:
-        detail = f"今日收盘卖 {reason}{close:.2f} 现价{price:.2f}"
-    elif expire:
-        held = position.get("ch_held") or 15
-        detail = f"今日收盘卖 持有{held}日 现价{price:.2f}"
-    else:
-        detail = f"按收盘卖 {reason}{close:.2f} 现价{price:.2f}"
+    detail = f"盘中预警 {reason} 现价{price:.2f}，待最终收盘价确认"
     return [{"alert_type": slot, "price": price, "detail": detail}]
+
+
+def evaluate_chandelier_final(position, bar, had_preview=False):
+    """只接受同日已完结的有量日 K，按硬止损、收盘线、到期的顺序判定。"""
+    day = position["ch_asof"]
+    if bar.get("date") != day or not chandelier_position(position) or position["entry_date"] >= day:
+        return []
+    if not _valid_final_prices(bar) or bar["volume"] <= 0:
+        return []
+    close = bar["close"]
+    reference = position.get("ch_reference_close") if position.get("ch_basis_verified") else None
+    metrics = {**bar, "price": close,
+               "prev_close": bar.get("prev_close") or reference or bar.get("prior_raw_close")}
+    when = datetime.fromisoformat(day).replace(hour=15)
+    limits = {"limit_down": bar.get("limit_down")}
+    hard_stop = _evaluate_chandelier_stop(position, metrics, when, limits=limits, price_label="收盘价")
+    if hard_stop:
+        for alert in hard_stop:
+            alert["detail"] = f"{day} 日K核对 {alert['detail']}"
+        return hard_stop
+    if position.get("ch_pending"):
+        return []
+    reason = _chandelier_close_reason(position, close, day)
+    if reason:
+        if chandelier_locked(metrics, limits, position["symbol"]):
+            return [{"alert_type": "ch_pending", "pending_reason": reason, "price": close,
+                     "detail": f"{day} 收盘触发{reason}，一字跌停，待开板退出"}]
+        return [{"alert_type": "ch_close_final", "price": close,
+                 "detail": f"{day} 收盘确认退出 {reason}，最终收盘价{close:.2f}"}]
+    if had_preview:
+        return [{"alert_type": "ch_close_clear", "price": close,
+                 "detail": f"{day} 收盘未触发退出，最终收盘价{close:.2f}，尾盘预警解除"}]
+    return []
+
+
+def _valid_final_prices(bar):
+    values = [bar.get(k) for k in ("open", "high", "low", "close", "volume")]
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+        return False
+    opened, high, low, close, volume = values
+    return 0 < low <= min(opened, close) <= max(opened, close) <= high and volume >= 0
+
+
+def check_chandelier_final(now_dt=None, fetch_bars=None, notify=True):
+    import market
+
+    now_dt = now_dt or market_hours.now()
+    through = now_dt.date() if now_dt.hour >= 15 else now_dt.date() - timedelta(days=1)
+    session = market_hours.last_trading_day(through)
+    if session is None:
+        return []
+    by_day = defaultdict(list)
+    for pos in trades.due_chandelier_closes(session.date().isoformat()):
+        if pos["resolved"] or (pos.get("ch_pending_day") or "") > pos["ch_asof"]:
+            trades.finish_chandelier_check(pos)
+        else:
+            by_day[pos["ch_asof"]].append(pos)
+    fired = []
+    for day, positions in by_day.items():
+        bars = (fetch_bars or market.get_final_daily_bars)(
+            list(dict.fromkeys(p["symbol"] for p in positions)), day)
+        for pos in positions:
+            bar = bars.get(pos["symbol"])
+            if not bar or bar.get("date") != day:
+                continue  # 日 K 尚未发布，下一轮重试
+            if bar.get("volume") == 0:
+                trades.finish_chandelier_check(pos)
+                continue
+            if not _valid_final_prices(bar):
+                continue
+            pos = align_chandelier_quote(pos, bar, day, persist=False) or pos
+            if not pos.get("ch_basis_verified"):
+                try:
+                    levels = chandelier_levels_for_day(pos, day)
+                except Exception as exc:
+                    log.warning("吊灯收盘价位尚未就绪 %s %s: %s", pos["symbol"], day, exc)
+                    continue
+                if not levels.get("basis_verified"):
+                    continue
+                pos = {**pos, **{"ch_" + k: v for k, v in levels.items()}}
+            alerts = evaluate_chandelier_final(pos, bar, pos["had_preview"])
+            if not alerts:
+                trades.finish_chandelier_check(pos)
+                continue
+            for alert in alerts:
+                if trades.record_chandelier_alert(pos, day, alert):
+                    fired.append({"username": pos["username"], "position": pos, "alert": alert})
+    if fired and notify:
+        notify_mod.notify("吊灯收盘核对", _build_message(fired, now_dt))
+    return fired
 
 
 def _chandelier_stop_already(position, today):
@@ -421,7 +643,7 @@ def evaluate_alerts(position, metrics, limits=None, depth=None, now_dt=None):
         out.append({"alert_type": atype, "price": p, "detail": " | ".join(bits)})
 
     if chandelier_position(position):
-        return _evaluate_chandelier_stop(position, metrics, now_dt)
+        return _evaluate_chandelier_stop(position, metrics, now_dt, limits)
 
     # 1) 止损击穿
     if sl is not None and sl > 0 and p <= sl:
@@ -1157,7 +1379,7 @@ LINE_TYPE_NAMES = {"trend": "趋势线", "ray": "射线", "hline": "水平线"}
 
 def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
     """一轮: 取持仓 → 补种 → 快照 → 判定 → 节流 → 推送。返回 fired 列表。"""
-    now_dt = now_dt or market_hours.now()
+    started = now_dt or market_hours.now()
     positions = trades.list_monitored_positions()
     price_alerts = trades.list_enabled_price_alerts()
     alert_symbols = {a["symbol"] for a in price_alerts}
@@ -1165,7 +1387,7 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
     line_symbols = {m["symbol"] for m in line_monitors}
     symbols = list(dict.fromkeys(
         [p["symbol"] for p in positions] + sorted(alert_symbols | line_symbols)))
-    _set_status(n_symbols=len(symbols), last_poll=now_dt.isoformat(timespec="seconds"),
+    _set_status(n_symbols=len(symbols), last_poll=started.isoformat(timespec="seconds"),
                 last_poll_ts=time.time())
     prune_buffers(symbols)
     if not symbols:
@@ -1198,6 +1420,8 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
         log.warning(f"quotes 失败: {e}")
         return []
 
+    # 慢请求返回时，交易所的时间戳可能晚于本轮开始。用收到行情时的时钟判断新鲜度与预警窗口。
+    now_dt = now_dt or market_hours.now()
     for sym, q in quotes.items():
         # 兜底时间戳必须用 epoch 真钟: now_dt 是 naive 北京墙钟, 其 .timestamp()
         # 在 UTC 容器上按 UTC 解释会产生 +8h 伪值, 毒化序列并冻结后续样本。
@@ -1248,33 +1472,41 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
     fired = []
     today = now_dt.strftime("%Y-%m-%d")
     for pos in positions:
-        samples = get_buffer(pos["symbol"])
         q = quotes.get(pos["symbol"]) or {}
-        metrics = compute_metrics(
-            samples,
-            now_ts=(q.get("timestamp") or (samples[-1]["ts"] if samples else None)),
-            session_elapsed_min=elapsed,
-            open_price=q.get("open"),
-        )
-        if metrics is not None and chandelier_position(pos):
-            metrics["open"] = q.get("open")
+        is_chandelier = chandelier_position(pos)
+        if is_chandelier:
+            metrics = chandelier_quote_metrics(q, now_dt)
+            if metrics is None:
+                continue
+            pos = align_chandelier_quote(pos, q, today, persist=persist)
+            if not pos:
+                continue
+        else:
+            samples = get_buffer(pos["symbol"])
+            metrics = compute_metrics(
+                samples,
+                now_ts=(q.get("timestamp") or (samples[-1]["ts"] if samples else None)),
+                session_elapsed_min=elapsed,
+                open_price=q.get("open"),
+            )
         alerts = evaluate_alerts(
             pos, metrics, limits=limits_map.get(pos["symbol"]),
             depth=depths.get(pos["symbol"]), now_dt=now_dt,
         )
-        if metrics is not None and chandelier_position(pos):
-            sold = any(a["alert_type"] == "ch_stop" for a in alerts)
-            if not sold and not _chandelier_stop_already(pos, today):
-                alerts.extend(evaluate_chandelier_close(
-                    pos, metrics.get("price"), now_dt,
-                ))
+        if is_chandelier and not alerts and not pos.get("ch_pending"):
+            preview = evaluate_chandelier_close(pos, metrics["price"], now_dt)
+            if preview and not _chandelier_stop_already(pos, today):
+                alerts.extend(preview)
         for a in alerts:
             if not should_fire(
                 pos["user_id"], pos["symbol"], a["alert_type"],
                 now_dt=now_dt, trade_id=pos["id"],
             ):
                 continue
-            if persist:
+            if persist and is_chandelier:
+                if not trades.record_chandelier_alert(pos, today, a):
+                    continue
+            elif persist:
                 trades.insert_monitor_alert(
                     pos["user_id"], pos["id"], pos["symbol"], a["alert_type"],
                     today, price=a["price"], detail=a["detail"],
@@ -1317,28 +1549,101 @@ def _morning_window(now_dt):
     return market_hours.is_trading_day(now_dt)
 
 
-def _fetch_raw_daily(symbol, entry_date, asof_date=None):
-    """买入日前 20 根到昨天的未复权日 K。"""
+def _fetch_chandelier_bars(symbol, entry_date, asof_date, *, require_target=False):
+    """用前复权高低和未复权实际成交量回放，保留日期配对后的收盘价倍率。"""
     import market
-    from datetime import date
+    import chandelier
 
-    ref = asof_date or date.today()
-    entry = date.fromisoformat(str(entry_date)[:10])
-    count = max(120, (ref - entry).days + 60)
-    df, _name, _source = market.fetch_kline_ex(
-        symbol, "1d", count, adjust="none", append_today=False,
-    )
-    if df is None or len(df) == 0:
-        raise RuntimeError(f"未取到 {symbol} 日K")
+    target = datetime.fromisoformat(str(asof_date)[:10])
+    entry = datetime.fromisoformat(str(entry_date)[:10])
+    count = max(120, (target - entry).days + 60)
+    end_ms = int((target.replace(tzinfo=_CST) + timedelta(days=1)).timestamp() * 1000) - 1
+
+    def history(adjust):
+        if require_target:
+            frame = market.fetch_af_history(symbol, "1d", count, adjust, end_ms)
+        else:
+            frame, _, _ = market.fetch_kline_ex(symbol, "1d", count, adjust=adjust, append_today=False)
+        if frame is None or frame.empty:
+            raise ValueError(f"{symbol} 缺少 {adjust} 日K")
+        return {ts.strftime("%Y-%m-%d"): row for ts, row in frame.iterrows()}
+
+    raw = history("none")
+    adjusted = history("forward")
+    today = target.date().isoformat()
+    if require_target and (today not in raw or today not in adjusted):
+        raise ValueError(f"{symbol} 缺少 {today} 的完整复权或未复权日K")
+    # 两源拉到的前缀长度可不同；实际用到的 20 日最低窗口和持仓期间都必须配对。
+    pre_entry = {d for series in (raw, adjusted) for d, bar in series.items()
+                 if d <= entry_date and bar["volume"] > 0}
+    warmup = sorted(pre_entry)[-chandelier.LOW_WINDOW:]
+    start = warmup[0] if warmup else entry_date
+    if entry.date() < target.date() and not (entry_date in raw and entry_date in adjusted):
+        raise ValueError(f"{symbol} 买入日缺少复权或未复权日K")
+    if any(start <= day < today and row["volume"] > 0 and day not in raw
+           for day, row in adjusted.items()):
+        raise ValueError(f"{symbol} 未复权日K序列有缺口")
     out = []
-    for ts, row in df.iterrows():
-        out.append({
-            "date": ts.strftime("%Y-%m-%d"),
-            "high": float(row["high"]),
-            "low": float(row["low"]),
-            "volume": float(row["volume"] or 0),
-        })
+    for day, row in sorted(raw.items()):
+        if day < start or day > today:
+            continue
+        if day == today and not require_target:
+            # 复牌首日有的源不为昨日停牌补行。盘中已有当天成交可证明历史覆盖；
+            # 两种日 K 更新时刻可能不同，不能以尚在形成的两个收盘价相除。
+            if day in adjusted and row["volume"] > 0:
+                out.append({"date": day, "volume": 0})
+            continue
+        volume = float(row["volume"])
+        if not math.isfinite(volume) or volume < 0:
+            raise ValueError(f"{symbol} {day} 成交量无效")
+        if volume == 0:
+            out.append({"date": day, "volume": 0})
+            continue
+        adj = adjusted.get(day)
+        if adj is None:
+            raise ValueError(f"{symbol} {day} 前复权日K缺失")
+        high, low, close = (float(adj[key]) for key in ("high", "low", "close"))
+        raw_close = float(row["close"])
+        if not all(math.isfinite(x) and x > 0 for x in (high, low, close, raw_close)) or high < low:
+            raise ValueError(f"{symbol} {day} 日K价格无效")
+        out.append({"date": day, "high": high, "low": low, "volume": volume,
+                    "close": close, "scale": close / raw_close})
     return out
+
+
+def chandelier_levels_for_day(position, day, fetch_bars=None, *, require_target=True):
+    """计算 day 开盘时已知的风控线。盘后以该日 raw/qfq 折算成当日可成交价。"""
+    import chandelier
+
+    entry_date = position["entry_date"]
+    bars = (fetch_bars(position["symbol"], entry_date) if fetch_bars else
+            _fetch_chandelier_bars(position["symbol"], entry_date, day, require_target=require_target))
+    by_date = {bar["date"]: bar for bar in bars or []}
+    previous = market_hours.last_trading_day(datetime.fromisoformat(day) - timedelta(days=1))
+    # 行尾落后时继续补算；明确的停牌零量行也能证明行情已覆盖上一交易日。
+    # 历史回看若已拿到目标日双口径，行尾本身已覆盖，不要求源补齐停牌占位。
+    if previous is None or not (previous.date().isoformat() in by_date or day in by_date):
+        raise ValueError(f"{position['symbol']} 日K未覆盖上一交易日")
+    target_bar = by_date.get(day) or {}
+    confirmed = "scale" in target_bar
+    target_scale = target_bar.get("scale", 1.0)
+    entry_scale = by_date.get(entry_date, {}).get("scale", target_scale) / target_scale
+    history = [b for b in by_date.values() if b["date"] < day]
+    if target_scale != 1.0:
+        history = [{**b, "high": b["high"] / target_scale, "low": b["low"] / target_scale}
+                   if b["volume"] > 0 else b for b in history]
+    levels = chandelier.compute_levels(position["entry_price"] * entry_scale,
+                                       position["atr_n"] * entry_scale, position["symbol"],
+                                       history, day, entry_date)
+    anchor = max((b for b in history if b["volume"] > 0), key=lambda b: b["date"], default={})
+    levels.update(entry_scale=entry_scale,
+                  reference_close=anchor["close"] / target_scale if anchor.get("close") else None,
+                  basis_verified=confirmed or fetch_bars is not None and not anchor.get("scale"))
+    # 旧版绝对价快照可能已混入除权前的高水位；跨除权的存量仓用成套历史重建。
+    if entry_date < (position.get("ch_asof") or "") <= day:
+        if position.get("ch_entry_scale") or math.isclose(entry_scale, 1.0, abs_tol=1e-8):
+            levels = chandelier.carry_forward(levels, position)
+    return levels
 
 
 _ch_retry_at = {}          # trade_id -> 最早可再取数的 epoch 秒
@@ -1352,31 +1657,25 @@ def _refresh_chandelier(now_dt, fetch_bars, persist, notify, heading, throttle):
     now_ts = time.time()
     pending = []
     for p in trades.list_chandelier_positions():
-        if p.get("ch_asof") == today:
+        if p.get("ch_asof") == today and p.get("ch_entry_scale"):
             continue
         if throttle and now_ts < _ch_retry_at.get(p["id"], 0):
             continue
         pending.append(p)
     if not pending:
         return []
-    fetch_bars = fetch_bars or (lambda sym, ed: _fetch_raw_daily(sym, ed, now_dt.date()))
     updated = []
     for p in pending:
         try:
-            bars = fetch_bars(p["symbol"], p["entry_date"]) or []
-            levels = chandelier.compute_levels(
-                p["entry_price"], p["atr_n"], p["symbol"], bars,
-                today, p["entry_date"],
-            )
-            levels = chandelier.carry_forward(levels, p)
+            levels = chandelier_levels_for_day(p, today, fetch_bars, require_target=now_dt.hour >= 15)
         except Exception as e:
             if throttle:
                 _ch_retry_at[p["id"]] = now_ts + CH_CATCHUP_RETRY_SEC
             log.warning(f"{heading} {p.get('symbol')} 失败: {e}")
             continue
         _ch_retry_at.pop(p["id"], None)
-        if persist:
-            trades.save_chandelier_snapshot(p["id"], today, levels)
+        if persist and not trades.save_chandelier_snapshot(p["id"], today, levels, expected=p):
+            continue
         updated.append({
             "symbol": p["symbol"],
             "name": p.get("name") or "",
@@ -1438,6 +1737,8 @@ def _loop(get_af, fallback_quotes):
     _feed = feed_mod.RestFeed(get_af, fallback_quotes=fallback_quotes)
     _set_status(running=True, backend=_feed.backend, last_error=None)
     log.info("持仓监控线程已启动")
+    next_close_check = None
+    close_through = None
     while True:
         try:
             now = market_hours.now()
@@ -1449,6 +1750,14 @@ def _loop(get_af, fallback_quotes):
                 catch_up_chandelier(now)
             except Exception as e:
                 log.warning(f"吊灯补算失败: {e}")
+            through = now.date() if now.hour >= 15 else now.date() - timedelta(days=1)
+            if through != close_through or next_close_check is None or now >= next_close_check:
+                close_through = through
+                next_close_check = now + timedelta(seconds=CH_CATCHUP_RETRY_SEC)
+                try:
+                    check_chandelier_final(now)
+                except Exception as e:
+                    log.warning("吊灯收盘核对失败: %s", e)
             if not market_hours.in_session(now):
                 _wait_for_session(now)
                 continue
@@ -1461,7 +1770,7 @@ def _loop(get_af, fallback_quotes):
             if in_backoff:
                 time.sleep(5)
                 continue
-            _poll_once(_feed, now_dt=now)
+            _poll_once(_feed)
             _prune_alerts_daily(now)
             time.sleep(interval)
         except Exception as e:
@@ -1519,23 +1828,92 @@ def fetch_replay_bars(af, symbol, day):
     df = (dfs or {}).get(symbol)
     if df is None or getattr(df, "empty", True):
         return []
-    samples = feed_mod._df_to_samples(df)
+    samples = feed_mod._df_to_samples(df, include_ohlc=True)
     day_samples = []
+    prior_volume = 0
     for s in samples:
         dt = datetime.fromtimestamp(s["ts"], tz=_CST)
         if dt.strftime("%Y-%m-%d") != day:
+            if dt.date().isoformat() < day:
+                prior_volume = s["volume"]
             continue
         hm = dt.hour * 60 + dt.minute
         if hm < 9 * 60 + 30 or hm > 15 * 60:
             continue
         s = dict(s)
+        s["volume"] -= prior_volume
         s["clock"] = dt.strftime("%H:%M")
         day_samples.append(s)
     return day_samples
 
 
+def _replay_chandelier(pos, day, bars, final_bar, limits):
+    """与实时监控共用三个判定入口；状态限于本次回放，不读取实盘去重记录。"""
+    import chandelier
+
+    if not pos.get("entry_date") or not pos.get("entry_price"):
+        raise ValueError("回放吊灯持仓需提供 entry_date 和 entry_price")
+    pos.setdefault("stop_loss", chandelier.initial_stop(pos["entry_price"], pos["atr_n"], pos["symbol"]))
+    seen = set()
+    hits = []
+
+    def record(clock, alerts):
+        for alert in alerts:
+            kind = alert["alert_type"]
+            if kind in seen:
+                continue
+            seen.add(kind)
+            if kind == "ch_pending":
+                pos["ch_pending"] = alert["pending_reason"]
+                pos["ch_pending_day"] = day
+            elif kind == "ch_stop":
+                pos["ch_pending"] = None
+                pos["ch_pending_day"] = None
+            hits.append({"clock": clock, "alert": alert})
+            print(f"  {clock}  {kind:16s}  {alert['detail']}", flush=True)
+
+    first_open = None
+    day_high, day_low = -math.inf, math.inf
+    prev_vol = 0
+    for bar in bars:
+        dt = datetime.fromtimestamp(bar["ts"], tz=_CST).replace(tzinfo=None)
+        volume = _positive_number(bar.get("volume"))
+        price = _positive_number(bar.get("price"))
+        if dt.date().isoformat() != day or price is None or volume is None or volume <= prev_vol:
+            continue
+        prev_vol = volume
+        first_open = first_open or _positive_number(bar.get("open")) or price
+        day_high = max(day_high, _positive_number(bar.get("high")) or price, price)
+        day_low = min(day_low, _positive_number(bar.get("low")) or price, price)
+        metrics = {"price": price, "open": first_open, "high": day_high, "low": day_low,
+                   "prev_close": pos.get("prev_close"), "volume": volume}
+        if pos.get("ch_asof") == day:
+            aligned = align_chandelier_quote(pos, metrics, day, persist=False)
+            if aligned is None:
+                continue
+            pos = aligned
+        alerts = _evaluate_chandelier_stop(pos, metrics, dt, limits)
+        if not alerts and not pos.get("ch_pending"):
+            alerts = evaluate_chandelier_close(pos, price, dt)
+        record(dt.strftime("%H:%M"), alerts)
+        if "ch_stop" in seen:
+            break
+
+    if final_bar and final_bar.get("date") == day and "ch_stop" not in seen and pos.get("ch_asof") == day:
+        bar = {**final_bar, "limit_down": final_bar.get("limit_down") or limits.get("limit_down")}
+        aligned = align_chandelier_quote(pos, bar, day, persist=False)
+        if aligned is not None:
+            pos = aligned
+            had_preview = bool(seen & {"ch_close_1449", "ch_close_1454"})
+            record("15:00", evaluate_chandelier_final(pos, bar, had_preview))
+    return hits, pos.get("ch_pending"), pos.get("ch_pending_day")
+
+
 def replay(spec_list, persist_fixture=True, position_overrides=None):
-    """spec_list: ['603698.SH:2026-08-19', ...]。逐 bar 喂判定, 打印触发时刻。"""
+    """逐分钟回放 SYMBOL:YYYY-MM-DD。吊灯 fixture 用 position 提供当天同口径价位，
+    或以 prior_bars 提供同口径历史；final_bar 是单独提供的正式日 K。
+    position_overrides 以 symbol 或完整 spec 为键，可覆盖 fixture 中的持仓参数。
+    """
     _load_env()
     af = None
     key = os.environ.get("AF_API_KEY", "")
@@ -1548,24 +1926,57 @@ def replay(spec_list, persist_fixture=True, position_overrides=None):
 
     overrides = position_overrides or {}
     all_hits = {}
+    pending_by_position = {}
     for spec in spec_list:
         if ":" not in spec:
             log.warning(f"跳过无效参数 {spec}, 需要 SYMBOL:YYYY-MM-DD")
             continue
         symbol, day = spec.split(":", 1)
         symbol, day = symbol.strip().upper(), day.strip()
-        fixture = _load_fixture(symbol, day)
-        bars = (fixture or {}).get("bars") if fixture else None
+        fixture = _load_fixture(symbol, day) or {}
+        ov = {**fixture.get("position", {}), **overrides.get(symbol, {}),
+              **overrides.get(f"{symbol}:{day}", {})}
+        bars = fixture.get("bars") or []
+        fetched = False
         if not bars and af is not None:
             log.info(f"拉取 {symbol} {day} 1m ...")
             bars = fetch_replay_bars(af, symbol, day)
-            if bars and persist_fixture:
-                _save_fixture(symbol, day, {"symbol": symbol, "day": day, "bars": bars})
+            fetched = bool(bars)
+        final_bar = fixture.get("final_bar")
+        if chandelier_position(ov) and not final_bar and af is not None:
+            import market
+            final_bar = market.get_final_daily_bars([symbol], day).get(symbol)
+            fetched = fetched or bool(final_bar)
+        if fetched and persist_fixture:
+            payload = {**fixture, "symbol": symbol, "day": day, "bars": bars}
+            if final_bar:
+                payload["final_bar"] = final_bar
+            _save_fixture(symbol, day, payload)
+
+        if chandelier_position(ov):
+            pos = {**ov, "symbol": symbol}
+            prior = fixture.get("prior_bars")
+            if prior is not None:
+                import chandelier
+                levels = chandelier.compute_levels(pos["entry_price"], pos["atr_n"], symbol, prior,
+                                                   day, pos["entry_date"])
+                pos.update({f"ch_{k}": v for k, v in levels.items()}, ch_asof=day)
+            # 手填的 fixture 价位按当日实价；导出的快照有明确标记，沿用其复权校验。
+            pos.setdefault("ch_basis_verified", True)
+            key_pos = (symbol, pos.get("entry_date"), pos.get("entry_price"), pos["atr_n"])
+            previous = pending_by_position.get(key_pos)
+            if previous and previous[0] < day and previous[1] and not pos.get("ch_pending"):
+                pos["ch_pending"], pos["ch_pending_day"] = previous[1], previous[2]
+            hits, pending, pending_day = _replay_chandelier(
+                pos, day, bars, final_bar, {"limit_down": ov.get("limit_down")})
+            pending_by_position[key_pos] = day, pending, pending_day
+            all_hits[f"{symbol}:{day}"] = hits
+            print(f"[Replay] {symbol} {day}: {len(hits)} 次触发 / {len(bars)} 根", flush=True)
+            continue
         if not bars:
             log.warning(f"{symbol} {day} 无数据 (无 fixture 且未拉到 K 线)")
             continue
 
-        ov = overrides.get(symbol) or {}
         # 默认风控价: 用当日高低点附近, 保证能测到规则; 调用方可覆盖
         highs = max(b["price"] for b in bars)
         lows = min(b["price"] for b in bars)
@@ -1586,13 +1997,11 @@ def replay(spec_list, persist_fixture=True, position_overrides=None):
             limit_up = highs
         limits = {"limit_up": limit_up, "limit_down": ov.get("limit_down")}
 
-        clear_buffers()
         hits = []
         last_fired = {}  # in-memory throttle
         cum = []
         for i, bar in enumerate(bars):
             cum.append({"ts": bar["ts"], "price": bar["price"], "volume": bar["volume"]})
-            seed_buffer(symbol, cum)
             dt = datetime.fromtimestamp(bar["ts"], tz=_CST).replace(tzinfo=None)
             elapsed = market_hours.session_elapsed_minutes(dt)
             metrics = compute_metrics(
@@ -1630,11 +2039,10 @@ def main():
     _load_env()
     from logger import configure as _log_configure
     _log_configure()
-    trades.init_db()
-
     if args.replay:
         replay(args.replay)
         return
+    trades.init_db()
 
     def _get_af():
         from alphafeed import AlphaFeed
@@ -1645,10 +2053,14 @@ def main():
 
     if args.once:
         f = feed_mod.RestFeed(_get_af)
-        hold_fired = _check_hold_expire()
-        fired = _poll_once(f)
+        now = market_hours.now()
+        check_chandelier_morning(now)
+        catch_up_chandelier(now)
+        final = check_chandelier_final(now)
+        hold_fired = _check_hold_expire(now_dt=now)
+        fired = _poll_once(f) if market_hours.in_session(now) else []
         log.info(
-            f"本轮触发 {len(fired)} 条价格告警 / {len(hold_fired)} 条到期提醒"
+            f"本轮触发 {len(fired)} 条价格告警 / {len(hold_fired)} 条到期提醒 / {len(final)} 条收盘核对"
         )
         return
 

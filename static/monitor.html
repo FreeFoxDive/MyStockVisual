@@ -241,7 +241,8 @@ td.sym a:hover { color: var(--btn-active); }
 <script>
 const ALERT_LABELS = {
   sl_breached: "止损触发", tp_reached: "止盈达成", breakeven_hit: "保本命中",
-  ch_stop: "卖出", ch_close_1449: "按收盘卖", ch_close_1454: "按收盘卖",
+  ch_stop: "盘中止损", ch_close_1449: "收盘前预警", ch_close_1454: "收盘前预警",
+  ch_close_final: "收盘确认退出", ch_close_clear: "收盘未触发", ch_pending: "待开板退出",
   be_broken: "保本跌破", limit_up_sealed: "涨停封板", accel_down: "加速下跌",
   accel_up: "加速上涨", hold_expire: "到期提醒",
   hold_exit_am: "到期平仓(上午)", hold_exit_pm: "到期平仓(下午)",
@@ -363,25 +364,25 @@ function symbolCell(name, symbol, period) {
 }
 
 function localDay() {
-  const d = new Date();
-  const p = n => String(n).padStart(2, "0");
-  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+  return VisualMarketClock.shanghaiDay();
 }
 
 function condBadges(p, last) {
   const out = [];
   const hitCls = (triggered) => triggered ? "badge on" : "badge";
   if (p.exit_mode === "chandelier" && Number(p.atr_n) > 0) {
-    const fresh = p.ch_asof === localDay();
-    const stop = fresh && p.ch_stop != null ? p.ch_stop : p.stop_loss;
-    const armed = fresh && p.ch_armed;
+    const today = localDay();
+    const snapshot = p.ch_asof && p.ch_asof <= today;
+    const fresh = p.ch_asof === today;
+    const stop = snapshot && p.ch_stop != null ? p.ch_stop : p.stop_loss;
+    const armed = snapshot && p.ch_armed;
     const stopHit = last != null && stop != null && last <= stop;
     out.push(`<span class="${stopHit ? "badge risk" : "badge"}" title="现价跌破盘中止损 ${fmt(stop)} 时卖出">盘中止损</span>`);
     out.push(`<span class="badge" title="截至昨天最高价到过买入价+2.2N">保本${armed ? "开" : "关"}</span>`);
-    const close = fresh ? p.ch_close : null;
+    const close = snapshot ? p.ch_close : null;
     const closeHit = last != null && close != null && stop != null && close > stop && last < close;
-    const why = fresh && p.ch_reason ? p.ch_reason : "早盘更新";
-    out.push(`<span class="${closeHit ? "badge risk" : "badge"}" title="${escAttr(why)} ${fmt(close)}">收盘线</span>`);
+    const why = snapshot && p.ch_reason ? p.ch_reason : "早盘更新";
+    out.push(`<span class="${closeHit ? "badge risk" : "badge"}" title="${escAttr(why)} ${fmt(close)}，按最终收盘价确认">收盘线</span>`);
     const held = fresh ? p.ch_held : null;
     const expire = fresh && p.ch_expire;
     out.push(`<span class="badge ${expire ? "expired" : ""}" title="有量交易日，满 15 日收盘卖">持有${held != null ? held + "日" : "—"}</span>`);
@@ -435,20 +436,23 @@ function renderPositions(positions) {
       return `${fmt(level)} <span class="${hit ? "level-hit" : "dim"}" style="font-size:11px">(${dir === "up" ? "+" : ""}${d == null ? "—" : d.toFixed(1)}%)</span>`;
     };
     const ch = p.exit_mode === "chandelier" && Number(p.atr_n) > 0;
-    const chFresh = ch && p.ch_asof === localDay();
-    const stopLevel = chFresh && p.ch_stop != null ? p.ch_stop : p.stop_loss;
-    const closeLevel = chFresh ? p.ch_close : null;
+    const today = localDay();
+    const snapshot = ch && p.ch_asof && p.ch_asof <= today;
+    const chFresh = ch && p.ch_asof === today;
+    const stopLevel = snapshot && p.ch_stop != null ? p.ch_stop : p.stop_loss;
+    const closeLevel = snapshot ? p.ch_close : null;
     const holdCell = ch
       ? `${p.model_name ? escHtml(p.model_name) + "<br>" : ""}<span class="dim" style="font-size:11px">吊灯${chFresh && p.ch_held != null ? " · 持有 " + p.ch_held + "/15 日" : ""}</span>`
       : (p.has_hold_expire
         ? `${p.model_name ? escHtml(p.model_name) + "<br>" : ""}<span class="dim" style="font-size:11px">${p.hold_days} 交易日 · 到期 ${p.hold_end_date || "—"}</span>`
         : '<span class="dim">—</span>');
     const lastA = lastAlertByTrade[p.id] || lastAlertByTrade["s:" + p.symbol];
-    const chCloseCell = (chFresh && closeLevel != null)
+    const chCloseCell = (closeLevel != null)
       ? `${fmt(closeLevel)}${p.ch_reason ? ` <span class="dim" style="font-size:11px">(${escHtml(p.ch_reason)})</span>` : ""}`
+        + (chFresh ? "" : `<br><span class="dim">沿用 ${escHtml(p.ch_asof)}</span>`)
       : '<span class="dim">—</span>';
     const chBeCell = p.breakeven != null
-      ? `${fmt(p.breakeven)} <span class="dim" style="font-size:11px">(${chFresh && p.ch_armed ? "开" : "关"})</span>`
+      ? `${fmt(p.breakeven * (p.ch_entry_scale || 1))} <span class="dim" style="font-size:11px">(${snapshot && p.ch_armed ? "开" : "关"})</span>`
       : '<span class="dim">—</span>';
     const triggered = (last != null && (
       (ch

@@ -167,7 +167,7 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(early, [])
         at = monitor.evaluate_chandelier_close(pos, 9.7, datetime(2026, 11, 18, 14, 49))
         self.assertEqual(at[0]["alert_type"], "ch_close_1449")
-        self.assertIn("按收盘卖", at[0]["detail"])
+        self.assertIn("待最终收盘价确认", at[0]["detail"])
         self.assertIn("吊灯回撤", at[0]["detail"])
         still = monitor.evaluate_chandelier_close(pos, 9.7, datetime(2026, 11, 18, 14, 50, 40))
         self.assertEqual(still[0]["alert_type"], "ch_close_1449")
@@ -182,7 +182,8 @@ class AlertTests(unittest.TestCase):
         due = self._pos(ch_expire=1, ch_held=15, ch_close=9.25, ch_reason="仍是止损")
         exp = monitor.evaluate_chandelier_close(due, 10.5, datetime(2026, 11, 18, 14, 54))
         self.assertEqual(exp[0]["alert_type"], "ch_close_1454")
-        self.assertIn("今日收盘卖", exp[0]["detail"])
+        self.assertIn("15日", exp[0]["detail"])
+        self.assertIn("待最终收盘价确认", exp[0]["detail"])
 
     def test_classic_position_unchanged(self):
         pos = {
@@ -272,13 +273,15 @@ class AlertTests(unittest.TestCase):
             )
             # 盘中触发止损
             f1 = monitor._poll_once(
-                _FakeFeed({"000001.SZ": {"last_price": 9.2, "open": 9.5, "volume": 100}}),
+                _FakeFeed({"000001.SZ": {"last_price": 9.2, "open": 9.5, "volume": 100,
+                                        "timestamp": datetime(2026, 11, 18, 10, 5, tzinfo=monitor._CST).timestamp()}}),
                 now_dt=datetime(2026, 11, 18, 10, 5), notify=False,
             )
             self.assertEqual([x["alert"]["alert_type"] for x in f1], ["ch_stop"])
             # 14:49 即使反抽到止损上方、收盘线下方，因为盘中已卖不再推送收盘卖
             f2 = monitor._poll_once(
-                _FakeFeed({"000001.SZ": {"last_price": 9.6, "open": 9.5, "volume": 200}}),
+                _FakeFeed({"000001.SZ": {"last_price": 9.6, "open": 9.5, "volume": 200,
+                                        "timestamp": datetime(2026, 11, 18, 14, 49, tzinfo=monitor._CST).timestamp()}}),
                 now_dt=datetime(2026, 11, 18, 14, 49), notify=False,
             )
             self.assertEqual(f2, [])
@@ -476,6 +479,35 @@ class TradeSaveTests(unittest.TestCase):
             now_dt=datetime(2026, 11, 18, 10, 0),
         )
         self.assertIn("tp_reached", {a["alert_type"] for a in out})
+        closed = trades.update_trade(uid, pos["id"], {
+            "status": "closed", "exit_date": "2026-11-17", "exit_price": 12, "exit_reason": "止盈",
+        })
+        self.assertEqual(closed["status"], "closed")
+        self.assertEqual(closed["take_profit"], 12)
+        self.assertIsNone(closed["atr_n"])
+        self.assertEqual(trades.list_monitored_positions(), [])
+
+    def test_removing_model_replaces_derived_risk_and_snapshot(self):
+        mid = trades.create_model("吊灯", "", None, "chandelier")
+        uid = trades.create_user("alice", "secret123", is_admin=True)
+        row = trades.create_trade(uid, {
+            "symbol": "000001.SZ", "name": "平安银行", "entry_price": 10, "quantity": 100,
+            "entry_date": "2026-11-16", "entry_reason": "其他", "model_id": mid, "atr_n": 0.5,
+        })
+        tid = row["id"]
+        trades.save_chandelier_snapshot(tid, "2026-11-17", {
+            "stop": 9.25, "armed": False, "close": 9.80, "reason": "吊灯回撤", "held": 1, "expire": False,
+        })
+        self.assertEqual(trades.update_trade(uid, tid, {"entry_note": "仍在持仓"})["model_id"], mid)
+        changed = trades.update_trade(uid, tid, {
+            "model_id": None, "take_profit": 14, "stop_loss": 8, "breakeven": 11,
+        })
+        self.assertEqual((changed["take_profit"], changed["stop_loss"], changed["breakeven"]), (14, 8, 11))
+        for key in ("model_id", "atr_n", "ch_asof", "ch_stop", "ch_close"):
+            self.assertIsNone(changed[key], key)
+        self.assertEqual(trades.list_chandelier_positions(), [])
+        with self.assertRaisesRegex(trades.TradeValidationError, "N"):
+            trades.update_trade(uid, tid, {"model_id": mid})
 
 
 if __name__ == "__main__":

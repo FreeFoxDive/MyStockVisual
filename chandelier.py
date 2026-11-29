@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""吊灯持仓的价位。价用未复权。
+"""吊灯持仓的价位。历史高低、买入价和 N 在同一价格口径内计算。
 
 盘中止损：保本未开用初始止损（主板 1.5N，创业板/科创板 ×1.2），已开用保本价。
 保本价在买入时定死：max(买入价+0.6N, 买入价×1.004)。
@@ -72,7 +72,7 @@ def _traded(bars):
 
 
 def compute_levels(entry, n, code, bars, today, entry_date) -> dict:
-    """早盘用：bars 为未复权日 K，today / entry_date 为 YYYY-MM-DD。
+    """早盘用：bars、entry、n 在同一价格口径，日期为 YYYY-MM-DD。
 
     只使用 date < today 的有量 K。今天还没走完，不拿今天的高低价抬线。
     收盘线逐日只升不降。
@@ -81,8 +81,9 @@ def compute_levels(entry, n, code, bars, today, entry_date) -> dict:
     n = float(n)
     today = str(today)[:10]
     entry_date = str(entry_date)[:10]
-    hard = initial_stop(entry, n, code)
-    be_px = breakeven_price(entry, n)
+    # 判定用原始精度，尤以跨除权换算后常见；只在展示/报单时取报价小数位。
+    hard = entry - stop_mult(code) * n
+    be_px = max(entry + BE_OFFSET_N * n, entry * (1.0 + BE_FRICTION))
     prior = [b for b in _traded(bars) if b["date"] < today]
     after = [b for b in prior if b["date"] > entry_date]
     hh = entry
@@ -98,7 +99,7 @@ def compute_levels(entry, n, code, bars, today, entry_date) -> dict:
                 raised_low = low20
         if b["high"] > hh:
             hh = b["high"]
-    if prior:
+    if prior and today > entry_date:
         low20 = min(x["low"] for x in prior[-LOW_WINDOW:])
         if raised_low is None or low20 > raised_low:
             raised_low = low20
@@ -114,11 +115,11 @@ def compute_levels(entry, n, code, bars, today, entry_date) -> dict:
     counts_today = today > entry_date
     held = len(after) + (1 if counts_today else 0)
     return {
-        "stop": _px(intra),
+        "stop": intra,
         "initial_stop": hard,
         "breakeven": be_px,
         "armed": bool(armed),
-        "close": _px(close),
+        "close": close,
         "reason": reason,
         "held": held,
         "expire": bool(counts_today and held >= HOLD_MAX),
@@ -137,9 +138,11 @@ def carry_forward(levels, previous) -> dict:
     if previous.get("ch_armed") and not out["armed"]:
         out["armed"] = True
         out["stop"] = out["breakeven"]
-    prev_close = float(previous["ch_close"])
+    # 送转除息后昨日的绝对线也要换到今日的单位，再执行「只升不降」。
+    prev_scale = float(previous.get("ch_entry_scale") or 1)
+    prev_close = float(previous["ch_close"]) * float(out.get("entry_scale", 1)) / prev_scale
     if prev_close > float(out["close"]) + 1e-9:
-        out["close"] = _px(prev_close)
+        out["close"] = prev_close
         if previous.get("ch_reason"):
             out["reason"] = previous["ch_reason"]
     if float(out["stop"]) > float(out["close"]) + 1e-9:
@@ -153,7 +156,7 @@ def morning_lines(rows, when_text, heading="吊灯早盘") -> str:
     lines = [f"## {heading} {when_text}", ""]
     for r in rows:
         arm = "开" if r["armed"] else "关"
-        extra = " 收盘卖" if r["expire"] else ""
+        extra = " 今日有成交则到期，待收盘确认" if r["expire"] else ""
         lines.append(
             f"- **{r['symbol']} {r.get('name') or ''}**: "
             f"盘中止损{r['stop']:.2f} 保本{arm} "

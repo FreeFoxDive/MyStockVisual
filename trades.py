@@ -21,6 +21,7 @@ import hmac
 import json
 import secrets
 import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -174,6 +175,11 @@ CREATE TABLE IF NOT EXISTS trades (
     ch_reason    TEXT,                    -- 吊灯回撤 / 20日新低 / 仍是止损 / 保本
     ch_held      INTEGER,                 -- 含今日的有量持有天数
     ch_expire    INTEGER,                 -- 今日是第 15 个有量交易日
+    ch_entry_scale REAL,                  -- 原成交价换至快照价位口径的倍率
+    ch_reference_close REAL,              -- 上一有量交易日收盘（与快照同一口径）
+    ch_basis_verified INTEGER,            -- 当日真实行情已核对快照的价格口径
+    ch_pending   TEXT,                    -- 跌停封板时已触发的退出原因，开板提醒后清空
+    ch_pending_day TEXT,                  -- 首次封板触发日，用于区分跨日补算的先后
     repo_days    INTEGER,                 -- 逆回购实际计息天数 (默认=期限, 可覆盖节假日放大)
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL,
@@ -235,6 +241,17 @@ CREATE TABLE IF NOT EXISTS monitor_alerts (
 );
 CREATE INDEX IF NOT EXISTS idx_monitor_alerts_lookup
     ON monitor_alerts(user_id, symbol, alert_type, fired_at);
+CREATE INDEX IF NOT EXISTS idx_monitor_alerts_trade_day
+    ON monitor_alerts(trade_id, trade_date, alert_type);
+
+CREATE TABLE IF NOT EXISTS chandelier_close_checks (
+    trade_id INTEGER NOT NULL REFERENCES trades(id) ON DELETE CASCADE,
+    day      TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    done     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (trade_id, day)
+);
+CREATE INDEX IF NOT EXISTS idx_ch_close_due ON chandelier_close_checks(day) WHERE done=0;
 
 CREATE TABLE IF NOT EXISTS price_alerts (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -388,6 +405,11 @@ def init_db(db_path=None):
             ("ch_reason", "TEXT"),
             ("ch_held", "INTEGER"),
             ("ch_expire", "INTEGER"),
+            ("ch_entry_scale", "REAL"),
+            ("ch_reference_close", "REAL"),
+            ("ch_basis_verified", "INTEGER"),
+            ("ch_pending", "TEXT"),
+            ("ch_pending_day", "TEXT"),
         ):
             if col not in tcols:
                 conn.execute(f"ALTER TABLE trades ADD COLUMN {col} {decl}")
@@ -414,6 +436,10 @@ def init_db(db_path=None):
             conn.execute(
                 "ALTER TABLE models ADD COLUMN exit_mode TEXT NOT NULL DEFAULT ''"
             )
+        # 编辑建仓参数会清空 ch_asof，同时丢弃基于旧参数排队的收盘检查。
+        conn.execute("CREATE TRIGGER IF NOT EXISTS reset_ch_close_checks "
+                     "AFTER UPDATE OF ch_asof ON trades WHEN NEW.ch_asof IS NULL "
+                     "BEGIN DELETE FROM chandelier_close_checks WHERE trade_id=NEW.id; END")
         # 种子模型 A–E (仅当 models 表为空时插入, 含停用行也计入)
         n = conn.execute("SELECT COUNT(*) FROM models").fetchone()[0]
         if n == 0:
@@ -1810,7 +1836,7 @@ def _clean_batch(data, existing=None):
     if existing:
         merged.update(existing)
     for k, v in data.items():
-        if v is not None:
+        if v is not None or k == "model_id" or k in _RISK_KEYS:
             merged[k] = v
 
     def s(v):
@@ -1968,7 +1994,8 @@ def _clean(data, existing=None):
             mid_i = int(mid) if mid not in (None, "") else None
         except (TypeError, ValueError):
             mid_i = None
-        if mid_i is not None and model_exit_mode(mid_i) == "chandelier":
+        legacy_batch = existing and existing.get("type") == "batch" and existing.get("model_id") == mid_i
+        if mid_i is not None and model_exit_mode(mid_i) == "chandelier" and not legacy_batch:
             return None, "吊灯模型只支持单笔交易"
         return _clean_batch(data, existing)
 
@@ -1976,7 +2003,7 @@ def _clean(data, existing=None):
     if existing:
         merged.update(existing)
     for k, v in data.items():
-        if v is not None:
+        if v is not None or k == "model_id" or k in _RISK_KEYS:
             merged[k] = v
 
     def s(v):
@@ -2048,12 +2075,20 @@ def _clean(data, existing=None):
 
     exit_mode = model_exit_mode(model_id)
     clean["exit_mode"] = exit_mode
-    if exit_mode == "chandelier":
+    # 模型可在持仓创建之后启用吊灯。原仓仍按原风控，可照常登记卖出，
+    # 也可通过填写 N 迁入吊灯；新建仓与主动换入吊灯模型仍须填写 N。
+    legacy = (existing and existing.get("type") == "simple" and
+              existing.get("model_id") == model_id and existing.get("atr_n") is None and
+              merged.get("atr_n") in (None, ""))
+    if exit_mode == "chandelier" and not legacy:
         prices, err = _chandelier_prices(merged, symbol)
         if err:
             return None, err
         clean.update(prices)
     else:
+        if existing and existing.get("atr_n") is not None and exit_mode != "chandelier":
+            # 原止损/保本是由 N 派生的。切回普通模式时以本次填写的风控三价为准。
+            merged.update({k: data.get(k) for k in _RISK_KEYS})
         enforce_risk = existing is None or any(k in data for k in _RISK_KEYS)
         prices, err = _parse_risk_prices(merged, enforce=enforce_risk)
         if err:
@@ -2396,7 +2431,7 @@ def get_trade(user_id, tid):
 _CHART_TRADE_FIELDS = (
     "id", "type", "status", "entry_date", "exit_date", "entry_price", "exit_price", "quantity",
     "model_id", "atr_n", "take_profit", "breakeven", "stop_loss", "ch_asof", "ch_stop",
-    "ch_armed", "ch_close", "ch_reason", "ch_held",
+    "ch_armed", "ch_close", "ch_reason", "ch_held", "ch_entry_scale", "ch_basis_verified",
 )
 
 
@@ -2601,7 +2636,8 @@ def update_trade(user_id, tid, data):
         if _chandelier_snapshot_stale(existing, clean):
             conn.execute(
                 "UPDATE trades SET ch_asof=NULL, ch_stop=NULL, ch_armed=NULL, "
-                "ch_close=NULL, ch_reason=NULL, ch_held=NULL, ch_expire=NULL "
+                "ch_close=NULL, ch_reason=NULL, ch_held=NULL, ch_expire=NULL, ch_pending=NULL, ch_pending_day=NULL, "
+                "ch_entry_scale=NULL, ch_reference_close=NULL, ch_basis_verified=NULL "
                 "WHERE id=? AND user_id=?",
                 (tid, user_id),
             )
@@ -2903,6 +2939,81 @@ def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=N
 
 
 # ── 持仓监控 ──
+def _queue_chandelier_close(conn, trade_id, asof):
+    row = conn.execute(
+        "SELECT entry_date, entry_price, atr_n, model_id, symbol, stop_loss, ch_asof, "
+        "ch_stop, ch_close, ch_armed, ch_held, ch_reason, ch_expire, ch_entry_scale, "
+        "ch_reference_close, ch_basis_verified FROM trades WHERE id=? AND entry_date < ?",
+        (trade_id, asof),
+    ).fetchone()
+    if row:
+        snapshot = dict(row)
+        if snapshot["ch_asof"] != asof:
+            # 停机期间错过了早盘。待正式日K齐备后，按这个交易日重新计算。
+            snapshot.update({k: None for k in snapshot if k.startswith("ch_")})
+            snapshot["ch_asof"] = asof
+        conn.execute(
+            "INSERT INTO chandelier_close_checks(trade_id, day, snapshot) VALUES(?,?,?) "
+            "ON CONFLICT(trade_id,day) DO UPDATE SET snapshot=excluded.snapshot WHERE done=0",
+            (trade_id, asof, json.dumps(snapshot, ensure_ascii=False)),
+        )
+
+
+def due_chandelier_closes(through_day):
+    """保留每个交易日当时的线，支持日K延迟发布以及进程重启后补确认。"""
+    import market_hours
+
+    conn = get_conn()
+    try:
+        positions = conn.execute(
+            "SELECT t.id, (SELECT MAX(q.day) FROM chandelier_close_checks q WHERE q.trade_id=t.id AND q.day<?) "
+            "AS previous, EXISTS(SELECT 1 FROM chandelier_close_checks q WHERE q.trade_id=t.id AND q.day=?) "
+            "AS queued FROM trades t JOIN models m ON m.id=t.model_id JOIN users u ON u.id=t.user_id "
+            "WHERE t.entry_date<? AND t.status='open' AND m.exit_mode='chandelier' AND t.atr_n>0 "
+            "AND (u.monitor_enabled=1 OR u.is_admin=1)",
+            (through_day, through_day, through_day),
+        ).fetchall()
+        for row in positions:
+            if row["previous"]:
+                next_day = market_hours.next_trading_day(row["previous"])
+                while next_day and next_day.date().isoformat() < through_day:
+                    _queue_chandelier_close(conn, row["id"], next_day.date().isoformat())
+                    next_day = market_hours.next_trading_day(next_day)
+            if not row["queued"]:
+                _queue_chandelier_close(conn, row["id"], through_day)
+        conn.commit()
+        rows = conn.execute(
+            "SELECT t.id, t.user_id, t.name, t.ch_pending, t.ch_pending_day, u.username, "
+            "m.exit_mode, q.snapshot, EXISTS(SELECT 1 FROM monitor_alerts a WHERE "
+            "a.trade_id=t.id AND a.trade_date=q.day AND a.alert_type IN ('ch_close_1449','ch_close_1454')) "
+            "AS had_preview, EXISTS(SELECT 1 FROM monitor_alerts a WHERE a.trade_id=t.id AND "
+            "((a.trade_date>=q.day AND a.alert_type IN ('ch_stop','ch_close_final')) OR "
+            "(a.trade_date=q.day AND a.alert_type='ch_close_clear'))) AS resolved "
+            "FROM chandelier_close_checks q JOIN trades t ON t.id=q.trade_id "
+            "JOIN users u ON u.id=t.user_id JOIN models m ON m.id=t.model_id "
+            "WHERE q.done=0 AND q.day<=? AND t.status='open' AND m.exit_mode='chandelier' "
+            "AND NOT EXISTS (SELECT 1 FROM chandelier_close_checks older "
+            "WHERE older.trade_id=t.id AND older.done=0 AND older.day<q.day) "
+            "AND (u.monitor_enabled=1 OR u.is_admin=1) ORDER BY q.day, t.id",
+            (through_day,),
+        ).fetchall()
+        return [{**dict(r), **json.loads(r["snapshot"]), "_close_snapshot": r["snapshot"]}
+                for r in rows]
+    finally:
+        conn.close()
+
+
+def finish_chandelier_check(position):
+    with closing(get_conn()) as conn, conn:
+        conn.execute(
+            "UPDATE chandelier_close_checks SET done=1 WHERE trade_id=? AND day=? AND snapshot=? "
+            "AND EXISTS(SELECT 1 FROM trades t WHERE t.id=trade_id AND t.ch_pending IS ? "
+            "AND t.ch_pending_day IS ?)",
+            (position["id"], position["ch_asof"], position["_close_snapshot"],
+             position.get("ch_pending"), position.get("ch_pending_day")),
+        )
+
+
 def list_monitored_positions(user_id=None):
     """授权用户 (管理员恒开 / monitor_enabled=1) 的 open 持仓, 且至少填了一个风控价。
 
@@ -2914,7 +3025,9 @@ def list_monitored_positions(user_id=None):
             "SELECT t.id, t.user_id, t.symbol, t.name, t.status, t.entry_date, "
             "t.entry_price, t.quantity, t.take_profit, t.stop_loss, t.breakeven, "
             "t.atr_n, t.model_id, t.ch_asof, t.ch_stop, t.ch_armed, t.ch_close, "
-            "t.ch_reason, t.ch_held, t.ch_expire, m.exit_mode, m.name AS model_name, "
+            "t.ch_entry_scale, t.ch_reference_close, t.ch_basis_verified, "
+            "t.ch_reason, t.ch_held, t.ch_expire, t.ch_pending, t.ch_pending_day, "
+            "m.exit_mode, m.name AS model_name, "
             "u.username, u.is_admin, u.monitor_enabled "
             "FROM trades t JOIN users u ON u.id = t.user_id "
             "LEFT JOIN models m ON m.id = t.model_id "
@@ -2942,7 +3055,8 @@ def list_chandelier_positions():
         rows = conn.execute(
             "SELECT t.id, t.user_id, t.symbol, t.name, t.entry_date, t.entry_price, "
             "t.atr_n, t.stop_loss, t.breakeven, t.ch_asof, t.ch_stop, t.ch_armed, "
-            "t.ch_close, t.ch_reason, t.ch_held, t.ch_expire, u.username "
+            "t.ch_entry_scale, t.ch_reference_close, t.ch_basis_verified, "
+            "t.ch_close, t.ch_reason, t.ch_held, t.ch_expire, t.ch_pending, t.ch_pending_day, t.model_id, u.username "
             "FROM trades t "
             "JOIN models m ON m.id = t.model_id "
             "JOIN users u ON u.id = t.user_id "
@@ -2956,20 +3070,28 @@ def list_chandelier_positions():
         conn.close()
 
 
-def save_chandelier_snapshot(trade_id, asof, levels):
-    """写入一笔持仓的当日吊灯快照。"""
+def save_chandelier_snapshot(trade_id, asof, levels, *, expected=None):
+    """写入计算时读到的那一版持仓；并行修改、平仓或另一轮已写入则重试。"""
     conn = get_conn()
     try:
-        conn.execute(
-            "UPDATE trades SET ch_asof=?, ch_stop=?, ch_armed=?, ch_close=?, "
-            "ch_reason=?, ch_held=?, ch_expire=? WHERE id=?",
-            (
-                asof, levels["stop"], 1 if levels["armed"] else 0,
-                levels["close"], levels["reason"], levels["held"],
-                1 if levels["expire"] else 0, trade_id,
-            ),
-        )
+        sql = ("UPDATE trades SET ch_asof=?, ch_stop=?, ch_armed=?, ch_close=?, "
+               "ch_reason=?, ch_held=?, ch_expire=?, ch_entry_scale=?, ch_reference_close=?, "
+               "ch_basis_verified=? WHERE id=? AND status='open'")
+        args = [asof, levels["stop"], int(levels["armed"]), levels["close"],
+                levels["reason"], levels["held"], int(levels["expire"]),
+                levels.get("entry_scale", 1.0), levels.get("reference_close"),
+                int(levels.get("basis_verified", True)), trade_id]
+        if expected is not None:
+            for key in ("symbol", "entry_date", "entry_price", "atr_n", "model_id",
+                        "ch_asof", "ch_entry_scale", "ch_basis_verified"):
+                sql += f" AND {key} IS ?"
+                args.append(expected.get(key))
+            sql += " AND EXISTS (SELECT 1 FROM models WHERE id=trades.model_id AND exit_mode='chandelier')"
+        saved = conn.execute(sql, args).rowcount == 1
+        if saved:
+            _queue_chandelier_close(conn, trade_id, asof)
         conn.commit()
+        return saved
     finally:
         conn.close()
 
@@ -3037,6 +3159,60 @@ def list_hold_expire_positions():
         conn.close()
 
 
+def record_chandelier_alert(pos, trade_date, alert):
+    """持仓输入仍有效时，原子完成提醒去重、记录和跌停待卖状态转换。"""
+    kind = alert["alert_type"]
+    tid = pos["id"]
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        snapshot = pos.get("_close_snapshot")
+        if snapshot is not None and not conn.execute(
+            "SELECT 1 FROM chandelier_close_checks WHERE trade_id=? AND day=? AND snapshot=? AND done=0",
+            (tid, trade_date, snapshot),
+        ).fetchone():
+            return False
+        row = conn.execute(
+            "SELECT t.symbol, t.entry_date, t.entry_price, t.atr_n, t.model_id, t.ch_pending, t.ch_pending_day "
+            "FROM trades t JOIN models m ON m.id=t.model_id "
+            "JOIN users u ON u.id=t.user_id "
+            "WHERE t.id=? AND t.user_id=? AND t.status='open' AND m.exit_mode='chandelier' "
+            "AND (u.is_admin=1 OR u.monitor_enabled=1)",
+            (tid, pos["user_id"]),
+        ).fetchone()
+        if row is None or any(row[k] != pos[k] for k in row.keys() if k in pos):
+            return False
+        if row["ch_pending"] and (kind != "ch_stop" or (row["ch_pending_day"] or "") > trade_date):
+            return False
+        # 当天盘中止损、最终退出与收回预警三者互斥；两个预警窗口各一次。
+        existing = conn.execute(
+            "SELECT 1 FROM monitor_alerts WHERE trade_id=? AND ("
+            "(trade_date=? AND alert_type IN (?, 'ch_stop', 'ch_close_final', 'ch_close_clear')) OR "
+            "(trade_date>? AND alert_type IN ('ch_stop', 'ch_close_final', 'ch_pending'))) LIMIT 1",
+            (tid, trade_date, kind, trade_date),
+        ).fetchone()
+        if existing:
+            return False
+        if kind == "ch_pending":
+            conn.execute("UPDATE trades SET ch_pending=?, ch_pending_day=? WHERE id=?",
+                         (alert["pending_reason"], trade_date, tid))
+        elif row["ch_pending"]:
+            conn.execute("UPDATE trades SET ch_pending=NULL, ch_pending_day=NULL WHERE id=?", (tid,))
+        conn.execute(
+            "INSERT INTO monitor_alerts(user_id, trade_id, symbol, alert_type, "
+            "trade_date, fired_at, price, detail) VALUES(?,?,?,?,?,?,?,?)",
+            (pos["user_id"], tid, pos["symbol"], kind, trade_date, _now_iso(),
+             alert["price"], alert["detail"]),
+        )
+        if snapshot is not None:
+            conn.execute("UPDATE chandelier_close_checks SET done=1 WHERE trade_id=? AND day=?",
+                         (tid, trade_date))
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
 def insert_monitor_alert(user_id, trade_id, symbol, alert_type, trade_date,
                          price=None, detail=None):
     """写入一条监控告警。返回 row id。"""
@@ -3064,6 +3240,7 @@ def prune_monitor_alerts(retention_days=None):
     conn = get_conn()
     try:
         cur = conn.execute("DELETE FROM monitor_alerts WHERE fired_at < ?", (cutoff,))
+        conn.execute("DELETE FROM chandelier_close_checks WHERE done=1 AND day<?", (cutoff[:10],))
         conn.commit()
         return cur.rowcount
     finally:

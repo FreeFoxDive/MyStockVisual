@@ -499,6 +499,7 @@ assert.deepEqual(calls, [['quote', ['002935.SZ'], true, false], ['quote', ['0029
             + _extract_fn(self.src, "pickOpenRiskPrices") + "\n"
             + _extract_fn(self.src, "priceLineLabel") + "\n"
             + _extract_fn(self.src, "priceLineItem") + "\n"
+            + _extract_fn(self.src, "chartRiskScale") + "\n"
             + _extract_fn(self.src, "buildRiskLineItems") + "\n"
             + "const ENV = { on: true };\n"
             + "function riskOn() { return ENV.on; }\n"
@@ -599,7 +600,7 @@ assert.deepEqual(calls, [['quote', ['002935.SZ'], true, false], ['quote', ['0029
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
     def test_index_last_price_uses_previous_session_on_both_charts(self):
         functions = ("chartQuoteDay", "chartPriceSnapshot", "priceLineLabel", "priceLineItem",
-                     "buildLastPriceLine", "buildRiskLineItems", "buildKlineMarkLines", "updateLivePriceLine")
+                     "buildLastPriceLine", "chartRiskScale", "buildRiskLineItems", "buildKlineMarkLines", "updateLivePriceLine")
         script = "\n".join(_extract_fn(self.src, name) for name in functions) + """
 const symbol = '000001.SH', day = '2026-11-25';
 const daily = { symbol, period: '1d', klines: [
@@ -703,6 +704,7 @@ console.log(JSON.stringify(results));
             + _extract_fn(self.src, "chartQuoteDay") + "\n"
             + _extract_fn(self.src, "chartPriceSnapshot") + "\n"
             + _extract_fn(self.src, "buildLastPriceLine") + "\n"
+            + _extract_fn(self.src, "chartRiskScale") + "\n"
             + _extract_fn(self.src, "buildRiskLineItems") + "\n"
             + _extract_fn(self.src, "buildKlineMarkLines") + "\n"
             + "function riskOn() { return true; }\n"
@@ -888,6 +890,24 @@ class PositionTradesSyncTest(unittest.TestCase):
         self.assertLess(current.index("loadTrades(STATE.symbol)"), current.index("fetchIntraday()"))
         self.assertIn("resetSidePanelData()", current)
 
+    @unittest.skipUnless(shutil.which("node"), "需要 node")
+    def test_foreground_refreshes_until_today_is_verified(self):
+        script = _extract_fn(self.src, "refreshChandelierSnapshot") + """
+const symbol = '000001.SZ', t = {status:'open', exit_mode:'chandelier', atr_n:1, ch_asof:'2026-11-17'};
+const STATE = {symbol, _marketLoadedSymbol:symbol, trades:[t]};
+const document = {hidden:false}, marketClock = {state:{isTradingDay:true}};
+const calls = [], loadTrades = s => calls.push(s), localDay = () => '2026-11-18';
+let now = 1e12;
+Date.now = () => now;
+refreshChandelierSnapshot();
+refreshChandelierSnapshot();
+now += 60000; t.ch_asof = localDay(); refreshChandelierSnapshot();
+now += 60000; t.ch_basis_verified = true; refreshChandelierSnapshot();
+process.stdout.write(JSON.stringify(calls));
+"""
+        out = subprocess.run(["node", "-e", script], capture_output=True, check=True)
+        self.assertEqual(json.loads(out.stdout), ["000001.SZ"] * 2)
+
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
     def test_stale_response_does_not_clobber_new_data(self):
         script = (
@@ -928,7 +948,7 @@ class MarkLineLayoutRenderTest(unittest.TestCase):
 
     def _run(self, payload):
         fns = ["stackTags", "tagLabelPos", "priceLineLabel", "priceLineItem",
-               "chartQuoteDay", "chartPriceSnapshot", "buildLastPriceLine", "buildRiskLineItems",
+               "chartQuoteDay", "chartPriceSnapshot", "buildLastPriceLine", "chartRiskScale", "buildRiskLineItems",
                "buildKlineMarkLines", "spanPx", "cacheGridRects", "chartModel", "priceYMapper",
                "tagBars", "tagColumnCtx", "layoutPriceTagSlots"]
         script = (
@@ -1088,15 +1108,16 @@ class MarkLineLayoutRenderTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
     def test_chandelier_chart_lines(self):
-        from datetime import datetime
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = "2026-11-18"
         script = (
             _extract_const(self.src, "RISK_ITEMS") + "\n"
+            + "const VisualMarketClock = { shanghaiDay: () => '2026-11-18' };\n"
             + _extract_fn(self.src, "localDay") + "\n"
             + _extract_fn(self.src, "openPositions") + "\n"
             + _extract_fn(self.src, "pickOpenRiskPrices") + "\n"
             + _extract_fn(self.src, "priceLineLabel") + "\n"
             + _extract_fn(self.src, "priceLineItem") + "\n"
+            + _extract_fn(self.src, "chartRiskScale") + "\n"
             + _extract_fn(self.src, "buildRiskLineItems") + "\n"
             + "function riskOn() { return true; }\n"
             + "function C() { return { riskTp: '#c97a00', riskBe: '#1565c0', riskSl: '#7b3fa0', riskFg: '#f0f0f0' }; }\n"
@@ -1110,6 +1131,39 @@ class MarkLineLayoutRenderTest(unittest.TestCase):
         proc = subprocess.run(["node", "-e", script], capture_output=True, check=True)
         labels = json.loads(proc.stdout.decode("utf-8"))
         self.assertEqual(labels, ["保本止损 10.10", "吊灯回撤 10.60"])
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node")
+    def test_hfq_chart_uses_same_day_scale_in_all_periods(self):
+        fns = ("chartQuoteDay", "chartRiskScale", "priceLineLabel", "priceLineItem", "buildRiskLineItems",
+               "refreshRiskDailyAnchor")
+        script = "\n".join(_extract_fn(self.src, n) for n in fns) + """
+const assert = require('node:assert/strict');
+const symbol = '000001.SZ', day = '2026-11-18';
+const daily = {date:day,open:50,close:51};
+const q = {quote_trade_date:day, open:10, last_price:10.5};
+const marketStore = {quotes:{[symbol]:q}};
+const STATE = {symbol,period:'1d',risk:{stop_loss:9.5,close_line:9.8},
+  riskItems:[{key:'stop_loss',label:'盘中止损'},{key:'close_line',label:'吊灯回撤'}],
+  klineData:{symbol,meta:{adjust:'hfq'},klines:[daily]}};
+const riskOn=()=>true, C=()=>({}), fmtPrice3=String, document={hidden:false};
+const ys=()=>buildRiskLineItems().map(x=>x.yAxis);
+let loads=0, redraws=0;
+const fetch=async url=>{loads++; return {ok:true,json:async()=>({symbol,meta:{adjust:'hfq'},bars:[daily]})};};
+function updateChart(){redraws++;}
+(async()=>{
+  assert.deepEqual(ys(),[47.5,49]); // 最新价与后复权K线尾价为不同采样时刻
+  assert.equal(buildRiskLineItems()[0].label.formatter,'盘中止损 9.5');
+  q.quote_trade_date = '2026-11-17'; assert.deepEqual(ys(),[]);
+  q.quote_trade_date = day;
+  STATE.period='1w'; STATE.klineData.klines=[{date:day,open:35,close:51}];
+  assert.deepEqual(ys(),[]);
+  await refreshRiskDailyAnchor(); assert.deepEqual(ys(),[47.5,49]);
+  STATE.period='1M'; await refreshRiskDailyAnchor(); assert.deepEqual(ys(),[47.5,49]);
+  assert.equal(loads,1); assert.equal(redraws,1);
+  STATE.period='intraday'; assert.deepEqual(ys(),[9.5,9.8]);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+        subprocess.run(["node", "-e", script], capture_output=True, check=True)
 
 
 if __name__ == "__main__":

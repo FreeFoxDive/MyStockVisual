@@ -3315,6 +3315,107 @@ def get_daily_bars(symbol, dates):
 _DAILY_BARS_BATCH = 100
 
 
+def get_final_daily_bars(symbols, day):
+    """按交易日取未复权日 K。当日源可能滞后，须用收市后的交易所行情或盘后仓核对。"""
+    import daily_chart_store
+
+    target = dt_mod.date.fromisoformat(day)
+    now = market_hours.now()
+    end = dt_mod.datetime.combine(target, dt_mod.time(15))
+    if now < end or not market_hours.is_trading_day(day):
+        return {}
+    cst = dt_mod.timezone(dt_mod.timedelta(hours=8))
+    close_ts = end.replace(tzinfo=cst).timestamp()
+    now_ts = now.replace(tzinfo=cst).timestamp()
+    end_ms = int(close_ts * 1000)
+    symbols = list(dict.fromkeys(symbols))
+    bars = {}
+    published = daily_chart_store.current_as_of()
+    store = daily_chart_store.open_store() if published and published >= day else None
+    for i in range(0, len(symbols), _DAILY_BARS_BATCH):
+        batch = symbols[i:i + _DAILY_BARS_BATCH]
+        try:
+            _take_af_daily_kline_token(batch[0])
+            frames = get_af().klines.batch(batch, period="1d", count=20, adjust=_af_adjust("none"),
+                                         end_time=end_ms, to_dataframe=True) or {}
+        except Exception as exc:
+            log.warning("收盘日K未就绪 %s %s: %s", day, batch[0], _sanitize_error(exc))
+            continue
+        for symbol in batch:
+            frame = frames.get(symbol)
+            if frame is None or not {"open", "high", "low", "close", "volume"}.issubset(frame):
+                continue
+            df = _normalize(frame, min_bars=1, preserve_ohlc=True)
+            if df is None or not isinstance(df.index, pd.DatetimeIndex):
+                continue
+            df = df[~df.index.duplicated(keep="last")].sort_index()
+            matched = df[df.index.strftime("%Y-%m-%d") == day]
+            if matched.empty:
+                # 停牌常常没有占位 K。两个历史源都覆盖该段且都没有成交，
+                # 才能结清这个交易日，让复牌后的检查继续。
+                if target >= now.date() or df.index.min().date() >= target:
+                    continue
+                history = store.frame(symbol) if store and published > day else None
+                if history is None:
+                    # 独立运行监控时可能没有本地图表仓。只在缺少未复权日K时
+                    # 取另一口径，区分真实停牌缺档和暂时落后的历史数据。
+                    try:
+                        count = _daily_lookback_count(now.date(), target)
+                        history = fetch_af_history(symbol, "1d", count, "forward", int(now_ts * 1000))
+                    except Exception as exc:
+                        log.warning("收盘缺档尚待核对 %s %s: %s", symbol, day, _sanitize_error(exc))
+                        continue
+                target_stamp = pd.Timestamp(day)
+                if history is not None and not history.empty:
+                    covers = history.index.min() < target_stamp < history.index.max()
+                    if covers and (target_stamp not in history.index or history.at[target_stamp, "volume"] == 0):
+                        bars[symbol] = {"date": day, "volume": 0}
+                continue
+            row = matched.iloc[-1]
+            if pd.isna(row["volume"]) or not np.isfinite(row["volume"]) or row["volume"] < 0:
+                continue
+            if row["volume"] == 0:
+                bars[symbol] = {"date": day, "volume": 0}
+                continue
+            bar = _row_to_daily_bar(target, row)
+            if bar is None:
+                continue
+            bar["prev_close"] = _safe_float(row.get("prev_close", row.get("pre_close")))
+            bar["limit_down"] = _safe_float(row.get("limit_down"))
+            prior = df[(df.index < matched.index[-1]) & (df["volume"] > 0)]
+            bar["prior_raw_close"] = _safe_float(prior["close"].iloc[-1]) if not prior.empty else None
+            bars[symbol] = bar
+    if target != now.date() or not bars:
+        return bars
+    # 只有发布的当日仓可以作证，图表路径拼接的当日快照可能仍是盘中价。
+    confirmed = {}
+    for symbol, bar in bars.items():
+        frame = store.frame(symbol) if store else None
+        if frame is not None and pd.Timestamp(day) in frame.index:
+            final = frame.loc[pd.Timestamp(day)]
+            same_volume_status = (bar["volume"] == 0) == (final["volume"] == 0)
+            if same_volume_status and (not bar["volume"] or all(
+                    bar[k] is not None and np.isclose(bar[k], final[k], atol=.0005, rtol=0)
+                    for k in ("open", "high", "low", "close"))):
+                confirmed[symbol] = bar
+    missing = [s for s in bars if s not in confirmed]
+    if missing:
+        quotes = fetch_quotes(missing, fresh=True, only_requested=True)
+        for symbol, quote in quotes.items():
+            ts = _safe_epoch(quote.get("timestamp"))
+            if symbol not in missing or not ts or not close_ts <= ts <= now_ts:
+                continue
+            bar = bars[symbol]
+            if not bar["volume"] and quote.get("volume") == 0:
+                confirmed[symbol] = bar
+            elif bar["volume"] and (quote.get("volume") or 0) > 0 and all(
+                   bar[k] is not None and quote.get(q) is not None
+                   and np.isclose(bar[k], quote[q], atol=.0005, rtol=0)
+                   for k, q in (("open", "open"), ("high", "high"), ("low", "low"), ("close", "last_price"))):
+                confirmed[symbol] = {**bar, "prev_close": quote.get("prev_close") or bar["prev_close"]}
+    return confirmed
+
+
 def _daily_none_cache_key(symbol):
     """未复权日K磁盘缓存的复权口径与数据源链, 与 fetch_kline_ex 一致。"""
     adj = kline_source.normalize_adjust("none")
