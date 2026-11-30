@@ -99,13 +99,66 @@ class HoverGhostBehaviorTest(unittest.TestCase):
         self.assertEqual(tag["col"], "left")
         self.assertEqual(tag["y"], seg["y1"])
 
-    def test_vline_hover_draws_vertical_line_without_tag(self):
+    def test_vline_hover_leaves_foreground_overlay_clear(self):
         out = self._run([{"tool": "vline", "hover": {"idx": 3, "price": 12.5}}])[0]
-        self.assertEqual(len(out["segs"]), 1)
-        seg = out["segs"][0]
-        self.assertEqual((seg["y1"], seg["y2"]), (10, 300), "全高 (网格上下缘)")
-        self.assertEqual(seg["x1"], 40 + 3 * 10, "竖线画在悬停 bar 的投影上")
+        self.assertEqual(out["segs"], [])
         self.assertEqual(out["tags"], [], "竖线定位的是日期, 不挂价格签")
+
+    def test_vline_preview_and_selected_line_render_behind_candles(self):
+        script = "\n".join(_extract_fn(self.src, name) for name in
+                           ("chartModel", "priceYMapper", "drawMapper", "syncVerticalLines", "paintDrawing"))
+        script += r"""
+const assert = require('node:assert/strict');
+const echarts = require(process.argv[1]), Drawings = require(process.argv[2]);
+const chart = echarts.init(null, null, {renderer:'svg', ssr:true, width:600, height:400});
+const bars = Array.from({length:10}, (_, i) => ({date:'day'+i, open:10, close:12, low:4, high:20}));
+const ctx = {n:bars.length, bars, dateMap:Drawings.buildDateIndexMap(bars, '1d')};
+const d = Drawings.createDrawing('vline', [{t:'day2', p:12}]);
+const dr = {drawings:[d], selectedId:d.id, tool:'vline', _hover:{idx:3}};
+const STATE = {chart, klineData:{klines:bars}, draw:dr};
+try {
+  chart.setOption({animation:false, grid:{left:60,right:80,top:10,height:250},
+    xAxis:{type:'category',data:ctx.dateMap.dates}, yAxis:{min:0,max:24}, dataZoom:[{type:'inside'}],
+    series:[{type:'candlestick', data:bars.map(b=>[b.open,b.close,b.low,b.high])}]});
+  function check() {
+    const P = drawMapper();
+    syncVerticalLines(chart, P, ctx);
+    const children = dr._verticalLayer.group.children();
+    const handle = children.find(el => el.type === 'circle');
+    assert.equal(handle.shape.cx, P.x(2));
+    for (const idx of [2,3]) {
+      const parts = children.filter(el => el.type === 'line' && el.shape.x1 === P.x(idx));
+      const outerDash = idx === 3 ? [4,4] : null;
+      const high = P.y(bars[idx].high), low = P.y(bars[idx].low);
+      assert.deepEqual(parts.map(el => [el.shape.y1,el.shape.y2,el.style.lineDash]), [
+        [P.grid.top,high-19,outerDash], [high-19,high-4,[3,3]],
+        [low+4,low+19,[3,3]], [low+19,P.grid.bottom,outerDash],
+      ]);
+    }
+    const list = chart.getZr().storage.getDisplayList(true);
+    const candle = chart.getModel().getSeriesByIndex(0).getData().getItemGraphicEl(0);
+    for (const el of children) {
+      assert(list.includes(el) && list.indexOf(el) < list.indexOf(candle));
+      assert(el.__clipPaths.length > 0);
+    }
+    paintDrawing(null, d, P, ctx, true, []);  // 前景 canvas 不得再画同一条线或手柄
+    return handle.shape.cx;
+  }
+  const initial = check();
+  chart.dispatchAction({type:'dataZoom', startValue:1, endValue:5});
+  assert.notEqual(check(), initial);
+  bars[2].high = 21;
+  bars[3].low = 3;
+  check(); // 同一缩放范围内更新高低价也要重绘过渡段
+  bars[2].high = bars[2].low = 11;
+  check(); // 一字线的两个端点重合，仍留出两侧空隙
+  const group = dr._verticalLayer.group;
+  syncVerticalLines(chart, null, null);
+  assert(!chart.getZr().storage.getRoots().includes(group));
+} finally { chart.dispose(); }
+"""
+        run_node(script, str(_VISUAL_DIR / "static/vendor/echarts-5.5.0.min.js"),
+                 str(_VISUAL_DIR / "static/js/drawings.js"))
 
     def test_no_ghost_for_other_tools(self):
         out = self._run([

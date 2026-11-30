@@ -247,6 +247,7 @@ class DrawRepaintBehaviorTest(unittest.TestCase):
             _extract_fn(self.src, "chartModel") + "\n"
             + _extract_fn(self.src, "priceYMapper") + "\n"
             + _extract_fn(self.src, "drawMapper") + "\n"
+            + _extract_fn(self.src, "syncVerticalLines") + "\n"
             + _extract_fn(self.src, "_renderDrawingsNow") + "\n"
             + _extract_fn(self.src, "redrawDrawings") + "\n"
             + _HARNESS

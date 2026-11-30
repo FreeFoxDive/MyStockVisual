@@ -1621,6 +1621,7 @@ const STATE = {
     _autoLines: null,    // 自动建议线缓存
     _autoKey: null,
     _labels: [],         // updateChart 的面板标签 graphic (重绘时合并)
+    _verticalLayer: null, // 蜡烛下方的垂直线组及其上次绘制参数
     _raf: false,
     _rafAgain: false,    // rAF 排期期间又被请求重绘 (不能吞掉这一帧之后的请求)
     _retry: 0,           // 连续补绘帧数 (投影未就绪时重排, 有上限)
@@ -4617,7 +4618,10 @@ function requestBarPatchDraw() {
   if (STATE._barPaint) return;
   STATE._barPaint = requestAnimationFrame(() => {
     STATE._barPaint = null;
-    if (patchLastBarOnChart()) STATE._lastBarPatchDrawAt = Date.now();
+    if (patchLastBarOnChart()) {
+      STATE._lastBarPatchDrawAt = Date.now();
+      if (STATE.draw?._verticalLayer) redrawDrawings();
+    }
   });
 }
 
@@ -8326,7 +8330,74 @@ document.addEventListener('click', (e) => {
       && !pop.contains(e.target) && !e.target.closest('.cfg-mini')) closeParamPop();
 });
 
+// 垂直线与蜡烛共用 zrender 的绘制顺序。线、手柄和悬停预览都在蜡烛 (z=2) 下方。
+function syncVerticalLines(chart, P, ctx) {
+  const dr = STATE.draw;
+  const lines = [];
+  if (P) {
+    for (const d of dr.drawings) {
+      if (d.type !== 'vline') continue;
+      const g = Drawings.geom(d, P, ctx);
+      if (g.x < P.grid.left || g.x > P.grid.right) continue;
+      lines.push({ x: g.x, color: d.style.color, width: d.style.width,
+        dash: d.style.dash ? [6, 4] : null, handleY: d.id === dr.selectedId ? g.raw.y : null });
+    }
+    if (dr.tool === 'vline' && dr._hover && !dr._priceEdit && !dr.draft) {
+      const x = P.x(Math.round(dr._hover.idx)); // 落线时日期锚点也取整到同一根 bar
+      if (x >= P.grid.left && x <= P.grid.right) {
+        lines.push({ x, color: '#e6a23c', width: 1, dash: [4, 4] });
+      }
+    }
+  }
+  for (const line of lines) {
+    const bar = ctx.bars[Math.round(P.idxAt(line.x))];
+    if (bar && Number.isFinite(bar.high) && Number.isFinite(bar.low)) {
+      line.highY = P.y(bar.high);
+      line.lowY = P.y(bar.low);
+    }
+  }
+  // 缓存包含影线端点：盘中创新高/低或价格轴缩放时重算过渡段。
+  const key = lines.length ? JSON.stringify([P.grid, lines]) : null;
+  if (key === (dr._verticalLayer?.key ?? null)) return;
+  const zr = chart.getZr();
+  if (dr._verticalLayer) {
+    zr.remove(dr._verticalLayer.group);
+    dr._verticalLayer = null;
+  }
+  if (!lines.length) return;
+  const { left, right, top, bottom } = P.grid;
+  const group = new echarts.graphic.Group({ silent: true });
+  group.setClipPath(new echarts.graphic.Rect({ shape: { x: left, y: top, width: right - left, height: bottom - top } }));
+  for (const line of lines) {
+    const segment = (start, end, dash) => {
+      const y1 = Math.max(top, start), y2 = Math.min(bottom, end);
+      if (y1 >= y2) return;
+      group.add(new echarts.graphic.Line({ silent: true, z: 1,
+        shape: { x1: line.x, x2: line.x, y1, y2 },
+        style: { stroke: line.color, lineWidth: line.width, lineDash: dash } }));
+    };
+    if (Number.isFinite(line.highY) && Number.isFinite(line.lowY) && line.highY <= line.lowY) {
+      const gap = 4, transition = 15; // CSS 像素，缩放后端点间隔保持可辨
+      const upper = line.highY - gap, lower = line.lowY + gap;
+      segment(top, upper - transition, line.dash);
+      segment(upper - transition, upper, [3, 3]);
+      segment(lower, lower + transition, [3, 3]);
+      segment(lower + transition, bottom, line.dash);
+    } else {
+      segment(top, bottom, line.dash); // 未来日期尚无蜡烛
+    }
+    if (line.handleY != null) {
+      group.add(new echarts.graphic.Circle({ silent: true, z: 1, z2: 1,
+        shape: { cx: line.x, cy: line.handleY, r: Drawings.HANDLE_R },
+        style: { fill: '#fff', stroke: line.color, lineWidth: 2 } }));
+    }
+  }
+  zr.add(group);
+  dr._verticalLayer = { key, group };
+}
+
 function paintDrawing(c2, d, P, ctx, selected, tags) {
+  if (d.type === 'vline') return;
   const g = Drawings.geom(d, P, ctx);
   if (!g) return;
   const color = d.style.color, width = d.style.width, dash = d.style.dash ? [6, 4] : [];
@@ -8348,9 +8419,6 @@ function paintDrawing(c2, d, P, ctx, selected, tags) {
       const tag = { id: 'px:' + d.id, text: fmtPrice3(g.price), x: P.grid.left, y: g.y,
         bg: color, col: tagColumnOf(P.grid.left, P.grid) };
       if (tags) tags.push(tag); else paintTag(c2, tag.text, tag.x, tag.y, tag.bg, P.grid);
-      break;
-    case 'vline':
-      strokeSeg(c2, g.x, P.grid.top, g.x, P.grid.bottom, color, width, dash);
       break;
     case 'poly': {
       if (g.pts.length < 2) break;
@@ -8524,24 +8592,19 @@ function ghostToolActive() {
   return STATE.draw.tool === 'hline' || STATE.draw.tool === 'vline';
 }
 
-/** 单点工具 (水平线/垂直线) 的悬停预览: 鼠标移动时给出一条跟手虚线。
+/** 水平线的悬停预览。垂直线预览由 syncVerticalLines 绘制在蜡烛下方。
  *  水平线额外挂价格签 (走 tags/tagColumnOf, 与已落线的左缘价签同列避让)。
  *  坐标取磁吸后的悬停点, 与落子口径同源 —— 预览停在哪, 点下去就画在哪。
  *  正在输入数值时不再叠加 (屏幕上的线已经是编辑结果)。 */
 function paintHoverGhost(c2, P, ctx, tags) {
   const dr = STATE.draw;
-  if (!dr._hover || dr._priceEdit || !ghostToolActive()) return;
+  if (!dr._hover || dr._priceEdit || dr.tool !== 'hline') return;
   const color = '#e6a23c';
-  if (dr.tool === 'hline') {
-    const y = P.y(dr._hover.price);
-    strokeSeg(c2, P.grid.left, y, P.grid.right, y, color, 1, [4, 4]);
-    const tag = { id: 'ghost', text: fmtPrice3(dr._hover.price), x: P.grid.left, y,
-      bg: color, col: tagColumnOf(P.grid.left, P.grid) };
-    if (tags) tags.push(tag); else paintTag(c2, tag.text, tag.x, tag.y, tag.bg, P.grid);
-  } else {
-    const x = P.x(dr._hover.idx);
-    strokeSeg(c2, x, P.grid.top, x, P.grid.bottom, color, 1, [4, 4]);
-  }
+  const y = P.y(dr._hover.price);
+  strokeSeg(c2, P.grid.left, y, P.grid.right, y, color, 1, [4, 4]);
+  const tag = { id: 'ghost', text: fmtPrice3(dr._hover.price), x: P.grid.left, y,
+    bg: color, col: tagColumnOf(P.grid.left, P.grid) };
+  if (tags) tags.push(tag); else paintTag(c2, tag.text, tag.x, tag.y, tag.bg, P.grid);
 }
 
 function _renderDrawingsNow() {
@@ -8555,6 +8618,7 @@ function _renderDrawingsNow() {
   if (paint && !P) return false; // 保留上一帧, 由 redrawDrawings 下一帧补绘
   const c2 = drawOverlayCtx();
   if (!c2) return false;
+  syncVerticalLines(chart, P, dctx);
   // 无画线上下文 (分时, 或 K 线数据未就绪): 画不了画线, 但面板名标签仍要画 ——
   // 分时的 VOL/MACD 标签就靠这一支, 与 K 线周期共用同一份 _labels 与同一条绘制路径。
   if (!dctx) { paintLabels(c2, STATE.draw._labels); positionDrawMenu(); return true; }
