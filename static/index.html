@@ -1579,7 +1579,8 @@ const STATE = {
   _periodRelayoutTimer: 0, // 周期条宽度重量的去抖定时器
   _tagKeys: '',          // 签位签名: 变了才重推 markLine / 重绘画线层
   _tagRefreshPending: false, // 建图后签位重排已排队 (rendered 事件 + 延时兜底)
-  chips: null,           // 筹码分布 (/api/chips, 仅日K股票)
+  chips: null,           // 当前标的、周期的筹码分布 (/api/chips)
+  _chipsView: null,
   premium: null,         // ETF 溢价 {symbol, period, map:{date:val}} (/api/kline/deferred)
   _klineAbort: null,     // 取消浏览器接收；服务端工作由后端并发上限约束
   _requestSeq: 0,
@@ -2583,20 +2584,30 @@ function onSystemThemeChange() {
 // ═══════════════════════════════════════════════════════════════
 // DATA FETCHING
 // ═══════════════════════════════════════════════════════════════
-/** 缓存命中后，服务端返回同一份 K 线时不再整图重绘一次。 */
+/** K 线窗口的复权、收盘确认和预热数据也会影响绘图。bar 与已画窗口逐字段比较。 */
 function klineRenderKey(data) {
-  const bars = (data && data.klines) || [];
-  return [data && data.symbol, data && data.period, STATE.adjust, bars.length,
-    data?._closeBarQuoteKey,
-    data?.warmup_closes?.join(','),
-    data?.history_warmup?.flat().join(','),
-    ...bars.map(k => [k.date, k.open, k.high, k.low, k.close, k.volume, k.amount].join(','))].join('|');
+  return JSON.stringify([data.symbol, data.period, STATE.adjust, data.meta?.adjust,
+    data._closeBarQuoteKey, data.warmup_closes, data.history_warmup]);
+}
+
+function sameKlineBars(current, next) {
+  return current.length === next.length && next.every((bar, i) => {
+    const prior = current[i];
+    if (bar === prior) return true;
+    const fields = Object.keys(bar);
+    return fields.length === Object.keys(prior).length && fields.every(field => bar[field] === prior[field]);
+  });
 }
 function renderFetchedKline(data) {
-  const key = klineRenderKey(data);
-  if (key === STATE._fetchedKlineRenderKey) return false;
+  const drawn = STATE._drawnKlineWindow;
+  if (drawn?.renderKey === klineRenderKey(data) && drawn.dates.length === data.klines.length
+      && sameKlineBars(drawn.klines, data.klines)) {
+    // tooltip 持有建图时的 bars。等价回包复用该数组，后续实时补丁才能同步到提示框。
+    data.klines = drawn.klines;
+    STATE._periodSwitching = false;
+    return false;
+  }
   if (!updateChart(false)) return false;
-  STATE._fetchedKlineRenderKey = key;
   STATE._periodSwitching = false;
   return true;
 }
@@ -2980,7 +2991,12 @@ async function fetchData(opts) {
   STATE._lastBarAt = Date.now();
   if (!silent) STATE._foregroundLoading = true;
   cancelPremium();
-  if (!silent && !retainPanels) STATE.chips = null;
+  const chipsView = symbol + ':' + period;
+  if (STATE._chipsView !== chipsView) {
+    STATE._chipsView = chipsView;
+    STATE.chips = null;
+    STATE._chipsPending = null;
+  }
   const cacheKey = `vk_${symbol}_${period}_${STATE.adjust}`;
   // SSE 快照流由 loadCurrent()/ensureQuoteStream() 统一管理, 此处不再随 fetchData 重启
 
@@ -3105,10 +3121,7 @@ async function fetchData(opts) {
       document.getElementById('btn-refresh')?.classList.remove('loading');
       if (STATE.chart) STATE.chart.hideLoading();
     }
-    if (!silent) {
-      fetchChips(data.symbol);
-    }
-    if (retainPanels && isChipPeriod(period)) fetchChips(data.symbol);
+    if (!silent || retainPanels) fetchChips(data.symbol);
     fetchPremium(data.symbol, data.period, count, fetchTs, !silent);  // 慢派生字段异步补齐
   } catch (e) {
     if (e && e.name === 'AbortError') return;  // 已被新的切换取消, 不是错误
@@ -3195,46 +3208,39 @@ async function fetchChips(symbol) {
   if (!isChipPeriod(STATE.period)) return;
   if (!document.getElementById('chk-chip').checked) return;
   symbol = symbol || STATE.symbol;
+  if (symbol !== STATE.symbol) return;
   const period = STATE.period;
   const pending = STATE._chipsPending;
   if (pending && pending.symbol === symbol && pending.period === period) return;
-  STATE._chipsPending = { symbol, period };
+  const task = { symbol, period };
+  STATE._chipsPending = task;
   STATE._lastChipsAt = Date.now();
   const key = `vc_${symbol}_${period}`;
   const session = marketClock.state.today + ':' + marketClock.state.phase;
-  let hasLocal = false;
+  const apply = data => {
+    const chips = data.chips || null;
+    if (JSON.stringify(chips) === JSON.stringify(STATE.chips)) return;
+    STATE.chips = chips;
+    if (document.getElementById('chk-chip').checked) updateChart(false);
+  };
+  let cached;
+  try { cached = JSON.parse(localStorage.getItem(key)); } catch (e) { /* 损坏的缓存交给网络刷新 */ }
   try {
-    const raw = localStorage.getItem(key);
-    if (raw) {
-      const cached = JSON.parse(raw);
-      if (Date.now() - cached.ts < 60000 && cached.data && cached.session === session) {
-        STATE.chips = cached.data.chips || null;
-        hasLocal = true;
-        if (STATE.symbol === symbol && STATE.period === period) updateChart(false);
-      }
+    if (cached?.session === session && cached.data && Date.now() - cached.ts < 60000) {
+      apply(cached.data);
+      return;
     }
-  } catch (e) { /* ignore */ }
-  if (hasLocal) {
-    STATE._chipsPending = null;
-    return;
-  }
-  try {
     const resp = await fetch(`/api/chips?symbol=${encodeURIComponent(symbol)}&period=${period}`);
     if (!resp.ok) return;
     const data = await resp.json();
-    if (STATE.symbol !== symbol || STATE.period !== period) return; // 已切股/切周期
-    STATE.chips = data.chips || null;
+    if (STATE._chipsPending !== task || STATE.symbol !== symbol || STATE.period !== period) return;
     try {
       localStorage.setItem(key, JSON.stringify({ ts: Date.now(), session, data }));
       _cleanLocalStorage();
     } catch (e) { /* quota */ }
-    if (STATE.symbol === symbol && STATE.period === period) updateChart(false);
-  } catch (e) {
-    if (!hasLocal) STATE.chips = null; // 网络失败且无缓存: 不显示筹码
-  } finally {
-    if (STATE._chipsPending && STATE._chipsPending.symbol === symbol
-        && STATE._chipsPending.period === period) STATE._chipsPending = null;
-  }
+    apply(data);
+  } catch (e) { /* 暂时取不到时保留当前视图已有的筹码 */ }
+  finally { if (STATE._chipsPending === task) STATE._chipsPending = null; }
 }
 
 // ── 左侧栏: 基本信息 + 五档盘口 (所有周期; 五档盘中约 3s 刷新 20/min) ──
@@ -4620,7 +4626,10 @@ function requestBarPatchDraw() {
 function patchLastBarOnChart() {
   const chart = STATE.chart;
   const data = STATE.klineData;
-  if (!chart || !data || STATE.period !== '1d' || !data.klines || !data.klines.length) return false;
+  // 补丁排在下一帧，切股或切周期后画布可能还在显示上一张图。
+  if (!chart || STATE.period !== '1d' || data?.period !== STATE.period || data.symbol !== STATE.symbol
+      || (data.meta?.adjust || STATE.adjust) !== STATE.adjust || STATE._drawnKlineWindow?.key !== chartWindowKey(data)
+      || !data.klines?.length) return false;
   const klines = data.klines;
   const lastIdx = klines.length - 1;
   const k = klines[lastIdx];
@@ -5733,7 +5742,6 @@ function renderIntraday(data) {
   // 这一帧里命中无数据的新 series, 鼠标事件一碰就抛 TypeError。
   chart.setOption(option, { notMerge: true, silent: true });
   // 分时已替换整图。切回相同的日 K 时也要重画，且不能沿用分时轴的缩放下标。
-  STATE._fetchedKlineRenderKey = null;
   STATE._drawnKlineWindow = null;
   markFirstChart();
   // 面板名称标签 (VOL/MACD/KDJ/RSI/ATR): 与 K 线周期走同一条路径 ——
@@ -7116,7 +7124,9 @@ function updateChart(reTheme) {
   // ── Build option ──
   const option = {
     backgroundColor: C().bg,
-    animation: !reTheme && !STATE._periodSwitching && (!oldZoom || zoomKey === drawn.zoomKey),
+    // 刷新行情或补齐筹码时仍是同一张图，完整替换 option 也不应重播入场动画。
+    animation: !reTheme && !STATE._periodSwitching && drawn?.key !== windowKey,
+    markLine: { animation: false }, // 全量刷新时直接显示完整参考线，避免从左往右重画。
     tooltip: tooltip,
     grid: grids,
     xAxis: xAxes,
@@ -7214,7 +7224,7 @@ function updateChart(reTheme) {
   // 鼠标, ECharts 内部事件桥接就会拿旧索引去查新 series 的 getDataParams, getData() 为空直接抛
   // TypeError (getRawIndex)。增量补丁 (merge 语义, 模型实例不变) 保留 lazyUpdate 没问题。
   chart.setOption(option, { notMerge: true, silent: true });
-  STATE._drawnKlineWindow = { key: windowKey, zoomKey, dates, futureBars };
+  STATE._drawnKlineWindow = { key: windowKey, zoomKey, dates, futureBars, klines, renderKey: klineRenderKey(data) };
   markFirstChart();
   if (chipOn) requestAnimationFrame(syncChipAxis); // 布局后取主图轴实际范围(nice), 校正筹码轴
   cacheGridRects(grids);
@@ -7337,7 +7347,10 @@ function applyPeriodUI(period) {
   // 筹码: 日/周/月 K
   const lblChip = document.getElementById('lbl-chip');
   if (lblChip) lblChip.style.display = isChipPeriod(period) ? '' : 'none';
-  if (!isChipPeriod(period)) STATE.chips = null;
+  if (!isChipPeriod(period)) {
+    STATE.chips = null;
+    STATE._chipsPending = null;
+  }
   // 五档勾选框: 手机只分时才有效 (其余周期五档根本不显示, 免得留个死控件); 桌面/平板常显
   const lblDepth = document.getElementById('lbl-depth');
   if (lblDepth) lblDepth.style.display = (isPhoneUi() && period !== 'intraday') ? 'none' : '';

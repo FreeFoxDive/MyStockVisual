@@ -321,7 +321,7 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(intra.count("interval: 29"), 2)
 
     def test_switch_period_renders_cached_intraday_while_update_is_pending(self):
-        functions = ("switchPeriod", "klineRenderKey", "renderFetchedKline", "renderIntraday",
+        functions = ("switchPeriod", "klineRenderKey", "sameKlineBars", "renderFetchedKline", "renderIntraday",
                      "intradaySessionSlots", "intradayPad", "intradayAvgLabel",
                      "fetchIntraday", "unpackChartRows")
         script = "\n".join(_extract_fn(self.src, name) for name in functions) + """
@@ -348,7 +348,11 @@ const isPhoneUi = () => false, sidePanelOn = () => false, isHaltBar = () => fals
       INTRADAY_EMPTY_CANDLE = '-', MAIN_TITLE_FONT = '';
 function applyPeriodUI(p) { STATE.period = p; }
 function fetchData() { renderFetchedKline(daily); }
-function updateChart() { axis = daily.klines.map(b => b.date); return true; }
+function updateChart() {
+  axis = daily.klines.map(b => b.date);
+  STATE._drawnKlineWindow = { dates: axis, klines: daily.klines, renderKey: klineRenderKey(daily) };
+  return true;
+}
 async function respond(delta, rows, version) {
   const request = requests.shift();
   request.resolve({json: async () => ({

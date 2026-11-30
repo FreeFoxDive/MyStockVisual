@@ -1,4 +1,4 @@
-"""主页 K 线补页时保留视窗，重选当前周期时恢复首屏日期和柱宽。"""
+"""主页 K 线重绘时的指标参考线、补页视窗与周期复位。"""
 
 import json
 import sys
@@ -20,10 +20,11 @@ const root = process.argv[1];
 const realEcharts = require(path.join(root, 'vendor', 'echarts-5.5.0.min.js'));
 const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 for (const name of [
-  'loadOlderKlines', 'unpackChartRows', 'renderFetchedKline', 'klineRenderKey',
+  'loadOlderKlines', 'unpackChartRows', 'renderFetchedKline', 'klineRenderKey', 'sameKlineBars',
   'readOlderKlinePage', 'prependOlderKlinePage', 'rebuildHistoryIndicators',
   'chartWindowKey', 'klineZoomWindow', 'updateChart', 'applyFutureSlots', 'buildFutureZoneMarkArea',
   'buildOhlcPoint', 'isHaltBar', 'buildVolPoint', 'calcGridLayout', 'fmtVolume',
+  'requestBarPatchDraw', 'patchLastBarOnChart', 'patchIndicatorLastPoints', 'buildMacdHistPoint',
   'initChart', 'chartModel', 'switchPeriod', 'resetKlineZoom', 'klineDataZoomOptions', 'scheduleChartZoomSync',
 ]) {
   const source = html.match(new RegExp('^(?:async )?function ' + name + '\\([\\s\\S]*?^}', 'm'));
@@ -35,11 +36,12 @@ Object.assign(globalThis, {
   STATE: {}, window: { Drawings: { FUTURE_BARS: 8 }, addEventListener: noop }, Drawings: { FUTURE_BARS: 8 },
   document: { createElement: () => null, getElementById: id => ({ checked: id === 'chk-volume' }) },
   C: () => ({ up: '#f00', down: '#090' }), panelGridLeft: () => 60, panelGridRight: () => 20,
-  getIndicatorPanels: () => [], effectiveMaBoll: () => ({ ma: [] }), maLineColors: () => [],
+  effectiveMaBoll: () => ({ ma: [] }), maLineColors: () => [],
   isChipPeriod: () => false, drawNeedsFuture: () => STATE.draw.autoLines,
   isPhoneUi: () => false, mainRowOffsets: () => ({ title: 0 }), MAIN_TITLE_FONT: '',
   applySidePanels: noop, chipBandFor: noop, fmtPrice3: noop, buildTradeMarkers: noop,
   buildGapMarkArea: noop, buildKlineMarkLines: noop, drawPanLocked: noop,
+  layoutPriceTagSlots: noop,
   markFirstChart: noop, cacheGridRects: noop, refreshPriceTagLayout: noop,
   spanPx: noop, chartTitleText: noop, loadDrawings: noop, redrawDrawings: noop, fetchPremium: noop,
   initDrawEvents: noop, bindChartWheelPan: noop, requestAnimationFrame: setImmediate,
@@ -91,7 +93,8 @@ function dragChart(chart, slider) {
   mouse('mouseup', 190);
 }
 
-async function probe(period, position) {
+async function probe(period, position, panels = []) {
+  globalThis.getIndicatorPanels = () => panels;
   const chart = realEcharts.init(null, null, { renderer: 'svg', ssr: true, width: 1100, height: 600 });
   try {
     const minutes = period.endsWith('m');
@@ -107,7 +110,7 @@ async function probe(period, position) {
     const data = { symbol, period, meta, klines: all.slice(-initialCount), request_count: 900, has_more: true };
     Object.assign(STATE, { chart, symbol, period, adjust: 'forward', klineData: data,
       draw: { autoLines: position === 'future' || position === 'resetFuture' }, _periodSwitching: true, _initResized: true,
-      _drawnKlineWindow: null, _fetchedKlineRenderKey: null, _klineZoomRevision: 0 });
+      _drawnKlineWindow: null, _klineZoomRevision: 0 });
     let deliver, requests = 0;
     globalThis.fetch = async url => {
       requests++;
@@ -123,6 +126,62 @@ async function probe(period, position) {
       // 让主页的真实 dblclick / dataZoom 监听器绑定到这个 SSR 图表。
       globalThis.echarts = { init: () => chart };
       initChart();
+    }
+    if (position === 'indicatorRefresh') {
+      // Node 默认跳过动画，打开浏览器动画路径以便观察 ZRender 的实际线段。
+      realEcharts.env.node = false;
+      STATE._periodSwitching = false;
+      data.klines.forEach((bar, i) => {
+        const v = i % 2 ? 90 : 10;
+        Object.assign(bar, { kdj_k: v, rsi6: v, wr14: v, cci14: (v - 50) * 3,
+          macd_dif: v - 50, obv: v - 50, bias6: v - 50, premium: v - 50 });
+      });
+      const snapshot = () => {
+        const lines = chart.getZr().storage.getDisplayList(true).filter(el => el.type === 'ec-line');
+        const k = chart.getModel().getSeriesByName('K')[0];
+        return { count: lines.length, complete: lines.every(el => el.shape.percent === 1 && !el.animators.length),
+          curveAnimation: k.isAnimationEnabled(), lastK: k.option.data.at(-1) };
+      };
+      renderFetchedKline(data);
+      const first = snapshot();
+      data.klines.at(-1).kdj_k = 75;
+      if (!patchLastBarOnChart()) throw new Error('日 K 更新没有走末根补丁');
+      const tick = snapshot();
+      updateChart(false); // 同一窗口异步补齐筹码或交易记录。
+      const refresh = snapshot();
+      requestBarPatchDraw();
+      STATE.symbol = '000001.SZ'; // 待执行的补丁遇到换股，画布上仍保留旧图。
+      STATE.klineData = { ...data, symbol: STATE.symbol, klines: [...data.klines.slice(0, -1),
+        { ...data.klines.at(-1), kdj_k: 99 }] };
+      await nextFrame();
+      return { first, tick, refresh, switching: snapshot() };
+    }
+    if (position === 'indicatorCorrection') {
+      data.klines.at(-1).kdj_k = 65;
+      renderFetchedKline(data);
+      STATE.hoveredGrid = 2; // 成交量下的 KDJ 面板
+      globalThis.escHtml = String;
+      globalThis.haltLabel = () => '';
+      const receive = k => {
+        const klines = data.klines.map(bar => Object.fromEntries(Object.entries(bar).reverse()));
+        klines.at(-1).kdj_k = k;
+        STATE.klineData = { ...data, klines };
+        return renderFetchedKline(STATE.klineData);
+      };
+      const readings = () => {
+        const opt = chart.getOption();
+        const tooltip = opt.tooltip[0].formatter([{ dataIndex: data.klines.length - 1 }]);
+        const k = opt.series.find(s => s.name === 'K').data.at(-1);
+        return { k, tooltipMatches: tooltip.includes('>' + k.toFixed(2) + '</span>') };
+      };
+      const duplicate = receive(65);
+      STATE.klineData.klines.at(-1).kdj_k = 79;
+      requestBarPatchDraw();
+      await nextFrame();
+      const patched = readings();
+      const corrected = receive(65); // 与上次完整响应相同，与刚画出的末根不同。
+      const restored = readings();
+      return { duplicate, patched, corrected, restored, repeated: receive(65) };
     }
     renderFetchedKline(data);
     if (position.startsWith('reset')) {
@@ -232,6 +291,7 @@ async function probe(period, position) {
     }
     return pages;
   } finally {
+    realEcharts.env.node = true;
     chart.dispose();
   }
 }
@@ -246,7 +306,9 @@ async function probe(period, position) {
   resets.future = await probe('1d', 'resetFuture');
   const nearLeft = await probe('1m', 'resetNearLeft');
   const gestureReset = await probe('1d', 'resetGesture');
-  console.log(JSON.stringify({ pages: results, roundTrips, resets, nearLeft, gestureReset }));
+  const indicators = await probe('1d', 'indicatorRefresh', ['kdj', 'rsi', 'wr', 'cci', 'macd', 'obv', 'bias', 'premium']);
+  const correction = await probe('1d', 'indicatorCorrection', ['kdj']);
+  console.log(JSON.stringify({ pages: results, roundTrips, resets, nearLeft, gestureReset, indicators, correction }));
 })().catch(error => { console.error(error.stack); process.exit(1); });
 """
 
@@ -255,6 +317,21 @@ class KlineHistoryZoomTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.results = json.loads(run_node(PROBE, str(VISUAL / "static")))
+
+    def test_full_refresh_shows_reference_lines_without_animation(self):
+        frames = self.results["indicators"]
+        for step, frame in frames.items():
+            with self.subTest(step=step):
+                self.assertEqual(frame["count"], 13)  # KDJ/WR/CCI 各两条，RSI 三条，其余各一条零轴
+                self.assertTrue(frame["complete"])
+                self.assertEqual(frame["curveAnimation"], step == "first")
+                self.assertEqual(frame["lastK"], 90 if step == "first" else 75)
+
+    def test_indicator_correction_after_live_patch_updates_curve_and_tooltip(self):
+        self.assertEqual(self.results["correction"], {
+            "duplicate": False, "patched": {"k": 79, "tooltipMatches": True},
+            "corrected": True, "restored": {"k": 65, "tooltipMatches": True}, "repeated": False,
+        })
 
     def test_older_pages_preserve_window_and_candle_width(self):
         for case, pages in self.results["pages"].items():

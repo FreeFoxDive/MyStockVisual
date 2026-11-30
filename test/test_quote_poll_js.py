@@ -60,7 +60,6 @@ class QuotePollJsTest(unittest.TestCase):
         self.assertNotIn("fetchStockInfo", switch)
         self.assertNotIn("fetchDepth", switch)
         self.assertIn("function renderFetchedKline", self.src)
-        self.assertIn("if (key === STATE._fetchedKlineRenderKey) return false", self.src)
 
     def test_period_selector_is_fixed_single_row_scroller(self):
         self.assertIn('id="period-viewport"', self.src)

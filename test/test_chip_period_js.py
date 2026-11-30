@@ -24,7 +24,7 @@ INDEX_HTML = _VISUAL_DIR / "static" / "index.html"
 
 
 def _extract_fn(src: str, name: str) -> str:
-    m = re.search(r"function\s+" + re.escape(name) + r"\s*\(", src)
+    m = re.search(r"(?:async\s+)?function\s+" + re.escape(name) + r"\s*\(", src)
     if not m:
         raise AssertionError(f"index.html 中找不到 function {name}")
     start = src.index("{", m.end() - 1)
@@ -69,6 +69,59 @@ class ChipPeriodTest(unittest.TestCase):
         self.assertIn("`vc_${symbol}_${period}`", fn)
         # 竞态守卫: 切周期后旧响应必须丢弃
         self.assertIn("STATE.period !== period", fn)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node")
+    def test_refresh_preserves_chips_until_the_current_views_data_changes(self):
+        script = "\n".join(_extract_fn(self.src, fn) for fn in ("fetchData", "fetchChips", "isChipPeriod")) + r"""
+const assert = require('node:assert/strict');
+const STATE = {symbol: '000001.SZ', period: '1d', _requestSeq: 0};
+const marketClock = {state: {phase: 'trading', today: '2026-09-18'}};
+const DAILY_COUNT = 300, MINUTE_COUNTS = {}, MINUTE_PERIODS = [];
+const cancelPremium = () => {}, gapsEnabledForPeriod = () => false, _cleanLocalStorage = () => {};
+const document = {getElementById: id => id === 'chk-chip' ? {checked: true} : null};
+const storage = new Map();
+const localStorage = {getItem: key => storage.get(key) || null, setItem: (key, v) => storage.set(key, v)};
+// 只考察前台 K 线请求刚开始时面板是否跳动，让行情请求独立于筹码请求结束。
+const fetchKlineWithRetry = async () => { throw new DOMException('cancelled', 'AbortError'); };
+const redraws = [], updateChart = () => redraws.push(STATE.chips);
+const result = chips => ({ok: true, json: async () => ({chips})});
+let fetch = async () => result({avgCost: 10});
+(async () => {
+  await fetchData();
+  await fetchChips();
+  await fetchData();                    // 手动刷新当前视窗
+  assert.deepEqual(STATE.chips, {avgCost: 10});
+  await fetchChips();                   // 命中本地缓存
+  storage.clear();
+  await fetchChips();                   // 网络回相同数据
+  assert.equal(redraws.length, 1);
+
+  storage.clear();
+  let releaseOld;
+  fetch = () => new Promise(resolve => { releaseOld = resolve; });
+  const old = fetchChips();
+  STATE.period = '1w';
+  await fetchData();
+  assert.equal(STATE.chips, null);
+  STATE.period = '1d';
+  await fetchData();
+  fetch = async () => result({avgCost: 12});
+  await fetchChips();
+  releaseOld(result({avgCost: 9}));     // 切走再切回后的迟到响应
+  await old;
+  assert.deepEqual(redraws, [{avgCost: 10}, {avgCost: 12}]);
+
+  storage.clear();
+  fetch = async () => { throw new Error('offline'); };
+  await fetchChips();
+  assert.deepEqual(STATE.chips, {avgCost: 12});
+  fetch = async () => result(null);     // 明确无筹码才撤掉面板
+  await fetchChips();
+  assert.deepEqual(redraws, [{avgCost: 10}, {avgCost: 12}, null]);
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        proc = subprocess.run(["node", "-e", script], capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
 
 
 if __name__ == "__main__":
