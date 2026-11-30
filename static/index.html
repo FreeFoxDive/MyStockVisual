@@ -4620,7 +4620,9 @@ function requestBarPatchDraw() {
     STATE._barPaint = null;
     if (patchLastBarOnChart()) {
       STATE._lastBarPatchDrawAt = Date.now();
-      if (STATE.draw?._verticalLayer) redrawDrawings();
+      const dr = STATE.draw;
+      if (dr?._verticalLayer || (dr?.visible && (dr.draft?.tool === 'rect'
+          || dr.drawings.some(d => d.type === 'rect')))) redrawDrawings();
     }
   });
 }
@@ -8396,6 +8398,53 @@ function syncVerticalLines(chart, P, ctx) {
   dr._verticalLayer = { key, group };
 }
 
+// 边框遇到影线或实体时各留 4px。只遍历矩形与当前视窗相交范围内的蜡烛。
+function strokeRectAroundBars(c2, P, ctx, g, color, width, dash) {
+  const left = g.x, right = g.x + g.w, top = g.y, bottom = g.y + g.h;
+  const candleWidth = chartModel().getSeriesByIndex(0).getData().getLayout('candleWidth');
+  const pad = 4 + width / 2;
+  const reach = candleWidth / 2 + pad + 1;
+  const first = Math.max(0, Math.ceil(P.idxAt(Math.max(left, P.grid.left) - reach)));
+  const last = Math.min(ctx.n - 1, Math.floor(P.idxAt(Math.min(right, P.grid.right) + reach)));
+  const topGaps = [], bottomGaps = [], leftGaps = [], rightGaps = [];
+  function exclude(x1, x2, y1, y2) {
+    if (top >= y1 && top <= y2) topGaps.push([x1, x2]);
+    if (bottom >= y1 && bottom <= y2) bottomGaps.push([x1, x2]);
+    if (left >= x1 && left <= x2) leftGaps.push([y1, y2]);
+    if (right >= x1 && right <= x2) rightGaps.push([y1, y2]);
+  }
+  for (let i = first; i <= last; i++) {
+    const bar = ctx.bars[i], x = P.x(i);
+    if (!bar) continue;
+    exclude(x - pad - 1, x + pad + 1, P.y(bar.high) - pad, P.y(bar.low) + pad);
+    const open = P.y(bar.open), close = P.y(bar.close);
+    exclude(x - reach, x + reach, Math.min(open, close) - pad, Math.max(open, close) + pad);
+  }
+  function edge(start, end, gaps, segment) {
+    let from = start;
+    gaps.sort((a, b) => a[0] - b[0]);
+    for (const [lo, hi] of gaps) {
+      if (lo >= end) break;
+      if (lo > from) segment(from, lo);
+      from = Math.max(from, hi);
+    }
+    if (from < end) segment(from, end);
+  }
+  function horizontal(y, gaps) {
+    edge(left, right, gaps, (a, b) => { c2.moveTo(a, y); c2.lineTo(b, y); });
+  }
+  function vertical(x, gaps) {
+    edge(top, bottom, gaps, (a, b) => { c2.moveTo(x, a); c2.lineTo(x, b); });
+  }
+  c2.beginPath();
+  horizontal(top, topGaps);
+  horizontal(bottom, bottomGaps);
+  vertical(left, leftGaps);
+  vertical(right, rightGaps);
+  c2.strokeStyle = color; c2.lineWidth = width; c2.setLineDash(dash);
+  c2.stroke(); c2.setLineDash([]);
+}
+
 function paintDrawing(c2, d, P, ctx, selected, tags) {
   if (d.type === 'vline') return;
   const g = Drawings.geom(d, P, ctx);
@@ -8431,8 +8480,7 @@ function paintDrawing(c2, d, P, ctx, selected, tags) {
     case 'rect':
       c2.fillStyle = hexToRgba(color, 0.08);
       c2.fillRect(g.x, g.y, g.w, g.h);
-      c2.strokeStyle = color; c2.lineWidth = width; c2.setLineDash(dash);
-      c2.strokeRect(g.x, g.y, g.w, g.h); c2.setLineDash([]);
+      strokeRectAroundBars(c2, P, ctx, g, color, width, dash);
       break;
     case 'channel': {
       const c1 = Drawings.clipSeg(g.a.x, g.a.y, g.b.x, g.b.y, P.grid);
@@ -8576,6 +8624,11 @@ function paintDraft(c2, P, ctx) {
       c2.beginPath();
       all.forEach((p, i) => { const x = P.x(p.idx), y = P.y(p.price); i ? c2.lineTo(x, y) : c2.moveTo(x, y); });
       c2.strokeStyle = color; c2.lineWidth = 1; c2.stroke();
+    } else if (draft.tool === 'rect' && pointer) {
+      const x1 = P.x(pts[0].idx), x2 = P.x(pointer.idx);
+      const y1 = P.y(pts[0].price), y2 = P.y(pointer.price);
+      strokeRectAroundBars(c2, P, ctx, { x: Math.min(x1, x2), y: Math.min(y1, y2),
+        w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) }, color, 1, []);
     } else if (draft.tool === 'channel' && pts.length >= 2 && pointer) {
       strokeSeg(c2, P.x(pts[0].idx), P.y(pts[0].price), P.x(pts[1].idx), P.y(pts[1].price), color, 1, []);
       const dx = P.x(pointer.idx) - P.x(pts[0].idx), dy = P.y(pointer.price) - P.y(pts[0].price);

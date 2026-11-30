@@ -123,6 +123,47 @@ process.stdout.write(JSON.stringify(out));
 """
 
 
+class RectBorderTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "需要 node 才能验证边框路径")
+    def test_all_edges_leave_gaps_around_wicks_and_bodies(self):
+        src = INDEX_HTML.read_text(encoding="utf-8")
+        script = _extract_fn(src, "strokeRectAroundBars") + r"""
+const assert = require('node:assert/strict');
+const bars = [
+  {low:20, high:80, open:30, close:60},
+  {low:20, high:80, open:40, close:50},
+  {low:20, high:80, open:45, close:45},
+];
+const layout = { getLayout: () => 12 };
+function chartModel() { return { getSeriesByIndex: () => ({ getData: () => layout }) }; }
+for (const spacing of [40, 28]) {
+  const P = {x:i=>20+i*spacing, idxAt:x=>(x-20)/spacing, y:p=>100-p, grid:{left:0,right:180}};
+  const left=P.x(0), mid=P.x(1), right=P.x(2);
+  let from;
+  const paths=[];
+  const c2={beginPath(){}, moveTo(x,y){from=[x,y]}, lineTo(x,y){paths.push([...from,x,y])},
+            stroke(){}, setLineDash(d){assert.deepEqual(d,[])}};
+  const paint=(x,y,w,h)=>{
+    paths.length=0;
+    strokeRectAroundBars(c2,P,{bars,n:bars.length},{x,y,w,h},'red',2,[]);
+  };
+  paint(left,5,right-left,90);
+  for(const x of [left,right]){
+    assert.deepEqual(paths.filter(p=>p[0]===x && p[2]===x),[[x,5,x,15],[x,85,x,95]]);
+  }
+  paint(left,30,right-left,25); // 上边穿影线，下边穿实体（右端为一字线）
+  for(const [y,halfGap] of [[30,6],[55,12]]){
+    assert(paths.some(p=>p[1]===y && p[3]===y && p[2]===mid-halfGap));
+    assert(paths.some(p=>p[1]===y && p[3]===y && p[0]===mid+halfGap));
+    assert(!paths.some(p=>p[1]===y && p[3]===y && p[0]<mid && p[2]>mid));
+  }
+  paint(right+15,10,20,80); // 未来空白区边框连续
+  assert.equal(paths.length,4);
+}
+"""
+        subprocess.run(["node", "-e", script], check=True)
+
+
 class DrawRepaintStaticTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
