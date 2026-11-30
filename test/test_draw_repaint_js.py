@@ -56,6 +56,18 @@ const STATE = {
           drawings: [{ id: 'd1' }, { id: 'd2' }] },
 };
 const log = { cleared: 0, painted: [], frames: 0 };
+let gridRect = { x: 110, y: 8, width: 370, height: 240 };
+let clip = null;
+let path = null;
+const stack = [];
+const layers = [];
+const c2 = {
+  save() { stack.push(clip); },
+  beginPath() { path = null; },
+  rect(x, y, w, h) { path = [x, y, w, h]; },
+  clip() { clip = path; },
+  restore() { clip = stack.pop(); },
+};
 let flushed = false;
 const queue = [];
 globalThis.requestAnimationFrame = (cb) => { queue.push(cb); return queue.length; };
@@ -68,23 +80,24 @@ function runFrames(n) {
   }
 }
 function drawCtx() { return { n: STATE.klineData.klines.length, bars: STATE.klineData.klines }; }
-function drawOverlayCtx() { log.cleared += 1; return { setTransform() {}, clearRect() {} }; }
-function paintLabels() {}
-function paintLegend() {}
+function drawOverlayCtx() { log.cleared += 1; return c2; }
+function paintLabels() { layers.push(['labels', clip]); }
+function paintLegend() { layers.push(['legend', clip]); }
 function refreshAutoLines() {}
-function paintAutoLines() {}
-function paintSuggest() {}
-function paintDraft() {}
-function paintHoverGhost() {}
+function paintAutoLines() { layers.push(['auto', clip]); }
+function paintSuggest() { layers.push(['suggest', clip]); }
+function paintDraft() { layers.push(['draft', clip]); }
+function paintHoverGhost() { layers.push(['hover', clip]); }
+function paintTouchGuide() { layers.push(['touch', clip]); }
 function positionDrawMenu() {}
 function positionSuggestBox() {}
 function positionPriceInput() {}
-function paintTagLayer() {}
-function paintDrawing(c2, d) { log.painted.push(d.id); }
+function paintTagLayer() { layers.push(['tags', clip]); }
+function paintDrawing(c2, d) { log.painted.push(d.id); layers.push([d.id, clip]); }
 STATE.chart = {
   getWidth: () => 600,
   getHeight: () => 400,
-  getModel: () => ({}),                          // setOption 已跑过 (model 在, 只是轴没 flush)
+  getModel: () => ({ getComponent: () => ({ coordinateSystem: { getRect: () => gridRect } }) }),
   convertToPixel: (finder, coord) => {
     if (!flushed) return undefined;              // 坐标轴未 flush
     return [600 + coord[0], 330 - coord[1] * 10];
@@ -92,11 +105,14 @@ STATE.chart = {
 };
 const snap = () => ({
   cleared: log.cleared, painted: log.painted.slice(), frames: log.frames, queued: queue.length,
+  layers: layers.splice(0), clip,
   raf: STATE.draw._raf, rafAgain: STATE.draw._rafAgain, retry: STATE.draw._retry,
 });
 const plan = JSON.parse(process.argv[1]);
 const out = [];
 for (const step of plan) {
+  if (step.grid) gridRect = step.grid;
+  if (step.draw) Object.assign(STATE.draw, step.draw);
   if (step.flush !== undefined) flushed = step.flush;
   if (step.visible !== undefined) STATE.draw.visible = step.visible;
   if (step.redraw) redrawDrawings();
@@ -240,6 +256,21 @@ class DrawRepaintBehaviorTest(unittest.TestCase):
             capture_output=True, check=True,
         )
         return json.loads(proc.stdout.decode("utf-8"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
+    def test_drawings_use_current_main_grid_clip_each_frame(self):
+        after_resize = {"x": 80, "y": 12, "width": 260, "height": 180}
+        out = self._run([
+            {"flush": True, "redraw": True, "frames": 1,
+             "draw": {"autoLines": True, "suggest": {}, "draft": {}, "_touchPreview": {}}},
+            {"grid": after_resize, "redraw": True, "frames": 1, "draw": {"draft": None}},
+        ])
+        for frame, rect, preview in zip(out, ([110, 8, 370, 240], [80, 12, 260, 180]), ("draft", "hover")):
+            self.assertEqual(frame["layers"], [
+                ["labels", None], ["legend", None],
+                *[[name, rect] for name in ("auto", "d1", "d2", "suggest", preview, "tags", "touch")],
+            ])
+            self.assertIsNone(frame["clip"], "裁剪状态须在下一帧清屏前恢复")
 
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
     def test_axis_not_ready_keeps_previous_frame_then_repaints(self):

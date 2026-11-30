@@ -7560,7 +7560,9 @@ function drawCtx() {
 function drawMapper() {
   const chart = STATE.chart;
   const bars = STATE.klineData && STATE.klineData.klines;
-  if (!chart || !chartModel() || !bars || !bars.length) return null;
+  // 从投影使用的同一个 grid 取当前边界，容器 resize 后也与 K 线对齐。
+  const rect = chartModel()?.getComponent('grid', 0)?.coordinateSystem?.getRect();
+  if (!rect || !(rect.width > 0 && rect.height > 0) || !bars || !bars.length) return null;
   const n = bars.length;
   const yMap = priceYMapper(bars);
   if (!yMap) return null;
@@ -7572,9 +7574,9 @@ function drawMapper() {
   const pPrev = n >= 2 ? chart.convertToPixel({ gridIndex: 0 }, [n - 2, xRef]) : null;
   const pxPrev = (pPrev && Number.isFinite(pPrev[0])) ? pPrev[0] : pxLast - 10;
   const xStep = (n >= 2 && pxLast !== pxPrev) ? pxLast - pxPrev : 10;
-  const gr = (STATE._gridRects && STATE._gridRects[0]) || { left: 0, right: chart.getWidth(), top: 0, bottom: chart.getHeight() };
   return {
-    W: chart.getWidth(), H: chart.getHeight(), grid: gr,
+    W: chart.getWidth(), H: chart.getHeight(),
+    grid: { left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height },
     x: (idx) => pxLast + (idx - (n - 1)) * xStep,
     y: yMap.yOf,
     idxAt: (px) => (n - 1) + (px - pxLast) / xStep,
@@ -7735,15 +7737,16 @@ function paintHandle(c2, x, y, color) {
   c2.stroke();
 }
 
-function paintTag(c2, text, xRight, y, bg) {
+function paintTag(c2, text, x, y, bg, grid) {
   c2.font = '10px monospace';
   const w = c2.measureText(text).width + 8;
+  const left = Math.max(grid.left, Math.min(x + 2, grid.right - w));
   const h = TAG_BOX_H;   // 与错位算法共用一个盒高, 否则左列让位量会差一个像素
   c2.fillStyle = bg;
-  c2.fillRect(xRight + 2, y - h / 2, w, h);
+  c2.fillRect(left, y - h / 2, w, h);
   // 字色与现价/风控签同源 (--risk-fg): 亮色黑字/暗色白字, 左列几个签观感一致
   c2.fillStyle = C().riskFg;
-  c2.fillText(text, xRight + 6, y + 3.5);
+  c2.fillText(text, left + 4, y + 3.5);
   c2.font = '12px monospace';
 }
 
@@ -7760,6 +7763,9 @@ function tagColumnOf(x, grid) {
  *  注: 斐波那契档位/仓位盒 R:R/测量尺等文字在各自锚点 (非同一列), 不走这里。 */
 function paintTagLayer(c2, tags, P) {
   if (!tags || !tags.length || !P) return;
+  // 只给视窗内的锚点排签，免得避让算法把刚移出主图的价签推回边缘。
+  tags = tags.filter(t => t.x >= P.grid.left && t.x <= P.grid.right
+    && t.y >= P.grid.top && t.y <= P.grid.bottom);
   const bounds = { top: P.grid.top, bottom: P.grid.bottom };
   const reserve = [];
   Object.keys(STATE._tagSlots || {}).forEach(k => {
@@ -7776,10 +7782,10 @@ function paintTagLayer(c2, tags, P) {
     list.forEach(t => {
       const r = byKey[t.id];
       if (!r || r.dropped) return;
-      paintTag(c2, t.text, t.x, r.y, t.bg);
+      paintTag(c2, t.text, t.x, r.y, t.bg, P.grid);
     });
   });
-  tags.filter(t => t.col === 'free').forEach(t => paintTag(c2, t.text, t.x, t.y, t.bg));
+  tags.filter(t => t.col === 'free').forEach(t => paintTag(c2, t.text, t.x, t.y, t.bg, P.grid));
 }
 
 /** 从 'bold 13px monospace' 取字号。底衬尺寸的唯一来源: 上沿 = 基线 −(字号+1),
@@ -8341,7 +8347,7 @@ function paintDrawing(c2, d, P, ctx, selected, tags) {
       // col='left' 会让 paintTagLayer 把现价/风控签当占位, 同列纵向错开不重叠。
       const tag = { id: 'px:' + d.id, text: fmtPrice3(g.price), x: P.grid.left, y: g.y,
         bg: color, col: tagColumnOf(P.grid.left, P.grid) };
-      if (tags) tags.push(tag); else paintTag(c2, tag.text, tag.x, tag.y, tag.bg);
+      if (tags) tags.push(tag); else paintTag(c2, tag.text, tag.x, tag.y, tag.bg, P.grid);
       break;
     case 'vline':
       strokeSeg(c2, g.x, P.grid.top, g.x, P.grid.bottom, color, width, dash);
@@ -8421,7 +8427,7 @@ function paintDrawing(c2, d, P, ctx, selected, tags) {
     else { lx = g.raw2.x; ly = g.raw2.y; }
     const tag = { id: 'mn:' + d.id, text: '🔔' + d.name, x: lx, y: ly, bg: color,
       col: tagColumnOf(lx - 4, P.grid) };
-    if (tags) tags.push(tag); else paintTag(c2, tag.text, tag.x, tag.y, tag.bg);
+    if (tags) tags.push(tag); else paintTag(c2, tag.text, tag.x, tag.y, tag.bg, P.grid);
   }
   if (selected) {
     Drawings.handlesOf(d, P, ctx).forEach(h => paintHandle(c2, h.x, h.y, color));
@@ -8531,7 +8537,7 @@ function paintHoverGhost(c2, P, ctx, tags) {
     strokeSeg(c2, P.grid.left, y, P.grid.right, y, color, 1, [4, 4]);
     const tag = { id: 'ghost', text: fmtPrice3(dr._hover.price), x: P.grid.left, y,
       bg: color, col: tagColumnOf(P.grid.left, P.grid) };
-    if (tags) tags.push(tag); else paintTag(c2, tag.text, tag.x, tag.y, tag.bg);
+    if (tags) tags.push(tag); else paintTag(c2, tag.text, tag.x, tag.y, tag.bg, P.grid);
   } else {
     const x = P.x(dr._hover.idx);
     strokeSeg(c2, x, P.grid.top, x, P.grid.bottom, color, 1, [4, 4]);
@@ -8557,14 +8563,23 @@ function _renderDrawingsNow() {
   paintLegend(c2, dctx);
   if (!STATE.draw.visible) { positionDrawMenu(); return true; }
   if (STATE.draw.autoLines) refreshAutoLines(dctx);
-  if (STATE.draw.autoLines) paintAutoLines(c2, P, dctx);
-  const tags = [];  // 贴线框签: 先收集, 全部图形画完再按列错开落笔
-  STATE.draw.drawings.forEach(d => paintDrawing(c2, d, P, dctx, STATE.draw.selectedId === d.id, tags));
-  if (STATE.draw.suggest) paintSuggest(c2, P, dctx);
-  if (STATE.draw.draft) paintDraft(c2, P, dctx);
-  else paintHoverGhost(c2, P, dctx, tags);
-  paintTagLayer(c2, tags, P);
-  if (STATE.draw._touchPreview) paintTouchGuide(c2, P, dctx);
+  const { left, top, right, bottom } = P.grid;
+  c2.save();
+  try {
+    c2.beginPath();
+    c2.rect(left, top, right - left, bottom - top);
+    c2.clip();
+    if (STATE.draw.autoLines) paintAutoLines(c2, P, dctx);
+    const tags = [];  // 贴线框签: 先收集, 全部图形画完再按列错开落笔
+    STATE.draw.drawings.forEach(d => paintDrawing(c2, d, P, dctx, STATE.draw.selectedId === d.id, tags));
+    if (STATE.draw.suggest) paintSuggest(c2, P, dctx);
+    if (STATE.draw.draft) paintDraft(c2, P, dctx);
+    else paintHoverGhost(c2, P, dctx, tags);
+    paintTagLayer(c2, tags, P);
+    if (STATE.draw._touchPreview) paintTouchGuide(c2, P, dctx);
+  } finally {
+    c2.restore();
+  }
   positionDrawMenu();
   positionSuggestBox();   // 建议浮框同样跟着状态走: 采纳/撤销后一帧内自愈收起
   if (typeof positionPriceInput === 'function') positionPriceInput();   // 改价时线在动, 数值框跟着让开
@@ -8657,10 +8672,10 @@ function drawPointer(e) {
   const ctx = drawCtx();
   if (!ctx) return null;
   const px = e.offsetX, py = e.offsetY;
-  const gr = (STATE._gridRects && STATE._gridRects[0]) || null;
-  if (!gr || px < gr.left || px > gr.right || py < gr.top - 4 || py > gr.bottom + 4) return null;
   const P = drawMapper();
   if (!P) return null;
+  const gr = P.grid;
+  if (px < gr.left || px > gr.right || py < gr.top || py > gr.bottom) return null;
   return { px, py, P, ctx, idxF: P.idxAt(px), price: P.priceAt(py) };
 }
 
