@@ -420,9 +420,9 @@
     return a.i - b.i || (a.date || '').localeCompare(b.date || '');
   }
 
-  function polySegmentsAt(d, idx, ctx) {
+  function polySegments(d, ctx) {
     const points = d.points.map(pt => polyPoint(pt, ctx));
-    const segments = points.slice(1).map((point, j) => {
+    return points.slice(1).map((point, j) => {
       const other = points[j];
       const order = comparePolyPoints(other, point);
       const [start, end] = order <= 0 ? [other, point] : [point, other];
@@ -430,25 +430,45 @@
       const dir = order === 0 ? 0 : Math.sign(delta);
       return { number: j + 1, start, end, delta, dir };
     });
+  }
+
+  function polySegmentStats(segments, j, bars) {
+    const segment = segments[j];
+    segment.area = segmentMacdArea(segment, bars);
+    // 反向画的折线中，时间更早的参照段在数组右侧。
+    const previous = [segments[j - 2], segments[j + 2]].find(s =>
+      s && segment.dir && s.dir === segment.dir && comparePolyPoints(s.end, segment.start) < 0);
+    if (previous) {
+      segment.reference = previous.number;
+      const base = previous.area === undefined ? segmentMacdArea(previous, bars) : previous.area;
+      if (base > 0 && segment.area !== null) {
+        const newExtreme = (segment.end.p - previous.end.p) * segment.dir > 0;
+        const shrink = (base - segment.area) / base;
+        segment.divergence = newExtreme && shrink > 1e-12 ? shrink : 0;
+      }
+    }
+    return segment;
+  }
+
+  function polySegmentsAt(d, idx, ctx) {
+    const segments = polySegments(d, ctx);
     const hits = [];
     segments.forEach((segment, j) => {
       if (idx < segment.start.i || idx > segment.end.i) return;
-      segment.area = segmentMacdArea(segment, ctx.bars);
-      // 反向画的折线中，时间更早的参照段在数组右侧。
-      const previous = [segments[j - 2], segments[j + 2]].find(s =>
-        s && segment.dir && s.dir === segment.dir && comparePolyPoints(s.end, segment.start) < 0);
-      if (previous) {
-        segment.reference = previous.number;
-        const base = segmentMacdArea(previous, ctx.bars);
-        if (base > 0 && segment.area !== null) {
-          const newExtreme = (segment.end.p - previous.end.p) * segment.dir > 0;
-          const shrink = (base - segment.area) / base;
-          segment.divergence = newExtreme && shrink > 1e-12 ? shrink : 0;
-        }
-      }
-      hits.push(segment);
+      hits.push(polySegmentStats(segments, j, ctx.bars));
     });
     return hits;
+  }
+
+  function polyDivergenceDirections(d, ctx, segmentNumbers) {
+    const directions = new Map();
+    if (d.points.length < 4) return directions;
+    const segments = polySegments(d, ctx);
+    for (const number of segmentNumbers) {
+      const segment = polySegmentStats(segments, number - 1, ctx.bars);
+      if (segment.divergence > 0) directions.set(number, segment.dir);
+    }
+    return directions;
   }
 
   /** 多空仓位盒盈亏比: |目标-入场| / |入场-止损| */
@@ -481,15 +501,20 @@
     };
   }
 
+  function polyAnchorIdx(pt, ctx) {
+    return pt.t == null ? resolveIdx(pt, ctx.dateMap, ctx.n) : datedIdx(pt, ctx.dateMap);
+  }
+
   function polyGeom(d, P, ctx) {
     // 日期缺失时只知道锚点的先后，无法确定相隔多少根 bar。等补页取回端点再画这一段。
     const points = d.points.map(pt => {
-      const i = pt.t == null ? resolveIdx(pt, ctx.dateMap, ctx.n) : datedIdx(pt, ctx.dateMap);
+      const i = polyAnchorIdx(pt, ctx);
       if (i === undefined) return null;
       const x = P.x(i), y = P.y(pt.p);
       return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
     });
     const segments = [];
+    const segmentNumbers = [];
     const handles = Array(points.length).fill(null);
     const { left, right, top, bottom } = P.grid;
     const inside = p => p.x >= left && p.x <= right && p.y >= top && p.y <= bottom;
@@ -499,11 +524,12 @@
       const visible = clipSeg(a.x, a.y, b.x, b.y, P.grid);
       if (!visible) continue;
       segments.push(visible);
+      segmentNumbers.push(i);
       // 手柄保留原锚点序号；裁剪出来的交点不能拖。
       if (inside(a)) handles[i - 1] = a;
       if (inside(b)) handles[i] = b;
     }
-    return { kind: 'poly', segments, handles };
+    return { kind: 'poly', segments, segmentNumbers, handles };
   }
 
   function geom(d, P, ctx) {
@@ -786,6 +812,8 @@
     regressionFit: regressionFit,
     measureStats: measureStats,
     polySegmentsAt: polySegmentsAt,
+    polyDivergenceDirections: polyDivergenceDirections,
+    polyAnchorIdx: polyAnchorIdx,
     rrOf: rrOf,
     geom: geom,
     handlesOf: handlesOf,

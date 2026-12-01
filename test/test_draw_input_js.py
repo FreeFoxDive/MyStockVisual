@@ -66,8 +66,7 @@ assert.ok(!t.send('pointerdown').stopped);
 t = setup(); t.send('pointerdown'); t.adapter.dispose();
 assert.equal(t.captures.size,0); assert.equal(t.log.at(-1)[0],'cancel');
 t = setup(); t.send('pointerdown'); t.send('pointerup');
-assert.equal(t.handlers.dblclick, undefined);
-assert.ok(!t.send('dblclick').stopped); // double-click still finishes a polyline / edits an hline
+assert.ok(!t.send('dblclick').stopped); // other double-clicks still reach zrender
 t = setup();
 t.el.setPointerCapture = () => { throw new Error('InvalidPointerId'); };
 assert.ok(!t.send('pointerdown').stopped);

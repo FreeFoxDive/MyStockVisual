@@ -910,7 +910,7 @@ PANEL_CONFIG_BOOL_KEYS = (
     "volume", "macd", "kdj", "rsi", "atr", "obv", "chip", "info", "depth",
     "tipRsi", "tipKdj", "tipAtr", "impulse", "channel", "gap", "boll",
     "wr", "cci", "bias", "dmi", "cross", "patterns", "logScale", "risk",
-    "periodMore", "indMore",
+    "periodMore", "indMore", "polyNumbers",
 )
 PANEL_CONFIG_ADJUSTS = ("forward", "hfq", "none")
 

@@ -74,6 +74,7 @@ globalThis.fetch = async () => ({ ok: fetchOk, json: async () => ({ user_id: 8, 
 let fetchOk = true, reloaded = [];
 const Drawings = {
   normalize: (d) => d,
+  polyAnchorIdx: () => undefined,
   pointFromIdx: (i, p) => ({ t: null, p: p, off: 0 }),
   handlesOf: () => [],                      // 控件定位到此为止, 不碰真实几何
   // 只有趋势线能出修正建议 (真实实现里也就是 trend/ray 两种线型)

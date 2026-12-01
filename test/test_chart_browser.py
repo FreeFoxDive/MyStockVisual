@@ -1,5 +1,6 @@
 """真浏览器经过 Flask 登录、CSRF 与 SQLite；行情、任务和通知接口使用离线样本。"""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -9,6 +10,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.request import urlopen
 
 from flask import Response, g, jsonify, request
 from werkzeug.serving import make_server, WSGIRequestHandler
@@ -16,6 +18,29 @@ from werkzeug.serving import make_server, WSGIRequestHandler
 VISUAL = Path(__file__).resolve().parents[1]
 if str(VISUAL) not in sys.path:
     sys.path.insert(0, str(VISUAL))
+
+# CI already runs Node 22 for JavaScript unit tests. Use its WebSocket client
+# to send native input without introducing a browser automation dependency.
+CDP_MOUSE = """
+const events = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const socket = new WebSocket(process.argv[1]);
+let id = 0;
+function sendNext() {
+  if (events.length) {
+    socket.send(JSON.stringify({ id: ++id, method: 'Input.dispatchMouseEvent', params: events.shift() }));
+  } else {
+    socket.close();
+  }
+}
+socket.addEventListener('open', sendNext);
+socket.addEventListener('message', ({data}) => {
+  const reply = JSON.parse(data);
+  if (reply.id !== id) return;
+  if (reply.error) throw Error(reply.error.message);
+  sendNext();
+});
+socket.addEventListener('error', () => { throw Error('Could not connect to Chromium DevTools'); });
+"""
 
 
 def chrome_binary():
@@ -41,6 +66,14 @@ class ChartBrowserTest(unittest.TestCase):
             if os.getenv("VISUAL_REQUIRE_CHROME") == "1":
                 self.fail("VISUAL_REQUIRE_CHROME=1 但找不到 Chrome/Chromium")
             self.skipTest("未安装 Chrome/Chromium")
+        node = shutil.which("node")
+        if not node or subprocess.run(
+                [node, "-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"], check=False
+        ).returncode:
+            if os.getenv("VISUAL_REQUIRE_CHROME") == "1":
+                self.fail("真实鼠标测试需要 Node 22+ 的 WebSocket")
+            self.skipTest("真实鼠标测试需要 Node 22+ 的 WebSocket")
+        self.enterContext(patch.dict(os.environ, {"ERROR_NOTIFY_DISABLED": "1"}))
         import app
         import security
         import trades
@@ -60,6 +93,10 @@ class ChartBrowserTest(unittest.TestCase):
                 {"id": label, "type": "hline", "points": [{"p": 10}]}])
         second_drawings = [{"id": "second-A", "type": "hline", "points": [{"p": 55}]}]
         trades.save_chart_drawings(second, "600000.SH", "1d", second_drawings)
+        polyline = {"id": "saved-poly", "type": "poly", "style": {"color": "#409eff", "width": 2},
+                    "points": [{"t": f"2026-10-{day:02}", "p": price, "off": day - 15}
+                               for day, price in [(3, 9.4), (6, 10.6), (9, 9.5)]]}
+        trades.save_chart_drawings(first, "600002.SH", "1d", [polyline])
 
         test_app = app.create_app()
         result, pages, writes = [], [], []
@@ -79,11 +116,22 @@ class ChartBrowserTest(unittest.TestCase):
         def browser_runner():
             return Response(runner, mimetype="text/javascript")
 
+        @test_app.post("/browser-mouse")
+        def browser_mouse():
+            port = (Path(temp.name) / "profile/DevToolsActivePort").read_text().splitlines()[0]
+            with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as response:
+                tab = next(tab for tab in json.load(response)
+                           if tab["type"] == "page" and tab["url"].startswith(request.host_url))
+            subprocess.run([node, "-e", CDP_MOUSE, tab["webSocketDebuggerUrl"]],
+                           input=json.dumps(request.get_json()), text=True, check=True, timeout=8)
+            return {}, 200
+
         @test_app.after_request
         def attach_runner(response):
             if request.path == "/api/drawings" and request.method == "PUT":
                 body = request.get_json()
-                writes.append((body["symbol"], body.get("user_id"), g.user["id"], response.status_code))
+                if body["symbol"] != "600002.SH":
+                    writes.append((body["symbol"], body.get("user_id"), g.user["id"], response.status_code))
             if response.mimetype == "text/html" and response.status_code == 200:
                 pages.append(request.path)
                 response.direct_passthrough = False
@@ -99,6 +147,8 @@ class ChartBrowserTest(unittest.TestCase):
                     history_failures.append(503)
                     return jsonify(error="temporary"), 503
                 return None
+            if path == "/api/me/panel-config":
+                return None
             if not path.startswith("/api/") or path.startswith("/api/auth/"):
                 return None
             symbol = request.args.get("symbol", "")
@@ -112,6 +162,9 @@ class ChartBrowserTest(unittest.TestCase):
                 return None
             if path == "/api/kline":
                 rows = [[f"2026-10-{i:02}", 10, 10.1, 11, 9, 100, 1010] for i in range(1, 16)]
+                if symbol == "600002.SH":
+                    for row in rows[1:-1]:
+                        row[3:5] = [10.2, 9.8]
                 return jsonify(symbol=symbol, name=symbol, period=request.args.get("period", "1d"),
                                fields=["date", "open", "close", "high", "low", "volume", "amount"],
                                rows=rows, meta={"adjust": "forward", "last_trade_date": "2026-10-15",
@@ -128,7 +181,7 @@ class ChartBrowserTest(unittest.TestCase):
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
-        flags = ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+        flags = ["--headless=new", "--remote-debugging-port=0", "--window-size=1700,1000", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
                  "--disable-popup-blocking",
                  "--disable-background-networking", "--disable-component-update", "--no-proxy-server",
                  "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
@@ -155,6 +208,10 @@ class ChartBrowserTest(unittest.TestCase):
         self.assertEqual(trades.get_chart_drawings(first, "600000.SH", "1d")[0]["points"][0]["p"], 10)
         self.assertEqual(trades.get_chart_drawings(first, "600001.SH", "1d")[0]["points"][0]["p"], 12)
         self.assertEqual(trades.get_chart_drawings(second, "600000.SH", "1d"), second_drawings)
+        [edited_polyline] = trades.get_chart_drawings(first, "600002.SH", "1d")
+        self.assertEqual(edited_polyline["id"], polyline["id"])
+        self.assertEqual(edited_polyline["style"]["color"], polyline["style"]["color"])
+        self.assertEqual(len(edited_polyline["points"]), 5)
         second_symbols = [entry["symbol"] for entry in trades.get_search_history(second)]
         self.assertIn("222222.SZ", second_symbols)
         self.assertNotIn("111111.SZ", second_symbols)

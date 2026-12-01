@@ -131,8 +131,7 @@ try {
       const outerDash = idx === 3 ? [4,4] : null;
       const high = P.y(bars[idx].high), low = P.y(bars[idx].low);
       assert.deepEqual(parts.map(el => [el.shape.y1,el.shape.y2,el.style.lineDash]), [
-        [P.grid.top,high-19,outerDash], [high-19,high-4,[3,3]],
-        [low+4,low+19,[3,3]], [low+19,P.grid.bottom,outerDash],
+        [P.grid.top,high-19,outerDash], [low+19,P.grid.bottom,outerDash],
       ]);
     }
     const list = chart.getZr().storage.getDisplayList(true);
@@ -149,7 +148,7 @@ try {
   assert.notEqual(check(), initial);
   bars[2].high = 21;
   bars[3].low = 3;
-  check(); // 同一缩放范围内更新高低价也要重绘过渡段
+  check(); // 同一缩放范围内更新高低价也要更新留白
   bars[2].high = bars[2].low = 11;
   check(); // 一字线的两个端点重合，仍留出两侧空隙
   const group = dr._verticalLayer.group;

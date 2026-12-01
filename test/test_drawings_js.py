@@ -233,6 +233,7 @@ class TestDrawingsGeom(unittest.TestCase):
           const before = {type: 'poly', points: [point(1, 20), point(2, 60)]};
           const crosses = {type: 'poly', points: [point(2, 50), point(6, 50), point(9, 50)]};
           const gap = {type: 'poly', points: [point(3, 30), {t: '2025-12-01', p: 80}, point(7, 30)]};
+          const afterGap = {type: 'poly', points: gap.points.concat([point(8, 35)])};
           return {
             offscreen: [8,24].map(r => D.hitTest(before, P, ctx, 44, 60, r)),
             clipped: D.geom(crosses, P, ctx).segments,
@@ -240,6 +241,7 @@ class TestDrawingsGeom(unittest.TestCase):
             visibleHandle: D.hitTest(crosses, P, ctx, 119, 50),
             gap: D.geom(gap, P, ctx).segments,
             gapHit: D.hitTest(gap, P, ctx, 100, 30),
+            afterGapNumbers: D.geom(afterGap, P, ctx).segmentNumbers,
           };
         })()""")
         self.assertEqual(out["offscreen"], [None, None])
@@ -248,6 +250,7 @@ class TestDrawingsGeom(unittest.TestCase):
         self.assertEqual(out["visibleHandle"]["part"], "h1")
         self.assertEqual(out["gap"], [])
         self.assertIsNone(out["gapHit"])
+        self.assertEqual(out["afterGapNumbers"], [3])
 
     def test_hline_vline_geom(self):
         bars = make_klines()
@@ -365,18 +368,22 @@ class TestDrawingsSmart(unittest.TestCase):
           const ctx = {bars, n: bars.length, dateMap: D.buildDateIndexMap(bars)};
           const points = [10,14,11,16,9].map((p,j) => D.pointFromIdx(2*j,p,ctx.dateMap,ctx.n));
           const at = i => D.polySegmentsAt({points}, i, ctx);
+          const directions = (numbers = [1, 2, 3, 4]) => [...D.polyDivergenceDirections({points}, ctx, numbers)];
           const cases = {up: at(5)[0], down: at(7)[0], pivot: at(4).map(s => s.number),
-            outside: at(9), first: at(1)[0]};
+            outside: at(9), first: at(1)[0], accents: directions(), visibleAccent: directions([4])};
           points.reverse();
           cases.reverse = at(5)[0];
+          cases.reverseAccents = directions();
           points.reverse();
           points[3].p = 14;
           cases.noHigh = at(5)[0];
+          cases.noHighAccents = directions();
           points[3].p = 16;
           bars[5].macd_hist = 7;
           cases.stronger = at(5)[0];
           bars[5].macd_hist = null;
           cases.missing = at(5)[0];
+          cases.missingAccents = directions();
           bars[5].macd_hist = 0;
           bars[0].macd_hist = bars[2].macd_hist = 0;
           cases.zeroBase = at(5)[0];
@@ -395,6 +402,11 @@ class TestDrawingsSmart(unittest.TestCase):
         self.assertEqual(out["outside"], [])
         self.assertNotIn("reference", out["first"])
         self.assertEqual(out["reverse"]["divergence"], .75)
+        self.assertEqual(out["accents"], [[3, 1], [4, -1]])
+        self.assertEqual(out["visibleAccent"], [[4, -1]])
+        self.assertEqual(out["reverseAccents"], [[1, -1], [2, 1]])
+        self.assertEqual(out["noHighAccents"], [[4, -1]])
+        self.assertEqual(out["missingAccents"], [[4, -1]])
         for key in ("noHigh", "stronger"):
             self.assertEqual(out[key]["divergence"], 0)
         for key in ("missing", "unloaded", "future"):

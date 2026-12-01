@@ -70,9 +70,10 @@
     });
     on('pointercancel', e => { if (active && e.pointerId === active.id) { stop(e); cancel(); } });
     on('lostpointercapture', e => { if (active && e.pointerId === active.id) cancel(); });
+    // 指针捕获会把 dblclick 发到图表外层，折线需在这里定稿。
+    on('dblclick', e => { if (api.enabled() && api.doubleClick?.()) stop(e); });
     // zrender listens to mouse/touch as well as pointer events on some browsers.
     // Block their compatibility stream so one gesture cannot create two points.
-    // dblclick 不是 pointer 的重复事件：折线结束、水平线改价都靠它，不能挡。
     ['mousedown', 'mousemove', 'mouseup', 'click', 'touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach(type => {
       on(type, e => { if (active || Date.now() < suppressUntil) stop(e); });
     });
