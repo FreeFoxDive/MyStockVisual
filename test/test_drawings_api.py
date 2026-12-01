@@ -117,6 +117,22 @@ class DrawingsApiTest(unittest.TestCase):
         self.client.delete(f"/api/drawings?symbol={self.SYMBOL}&period=1w",
                            headers=self._csrf(self.client))
 
+    def test_pending_save_from_other_account_returns_conflict(self):
+        import trades
+        symbol = "600001.SH"
+        url = f"/api/drawings?symbol={symbol}&period=1d"
+        owner = self.client.get(url).get_json()["user_id"]
+        other = trades.create_user("draw_other", "password456")
+        client = self.app.test_client()
+        client.set_cookie("session", trades.create_session(other)[0])
+        headers = self._csrf(client)
+        payload = {"symbol": symbol, "period": "1d", "drawings": SAMPLE_DRAWINGS[:1], "user_id": other}
+        self.assertEqual(client.put("/api/drawings", json=payload, headers=headers).status_code, 200)
+        payload.update(user_id=owner, drawings=SAMPLE_DRAWINGS)
+        self.assertEqual(client.put("/api/drawings", json=payload, headers=headers).status_code, 409)
+        self.assertEqual(client.get(url).get_json()["drawings"], SAMPLE_DRAWINGS[:1])
+        self.assertEqual(self.client.get(url).get_json()["drawings"], [])
+
     def test_validation(self):
         # drawings 非对象数组
         r = self.client.put("/api/drawings", data=json.dumps({

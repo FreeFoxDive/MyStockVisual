@@ -1,0 +1,161 @@
+"""真浏览器经过 Flask 登录、CSRF 与 SQLite；行情、任务和通知接口使用离线样本。"""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from flask import Response, g, jsonify, request
+from werkzeug.serving import make_server, WSGIRequestHandler
+
+VISUAL = Path(__file__).resolve().parents[1]
+if str(VISUAL) not in sys.path:
+    sys.path.insert(0, str(VISUAL))
+
+
+def chrome_binary():
+    for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
+        if found := shutil.which(name):
+            return found
+    for root in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        candidate = Path(os.getenv(root, "")) / "Google/Chrome/Application/chrome.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+class QuietHandler(WSGIRequestHandler):
+    def log(self, *args):
+        pass
+
+
+class ChartBrowserTest(unittest.TestCase):
+    def test_chart_drawings_history_and_bookmarks(self):
+        chrome = chrome_binary()
+        if not chrome:
+            if os.getenv("VISUAL_REQUIRE_CHROME") == "1":
+                self.fail("VISUAL_REQUIRE_CHROME=1 但找不到 Chrome/Chromium")
+            self.skipTest("未安装 Chrome/Chromium")
+        import app
+        import security
+        import trades
+
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        self.enterContext(patch.object(trades, "_db_path", Path(temp.name) / "browser.db"))
+        self.enterContext(patch.object(security, "_login_attempts", {}))
+        self.enterContext(patch.object(app, "check_rate_limit", return_value=True))
+        trades.init_db(trades._db_path)
+        first = trades.create_user("chart_first", "browser-password")
+        second = trades.create_user("chart_second", "browser-password")
+        trades.set_search_history(first, [{"symbol": "111111.SZ", "name": "First 'A' <company>"}])
+        trades.set_search_history(second, [{"symbol": "222222.SZ", "name": "Second company"}])
+        for symbol, label in (("600000.SH", "A"), ("600001.SH", "B")):
+            trades.save_chart_drawings(first, symbol, "1d", [
+                {"id": label, "type": "hline", "points": [{"p": 10}]}])
+        second_drawings = [{"id": "second-A", "type": "hline", "points": [{"p": 55}]}]
+        trades.save_chart_drawings(second, "600000.SH", "1d", second_drawings)
+
+        test_app = app.create_app()
+        result, pages, writes = [], [], []
+        finished = threading.Event()
+        fail_once = {"600001.SH"}
+        fail_save_once = {"600001.SH"}
+        history_failures = []
+        runner = Path(__file__).with_name("chart_browser.js").read_bytes()
+
+        @test_app.post("/browser-result")
+        def receive_result():
+            result.append(request.get_json())
+            finished.set()
+            return {}, 200
+
+        @test_app.get("/browser-runner.js")
+        def browser_runner():
+            return Response(runner, mimetype="text/javascript")
+
+        @test_app.after_request
+        def attach_runner(response):
+            if request.path == "/api/drawings" and request.method == "PUT":
+                body = request.get_json()
+                writes.append((body["symbol"], body.get("user_id"), g.user["id"], response.status_code))
+            if response.mimetype == "text/html" and response.status_code == 200:
+                pages.append(request.path)
+                response.direct_passthrough = False
+                response.set_data(response.get_data().replace(
+                    b"</body>", b'<script src="/browser-runner.js"></script></body>'))
+            return response
+
+        @test_app.before_request
+        def offline_fixtures():
+            path = request.path
+            if path == "/api/me/search-history":
+                if g.user["id"] == first and request.method == "GET" and not history_failures:
+                    history_failures.append(503)
+                    return jsonify(error="temporary"), 503
+                return None
+            if not path.startswith("/api/") or path.startswith("/api/auth/"):
+                return None
+            symbol = request.args.get("symbol", "")
+            if path == "/api/drawings":
+                if request.method == "GET" and symbol in fail_once:
+                    fail_once.remove(symbol)
+                    return jsonify(error="temporary"), 503
+                if request.method == "PUT" and (symbol := request.get_json()["symbol"]) in fail_save_once:
+                    fail_save_once.remove(symbol)
+                    return jsonify(error="temporary"), 503
+                return None
+            if path == "/api/kline":
+                rows = [[f"2026-10-{i:02}", 10, 10.1, 11, 9, 100, 1010] for i in range(1, 16)]
+                return jsonify(symbol=symbol, name=symbol, period=request.args.get("period", "1d"),
+                               fields=["date", "open", "close", "high", "low", "volume", "amount"],
+                               rows=rows, meta={"adjust": "forward", "last_trade_date": "2026-10-15",
+                                                "session_phase": "closed"}, count=len(rows), has_more=False)
+            if path == "/api/ping":
+                return jsonify(market={"session_phase": "closed", "is_trading_day": False, "is_live": False})
+            if path == "/api/stock-info":
+                return jsonify(symbol=symbol, name=symbol)
+            if path == "/api/depth":
+                return jsonify(symbol=symbol, depth=None)
+            return jsonify({})
+
+        server = make_server("127.0.0.1", 0, test_app, threaded=True, request_handler=QuietHandler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        flags = ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+                 "--disable-popup-blocking",
+                 "--disable-background-networking", "--disable-component-update", "--no-proxy-server",
+                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                 "--user-data-dir=" + str(Path(temp.name) / "profile")]
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            flags.append("--no-sandbox")
+        with subprocess.Popen([chrome, *flags, f"http://127.0.0.1:{server.server_port}/monitor.html"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+            try:
+                self.assertTrue(finished.wait(45), f"浏览器未完成，已加载 {pages}，进程状态 {child.poll()}")
+            finally:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+        self.assertEqual(result, [{"ok": True}])
+        self.assertEqual(writes, [
+            ("600001.SH", first, first, 503), ("600001.SH", first, first, 200),
+            ("600000.SH", first, second, 409),
+        ])
+        self.assertEqual(history_failures, [503])
+        self.assertIn("600000.SH", [entry["symbol"] for entry in trades.get_search_history(first)])
+        self.assertEqual(trades.get_chart_drawings(first, "600000.SH", "1d")[0]["points"][0]["p"], 10)
+        self.assertEqual(trades.get_chart_drawings(first, "600001.SH", "1d")[0]["points"][0]["p"], 12)
+        self.assertEqual(trades.get_chart_drawings(second, "600000.SH", "1d"), second_drawings)
+        second_symbols = [entry["symbol"] for entry in trades.get_search_history(second)]
+        self.assertIn("222222.SZ", second_symbols)
+        self.assertNotIn("111111.SZ", second_symbols)
+        self.assertNotIn("999999.SZ", second_symbols)

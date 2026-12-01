@@ -12,10 +12,12 @@ FOREGROUND_LOCK_WAIT_S = 0.25
 class SharedTokenBucket:
     """用 SQLite 写事务串行化取令牌；取不到令牌时不等待。"""
 
-    def __init__(self, path, rate_per_min):
+    def __init__(self, path, rate_per_min, *, allocation="", allocation_rate=None):
         self.path = Path(path)
-        self.capacity = float(rate_per_min)
-        self.rate = self.capacity / 60.0
+        self.capacity = int(rate_per_min)
+        self.allocation = allocation
+        self.allocation_rate = min(self.capacity, int(allocation_rate or self.capacity))
+        self.rate = self.allocation_rate / 60.0
 
     def try_acquire(self, n=1, *, lock_wait_s=1.0):
         """只为 SQLite 锁等待；额度不足时立即返回 False。"""
@@ -49,21 +51,25 @@ class SharedTokenBucket:
             set_remaining_timeout()
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute("CREATE TABLE IF NOT EXISTS bucket ("
-                             "name TEXT PRIMARY KEY, tokens REAL NOT NULL, updated REAL NOT NULL)")
-                row = conn.execute(
-                    "SELECT tokens, updated FROM bucket WHERE name='daily'").fetchone()
                 now = time.time()
-                tokens = self.capacity if row is None else min(
-                    self.capacity, row[0] + max(0.0, now - row[1]) * self.rate)
-                allowed = tokens >= n
-                if not allowed:
+                # Upgraded daily ledgers have a balance, but no per-request timestamps.
+                # Reserve the remainder of their last minute conservatively once.
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "admissions" not in tables:
+                    conn.execute("CREATE TABLE admissions (at REAL NOT NULL, allocation TEXT NOT NULL, units INTEGER NOT NULL)")
+                    if "bucket" in tables:
+                        row = conn.execute("SELECT updated FROM bucket WHERE name='daily'").fetchone()
+                        if row and row[0] > now - 60:
+                            conn.execute("INSERT INTO admissions VALUES (?, '', ?)", (row[0], self.capacity))
+                conn.execute("DELETE FROM admissions WHERE at <= ?", (now - 60,))
+                total, allocated = conn.execute(
+                    "SELECT COALESCE(SUM(units), 0), COALESCE(SUM(CASE WHEN allocation=? THEN units END), 0) "
+                    "FROM admissions", (self.allocation,)).fetchone()
+                if total + n > self.capacity or allocated + n > self.allocation_rate:
+                    set_remaining_timeout()
+                    conn.commit()
                     return False
-                conn.execute(
-                    "INSERT INTO bucket(name, tokens, updated) VALUES('daily', ?, ?) "
-                    "ON CONFLICT(name) DO UPDATE SET tokens=excluded.tokens, "
-                    "updated=excluded.updated",
-                    (tokens - n, now))
+                conn.execute("INSERT INTO admissions VALUES (?, ?, ?)", (now, self.allocation, n))
                 # 回滚日志模式下，COMMIT 也可能等待读者释放锁，不能再用一整轮预算。
                 set_remaining_timeout()
                 conn.commit()

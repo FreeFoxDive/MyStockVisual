@@ -17,7 +17,7 @@ day-only 的 "intraday" 类别 (分时图) 与 "minute" 类别分开: 后者是�
 默认链 = 券商/付费源优先, akshare 只兜底 (分时是例外: 默认只走 alphafeed_intraday,
 不兜 akshare —— 见 DEFAULT_CHAINS 里的说明)。基金默认不含麦蕊 (jj/lskx 无复权)。
 主源失败只在本次请求内切换下一源并记日志。分钟数据带新鲜度守卫: 末根 bar 距今超过
-MINUTE_STALE_DAYS 天视为该源失败 (防止滞后窗口的旧数据被当成功渲染)。
+可显示的最近交易时段视为该源失败。
 """
 from __future__ import annotations
 
@@ -28,15 +28,13 @@ import os
 import threading
 import time
 from datetime import timedelta
+from functools import lru_cache
+from zoneinfo import ZoneInfo
 
 import market_hours
 import perf
 
 log = logging.getLogger("kline_source")
-
-# 分钟末根 bar 距今超过该天数视为数据源滞后 (判失败, 继续回退)。
-# 覆盖长假 + 短期停牌; 麦蕊 fsjy 冻结窗口 (数月) 会被拦下。
-MINUTE_STALE_DAYS = 30
 
 # 单源取数硬超时 (秒): akshare 内部 requests 调用**无超时**, 上游挂起会把用户
 # 请求一起拖住 (waitress 只有 8 个线程), 表现为"同一只票忽快忽慢"。超时即判该源
@@ -127,7 +125,10 @@ def _try_source(name, symbol, period, count, adj, category, idx, chain):
         log.warning("数据源 %s 获取 %s %s 异常: %s", name, symbol, period, e)
         why = f"异常 {type(e).__name__}"
         df = None
-    if df is not None and category in ("minute", "intraday") and not _minute_fresh(df):
+    if df is not None and df.empty:
+        df = None
+    if df is not None and period.endswith("m") and not _minute_fresh(
+            df, symbol=symbol, period=period, intraday=category == "intraday"):
         log.warning("数据源 %s 分钟K数据过旧 (末根 %s), 视为失败",
                     name, df.index[-1])
         perf.bump(f"src_stale_{name}")
@@ -450,13 +451,53 @@ def chain_tag(category) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
 
 
-def _minute_fresh(df):
-    """分钟新鲜度守卫: 末根 bar 距今超过 MINUTE_STALE_DAYS 天判为滞后。"""
+@lru_cache(maxsize=64)
+def _overseas_sessions(market, day):
+    import pandas_market_calendars as mcal
+    calendar = mcal.get_calendar("HKEX" if market == "hk" else "NYSE")
+    return calendar.schedule(start_date=day - timedelta(days=45), end_date=day)
+
+
+def _minute_fresh(df, *, symbol="", period="1m", intraday=False):
+    """分时须匹配最近交易时段；多日分钟图允许最近完整交易日，历史游标不走此门。"""
     if df is None or len(df) == 0:
         return False
     try:
-        age_days = (market_hours.now() - df.index[-1]).total_seconds() / 86400
-        return age_days <= MINUTE_STALE_DAYS
+        import af_intraday
+        market = af_intraday.market_of(symbol)
+        zone = ZoneInfo("America/New_York" if market == "us" else "Asia/Shanghai")
+        now = market_hours.now().replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(zone)
+        stamp = df.index[-1]
+        stamp = stamp.replace(tzinfo=zone) if stamp.tzinfo is None else stamp.astimezone(zone)
+        if stamp > now:
+            return False
+        if market == "cn":
+            day = now.date() - timedelta(days=(now.hour, now.minute) < (9, 30))
+            session = market_hours.last_trading_day(day)
+            if session is None:
+                return False
+            day = session.date()
+            previous = market_hours.last_trading_day(day - timedelta(days=1))
+            earliest = previous.date() if previous else day
+            end = min(now, session.replace(hour=15, tzinfo=zone))
+            if (11, 30) <= (end.hour, end.minute) < (13, 0):
+                end = end.replace(hour=11, minute=30, second=0, microsecond=0)
+        else:
+            schedule = _overseas_sessions(market, now.date())
+            opened = schedule[schedule["market_open"] <= now]
+            if opened.empty:
+                return False
+            row = opened.iloc[-1]
+            day = opened.index[-1].date()
+            earliest = opened.index[max(0, len(opened) - 2)].date()
+            end = min(now, row["market_close"].tz_convert(zone))
+            if market == "hk" and row["break_start"] <= now < row["break_end"]:
+                end = row["break_start"].tz_convert(zone)
+        if not intraday:
+            return earliest <= stamp.date() <= now.date()
+        # During lunch/overnight compare against the previous close instead of wall time.
+        tolerance = timedelta(minutes=max(5, int(period[:-1]) + 2))
+        return stamp.date() == day and end - tolerance <= stamp <= end
     except Exception as e:
         log.warning("分钟新鲜度检查失败, 按滞后处理: %s", e)
         return False

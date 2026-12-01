@@ -121,7 +121,7 @@ class KlineTailRouteTest(unittest.TestCase):
     def test_tail_last_bar_matches_kline_last_bar(self):
         """契约: 同一份 df 下 tail 末根与 /api/kline 末根逐字段相等。"""
         m1, m2, m3 = self._mock_upstream()
-        with m1, m2, m3:
+        with m1, m2, m3, mock.patch.object(self.kline_mod, "_is_index_symbol", return_value=False):
             tail = self.client.get(f"/api/kline/tail?symbol={SYM}&n=1").get_json()
             full = self.client.get(f"/api/kline?symbol={SYM}&period=1d&count=1006").get_json()
             chart_tail = self.client.get(f"/api/kline/tail?symbol={SYM}&n=1&precision=chart").get_json()

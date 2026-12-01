@@ -396,6 +396,22 @@ console.log(JSON.stringify(r));
         self.assertIn("数据 2026-09-18", out["meta"])
         self.assertEqual(out["conditions"][0]["metric"], "above_ma20", "回显条件到条件框")
 
+    def test_live_data_dates_and_publication_version(self):
+        out = _run_page_script("""
+const run = {status: 'done', price_mode: 'live', data_version: '2026-09-17:revision-2',
+             factor_day: '2026-09-17', conditions: [], results: [
+               {symbol:'000001.SZ', price_as_of:'2026-09-18', close_factors_as_of:'2026-09-17'},
+               {symbol:'600000.SH', price_as_of:'2026-09-17', close_factors_as_of:'2026-09-17'}]};
+renderRun(run);
+console.log(JSON.stringify({meta:el('run-meta').innerHTML, version:el('run-meta').title,
+                            rows:el('result-tbody').innerHTML}));
+""")
+        self.assertEqual(out["version"], "2026-09-17:revision-2")
+        self.assertIn("数据 2026-09-17", out["meta"])
+        self.assertNotIn("revision-2", out["meta"])
+        self.assertIn("筛选报价 2026-09-18 · 收盘因子 2026-09-17", out["rows"])
+        self.assertIn("筛选报价 2026-09-17 · 收盘因子 2026-09-17", out["rows"])
+
     def test_hit_filter_narrows_rows(self):
         hits_full = [{"metric": "above_ma20", "label": "站上 MA20", "ok": True, "value": True, "unit": ""},
                      {"metric": "rsi6", "label": "RSI6", "ok": True, "value": 15.0, "unit": ""}]
@@ -890,6 +906,20 @@ class AdminCondTextTest(unittest.TestCase):
     def test_empty_is_dash(self):
         self.assertEqual(self._run([], "and"), "—")
         self.assertEqual(self._run(None, "or"), "—")
+
+    def test_build_source_coverage(self):
+        src = ADMIN_HTML.read_text(encoding="utf-8")
+        script = _extract_fn(src, "escHtml") + "\n" + _extract_fn(src, "factorSourceCoverage") + """
+const data = {spot:'unavailable:无历史截面', shares:'ok:100', flow:'fail:Timeout', _provisional:true};
+console.log(JSON.stringify([factorSourceCoverage(JSON.stringify(data)), factorSourceCoverage(null)]));
+"""
+        proc = subprocess.run(["node", "-e", script], capture_output=True, check=True)
+        coverage, missing = json.loads(proc.stdout.decode("utf-8"))
+        self.assertIn("1/3 可用", coverage)
+        self.assertIn("行情估值 · 不可用", coverage)
+        self.assertIn("股本 · 可用", coverage)
+        self.assertIn("资金流 · 失败", coverage)
+        self.assertEqual(missing, "—")
 
 
 if __name__ == "__main__":

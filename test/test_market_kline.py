@@ -311,6 +311,7 @@ class TestDailyDiskTtl(unittest.TestCase):
     SYM = "000975.SZ"
 
     def setUp(self):
+        self.enterContext(mock.patch.object(market_mod, "_is_index_symbol", return_value=False))
         chart_p = mock.patch("daily_chart_store.daily_frame", return_value=None)
         chart_p.start()
         self.addCleanup(chart_p.stop)
@@ -446,11 +447,91 @@ class TestGetDailyBars(unittest.TestCase):
 
 
 class _OpenBucket:
-    def try_acquire(self, n=1):
+    def try_acquire(self, n=1, *, lock_wait_s=None):
         return True
 
 
 class TestGetDailyBarsMany(unittest.TestCase):
+    def test_late_batch_populates_cache_after_request_deadline(self):
+        import threading
+        import time
+
+        symbol = "600000.SH"
+        days = ["2026-08-03", "2026-08-04", "2026-08-05", "2026-08-06", "2026-08-07"]
+        release = threading.Event()
+        stored = threading.Event()
+        cache = {}
+        af = mock.Mock()
+
+        def batch(*args, **kwargs):
+            if not release.wait(2):
+                raise TimeoutError("测试未释放模拟上游")
+            return {symbol: _df_with_dates(days, close=12.0)}
+
+        def save(s, count, frame):
+            cache[s, count] = frame
+            stored.set()
+
+        af.klines.batch.side_effect = batch
+        self.enterContext(mock.patch.object(market_mod, "get_af", return_value=af))
+        self.enterContext(mock.patch("factors.daily_kline_bucket", return_value=_OpenBucket()))
+        self.enterContext(mock.patch.object(market_mod, "_read_daily_none_cache",
+                                           side_effect=lambda s, n: cache.get((s, n))))
+        self.enterContext(mock.patch.object(market_mod, "_write_daily_none_cache", side_effect=save))
+        first = market_mod.get_daily_bars_many({symbol: days}, deadline=time.monotonic() + 0.15)
+        self.assertIsNone(first[symbol][days[0]])
+        release.set()
+        self.assertTrue(stored.wait(2))
+        second = market_mod.get_daily_bars_many({symbol: days})
+        self.assertEqual(second[symbol][days[0]]["close"], 12.0)
+        af.klines.batch.assert_called_once()
+
+    def test_slow_single_fallback_returns_cached_symbol_before_request_deadline(self):
+        import threading
+        import time
+        release = threading.Event()
+        started = threading.Event()
+        day = "2026-01-05"
+        cached = _df_with_dates([day], close=10.0)
+        def slow(*_):
+            started.set()
+            release.wait(3)
+            return {}
+        try:
+            with mock.patch.object(market_mod, "_read_daily_none_cache",
+                                   side_effect=lambda symbol, _count: cached if symbol == "600000.SH" else None), \
+                 mock.patch.object(market_mod, "get_daily_bars", side_effect=slow):
+                before = time.monotonic()
+                out = market_mod.get_daily_bars_many({"600000.SH": [day], "00700.HK": [day]},
+                                                     deadline=before + 0.15)
+                self.assertLess(time.monotonic() - before, 1.0)
+        finally:
+            release.set()
+        self.assertTrue(started.is_set())
+        self.assertEqual(out["600000.SH"][day]["close"], 10.0)
+        self.assertIsNone(out["00700.HK"][day])
+
+    def setUp(self):
+        self.enterContext(mock.patch.object(market_mod, "_is_index_symbol", return_value=False))
+
+    def test_budget_deadline_preserves_missing_prices_without_individual_refetch(self):
+        bucket = mock.Mock(rate=0.9)
+        bucket.try_acquire.return_value = False
+        clock = mock.Mock(return_value=100.0)
+        def advance(seconds):
+            clock.return_value += seconds
+        with mock.patch("factors.daily_kline_bucket", return_value=bucket), \
+             mock.patch.object(market_mod.time, "monotonic", clock), \
+             mock.patch.object(market_mod.time, "sleep", side_effect=advance), \
+             mock.patch.object(market_mod, "_read_daily_none_cache", return_value=None), \
+             mock.patch.object(market_mod, "get_af") as af, \
+             mock.patch.object(market_mod, "get_daily_bars") as single:
+            result = market_mod.get_daily_bars_many({"600000.SH": ["2026-01-05"]})
+        self.assertEqual(result, {"600000.SH": {"2026-01-05": None}})
+        self.assertEqual(clock.return_value, 102)
+        af.assert_not_called()
+        single.assert_not_called()
+
     def test_one_batch_for_many_symbols(self):
         dates = ["2026-08-03", "2026-08-04", "2026-08-05", "2026-08-06", "2026-08-07"]
 

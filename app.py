@@ -56,7 +56,7 @@ from security import (  # noqa: E402
     check_rate_limit,
     current_user_from_request,
     new_csrf_token,
-    request_is_https,
+    secure_cookies,
     validate_csrf,
 )
 
@@ -159,7 +159,7 @@ def create_app():
         if request.endpoint == "favicon":
             return None  # 空图标响应与会话无关。
         g.user = current_user_from_request()
-        g.https = request_is_https(request.headers)
+        g.https = secure_cookies(request)
 
         if not request.path.startswith("/api/"):
             return None
@@ -227,7 +227,7 @@ def create_app():
                     for v in resp.headers.getlist("Set-Cookie")
                 )
                 if not already:
-                    https = getattr(g, "https", False) or request_is_https(request.headers)
+                    https = secure_cookies(request)
                     apply_csrf_cookie(resp, new_csrf_token(), https=https)
         return resp
 

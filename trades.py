@@ -19,6 +19,7 @@ SQLite 持久化的多账户交易日志：注册/登录、买卖记录增删改
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import sqlite3
 from contextlib import closing
@@ -300,6 +301,7 @@ CREATE TABLE IF NOT EXISTS screener_runs (
     universe     TEXT NOT NULL DEFAULT 'stock+etf',
     count_limit  INTEGER,                 -- 兼容旧 count 参数; NULL = 不限
     price_mode   TEXT NOT NULL DEFAULT 'close',   -- close=收盘口径 / live=盘中补当日bar
+    stop_requested INTEGER NOT NULL DEFAULT 0,
     progress     INTEGER NOT NULL DEFAULT 0,
     total        INTEGER NOT NULL DEFAULT 0,
     truncated    INTEGER NOT NULL DEFAULT 0,  -- 结果被 SCREENER_RESULT_MAX 截断
@@ -375,10 +377,17 @@ def init_db(db_path=None):
             conn.execute(
                 "ALTER TABLE trades ADD COLUMN type TEXT NOT NULL DEFAULT 'simple'"
             )
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+            conn.execute(
+                "UPDATE trades SET entry_date=(SELECT MIN(date) FROM trade_legs "
+                "WHERE trade_id=trades.id AND side='buy') WHERE type='batch' AND EXISTS "
+                "(SELECT 1 FROM trade_legs WHERE trade_id=trades.id AND side='buy' AND date<trades.entry_date)"
+            )
+            conn.execute("PRAGMA user_version=1")
         # 迁移: 旧库 users 表补 fee_config 列 (TEXT 存 JSON; NULL = 用默认值)
         if "fee_config" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN fee_config TEXT")
-        # 迁移: 旧库 users 表补 monitor_enabled 列 (管理员恒开, 普通用户需授权)
+        # 迁移: 旧库 users 表补 monitor_enabled 列 (管理员恒开，普通用户可自行开启)
         if "monitor_enabled" not in cols:
             conn.execute(
                 "ALTER TABLE users ADD COLUMN monitor_enabled INTEGER NOT NULL DEFAULT 0"
@@ -415,6 +424,8 @@ def init_db(db_path=None):
                 conn.execute(f"ALTER TABLE trades ADD COLUMN {col} {decl}")
         # 迁移: 旧库 screener_runs 补 truncated 列 (结果被上限截断的标记; 老数据零改动)
         scols = {r[1] for r in conn.execute("PRAGMA table_info(screener_runs)")}
+        if scols and "stop_requested" not in scols:
+            conn.execute("ALTER TABLE screener_runs ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0")
         if scols and "truncated" not in scols:
             conn.execute("ALTER TABLE screener_runs ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0")
         # 迁移: n_results 让摘要查询不用解析 results JSON; 老行回填一次
@@ -1107,7 +1118,7 @@ def list_users():
 
 
 def set_user_monitor(user_id, enabled):
-    """设置普通用户的持仓监控授权。管理员恒开, 改 flag 不影响实际行为。用户不存在返回 False。"""
+    """设置普通用户是否参与持仓监控。管理员恒开，用户不存在时返回 False。"""
     conn = get_conn()
     try:
         cur = conn.execute(
@@ -1965,7 +1976,7 @@ def _clean_batch(data, existing=None):
         "status": status,
         "entry_price": round(avg_cost, 4),
         "quantity": held,
-        "entry_date": first_buy["date"],
+        "entry_date": min(leg["date"] for leg in legs if leg["side"] == "buy"),
         "exit_price": None,
         "exit_date": last_sell_by_date["date"] if status == "closed" and last_sell_by_date else None,
         "entry_reason": first_buy.get("reason") or "",
@@ -2135,6 +2146,23 @@ def _clean(data, existing=None):
         })
 
     return clean, None
+
+
+def attach_batch_legs(conn, rows):
+    """在读取交易的同一快照内，按笔数序批量加载成交腿。"""
+    batches = {r["id"]: r for r in rows if r.get("type") == "batch"}
+    for row in batches.values():
+        row["legs"] = []
+    ids = list(batches)
+    for start in range(0, len(ids), 500):
+        group = ids[start:start + 500]
+        placeholders = ",".join("?" for _ in group)
+        for leg in conn.execute(
+            "SELECT trade_id,id,side,price,quantity,date,time,reason,note FROM trade_legs "
+            f"WHERE trade_id IN ({placeholders}) ORDER BY trade_id,id", group
+        ):
+            item = dict(leg)
+            batches[item.pop("trade_id")]["legs"].append(item)
 
 
 def _get_legs(trade_id):
@@ -2314,7 +2342,9 @@ def _trade_metrics(trade_row, fee_config=None, deduct_fees=True):
         }
 
     if t.get("type") == "batch":
-        legs = _get_legs(t["id"])
+        legs = t.get("legs")
+        if legs is None:
+            legs = _get_legs(t["id"])
         cfg = fee_config if (deduct_fees and fee_config) else None
         m = _batch_metrics(t["symbol"], legs, cfg)
         return {
@@ -2517,6 +2547,7 @@ def list_trades(user_id, filters=None, fee_config=None, *, chart=False):
 
     conn = get_conn()
     try:
+        conn.execute("BEGIN")
         total = conn.execute(
             f"SELECT COUNT(*) FROM ({sql})", args
         ).fetchone()[0]
@@ -2529,6 +2560,8 @@ def list_trades(user_id, filters=None, fee_config=None, *, chart=False):
         rows = conn.execute(sql, args).fetchall()
         if chart:
             return _chart_trades(conn, rows), total
+        rows = [dict(row) for row in rows]
+        attach_batch_legs(conn, rows)
     finally:
         conn.close()
     recs = [_row_to_dict(r, fee_config) for r in rows]
@@ -2690,11 +2723,7 @@ def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=N
     """
     conn = get_conn()
     try:
-        open_count = conn.execute(
-            "SELECT COUNT(*) FROM trades WHERE user_id=? AND status='open' "
-            "AND type != 'reverse_repo'",
-            (user_id,),
-        ).fetchone()[0]
+        conn.execute("BEGIN")
         open_rows = conn.execute(
             "SELECT symbol, name, entry_price, quantity, take_profit, stop_loss, "
             "breakeven, model_id "
@@ -2702,13 +2731,21 @@ def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=N
             "ORDER BY entry_date",
             (user_id,),
         ).fetchall()
-        rows = conn.execute(
-            "SELECT * FROM trades WHERE user_id=? AND status='closed' ORDER BY exit_date",
-            (user_id,),
-        ).fetchall()
+        open_count = len(open_rows)
+        where = " WHERE user_id=?"
+        params = [user_id]
+        if start:
+            where += " AND exit_date>=?"
+            params.append(start)
+        if end:
+            where += " AND exit_date<=?"
+            params.append(end)
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM trades" + where + " AND status='closed' ORDER BY exit_date", params
+        )]
+        attach_batch_legs(conn, rows)
         repo_rows = conn.execute(
-            "SELECT * FROM trades WHERE user_id=? AND type='reverse_repo' ORDER BY entry_date",
-            (user_id,),
+            "SELECT * FROM trades" + where + " AND type='reverse_repo' ORDER BY entry_date", params
         ).fetchall()
     finally:
         conn.close()
@@ -2730,10 +2767,6 @@ def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=N
     trades = []
     for r in rows:
         t = dict(r)
-        if start and t["exit_date"] < start:
-            continue
-        if end and t["exit_date"] > end:
-            continue
         m = _trade_metrics(t, fee_config=fee_config, deduct_fees=deduct_fees)
         t["fees"] = m["fees"]
         t["pnl"] = m["pnl"]
@@ -2752,10 +2785,6 @@ def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=N
     repo_list = []
     for r in repo_rows:
         t = dict(r)
-        if start and t["exit_date"] < start:
-            continue
-        if end and t["exit_date"] > end:
-            continue
         m = _trade_metrics(t, fee_config=fee_config, deduct_fees=deduct_fees)
         repo_income += m["pnl"]
         repo_count += 1
@@ -3297,6 +3326,19 @@ _SCREENER_SUMMARY_COLS = (
     "queued_at, started_at, done_at")
 
 
+def _screener_json(obj):
+    """扫描表的缺失数值以 JSON null 存储，浏览器可直接解析。"""
+    def finite(value):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if isinstance(value, list):
+            return [finite(v) for v in value]
+        if isinstance(value, dict):
+            return {k: finite(v) for k, v in value.items()}
+        return value
+    return json.dumps(finite(obj), ensure_ascii=False, allow_nan=False)
+
+
 def _screener_run_row(row, parse_results=True):
     """行 → dict, 解析 JSON 字段 (脏数据退化为空, 不抛)。
 
@@ -3310,7 +3352,7 @@ def _screener_run_row(row, parse_results=True):
             d[k] = [] if k == "conditions" else None
             continue
         try:
-            d[k] = json.loads(raw)
+            d[k] = json.loads(raw, parse_constant=lambda _: None)
         except (TypeError, ValueError):
             d[k] = [] if k == "conditions" else None
     if d.get("conditions") is None:
@@ -3322,20 +3364,27 @@ def create_screener_run(user_id, conditions, *, mode="and", universe="stock+etf"
                         count_limit=None, price_mode="close", status="queued",
                         results=None, data_version=None, cache_key=None,
                         progress=0, total=0, error=None, truncated=0):
-    """插入一条选股任务, 返回 run id (status=queued 由 worker 认领)。"""
+    """原子提交。已有活动任务返回 None，成功返回新任务 ID。"""
     now = _now_iso()
     finished = status not in SCREENER_ACTIVE
+    conditions_json = _screener_json(conditions or [])
+    results_json = None if results is None else _screener_json(results)
     conn = get_conn()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        active = conn.execute("SELECT 1 FROM screener_runs WHERE user_id=? "
+                              "AND status IN ('queued','running') LIMIT 1", (user_id,)).fetchone()
+        if active:
+            return None
         cur = conn.execute(
             "INSERT INTO screener_runs(user_id, status, mode, conditions, universe, "
             "count_limit, price_mode, progress, total, truncated, n_results, results, "
             "data_version, cache_key, error, queued_at, started_at, done_at) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (user_id, status, mode, json.dumps(conditions or [], ensure_ascii=False),
+            (user_id, status, mode, conditions_json,
              universe, count_limit, price_mode, progress, total, int(bool(truncated)),
              None if results is None else len(results),
-             None if results is None else json.dumps(results, ensure_ascii=False),
+             results_json,
              data_version, cache_key, error, now,
              now if status == "running" else None,
              now if finished else None))
@@ -3423,8 +3472,11 @@ def update_screener_run(run_id, **fields):
         if k not in allowed:
             continue
         if k in _SCREENER_JSON and v is not None:
-            v = json.dumps(v, ensure_ascii=False)
-        sets.append(f"{k}=?")
+            v = _screener_json(v)
+        if k == "status" and v in ("done", "error"):
+            sets.append("status=CASE WHEN stop_requested=1 THEN 'stopped' ELSE ? END")
+        else:
+            sets.append(f"{k}=?")
         args.append(v)
     if not sets:
         return False
@@ -3442,12 +3494,13 @@ def stop_screener_run(run_id):
     """停止任务。返回值:
 
     'cancelled'  排队中 → 已直接置 stopped (无需 worker 介入)
-    'stopping'   运行中 → 已置内存取消标志, 由 worker 收尾 (保留部分结果)
+    'stopping'   运行中 → 取消请求已入库，由持有任务的 worker 收尾
     'done'/'stopped'/'error'  已结束的现状 (调用方提示「任务已结束」)
     None         任务不存在
     """
     conn = get_conn()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT status FROM screener_runs WHERE id=?", (run_id,)).fetchone()
         if row is None:
             return None
@@ -3458,10 +3511,18 @@ def stop_screener_run(run_id):
             conn.commit()
             return "cancelled"
         if status == "running":
+            conn.execute("UPDATE screener_runs SET stop_requested=1 WHERE id=?", (run_id,))
+            conn.commit()
             return "stopping"
         return status
     finally:
         conn.close()
+
+
+def screener_stop_requested(run_id):
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT stop_requested FROM screener_runs WHERE id=?", (run_id,)).fetchone()
+        return bool(row and row[0])
 
 
 def prune_screener_runs(user_id, keep=SCREENER_RUN_KEEP):

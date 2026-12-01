@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import logging
+import os
 import secrets
 import threading
 import time
@@ -128,25 +130,17 @@ def _prune_login_state_locked(now):
             _login_attempts.pop(ip, None)
 
 
-def client_ip(environ_or_headers, remote_addr):
-    """environ dict (WSGI) 或 header-get callable。只信任 CF-Connecting-IP。"""
-    if callable(environ_or_headers):
-        cf = environ_or_headers("CF-Connecting-IP")
-    elif hasattr(environ_or_headers, "get"):
-        cf = environ_or_headers.get("CF-Connecting-IP") or environ_or_headers.get("HTTP_CF_CONNECTING_IP")
-    else:
-        cf = None
-    if cf:
-        return str(cf).strip().split(",")[0].strip()
-    return remote_addr or "0.0.0.0"
+def proxy_options():
+    peer = os.getenv("VISUAL_TRUSTED_PROXY", "").strip()
+    if not peer:
+        return {}
+    return {"trusted_proxy": str(ipaddress.ip_address(peer)), "trusted_proxy_count": 1,
+            "trusted_proxy_headers": {"x-forwarded-for", "x-forwarded-proto"}}
 
 
-def request_is_https(headers):
-    xfp = (headers.get("X-Forwarded-Proto") or headers.get("HTTP_X_FORWARDED_PROTO") or "").strip().lower()
-    if xfp == "https":
-        return True
-    cf = headers.get("CF-Visitor") or headers.get("HTTP_CF_VISITOR") or ""
-    return "https" in str(cf).lower()
+def secure_cookies(request):
+    """Waitress 已从受信任的直接代理解析 WSGI scheme。"""
+    return request.is_secure or os.getenv("VISUAL_SECURE_COOKIES") == "1"
 
 
 def apply_session_cookie(resp, token, *, clear=False, https=False):

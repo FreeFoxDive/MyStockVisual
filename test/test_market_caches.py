@@ -501,7 +501,8 @@ class BoundedSymbolCachesTest(unittest.TestCase):
              mock.patch.object(market, "_load_universe", return_value=[]):
             market._search_stocks("中")
         for call in search.call_args_list:
-            self.assertEqual(call.kwargs.get("limit"), market.SEARCH_CANDIDATES)
+            self.assertEqual(call.kwargs["limit"], market.SEARCH_MAX_RESULTS)
+            self.assertTrue(callable(call.kwargs["rank"]))
 
 
 if __name__ == "__main__":

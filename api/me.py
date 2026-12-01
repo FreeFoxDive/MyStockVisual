@@ -13,7 +13,7 @@ def search_history_get():
     user = _require_user()
     if not user:
         return _error("未登录", 401)
-    return _json({"history": trades.get_search_history(user["id"])})
+    return _json({"user_id": user["id"], "history": trades.get_search_history(user["id"])})
 
 
 @api_bp.route("/api/me/search-history", methods=["PUT"])
@@ -24,6 +24,8 @@ def search_history_put():
     body = _read_json_body()
     if body is None:
         return _error("请求体无效 JSON", 400)
+    if "user_id" in body and body["user_id"] != user["id"]:
+        return _error("登录账号已更换，请刷新页面", 409)
     history = trades.set_search_history(
         user["id"], body.get("history") or [], allow_clear=False,
     )
@@ -40,6 +42,8 @@ def search_history_delete():
     user = _require_user()
     if not user:
         return _error("未登录", 401)
+    if "user_id" in request.args and request.args["user_id"] != str(user["id"]):
+        return _error("登录账号已更换，请刷新页面", 409)
     symbol = (request.args.get("symbol") or "").strip()
     if not symbol:
         return _error("缺少 symbol 参数", 400)

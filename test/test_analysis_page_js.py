@@ -155,8 +155,16 @@ class AnalysisPageStaticTest(unittest.TestCase):
             '<button onclick="location.href=\'/analysis.html\'" title="量化分析: 净值曲线与绩效">📈 量化分析</button>',
             self.trades,
         )
-        self.assertIn("if (next === '/analysis.html') return '/analysis.html';", self.login)
-        self.assertIn("if (next === '/quant.html') return '/quant.html';", self.login)
+        pages = sorted("/" + p.name for p in STATIC_DIR.glob("*.html") if p.name != "login.html")
+        destinations = pages + ["https://example.test/analysis.html", "//example.test", "/login.html"]
+        script = _extract_fn(self.login, "resolveNext") + """
+const values = JSON.parse(process.argv[1]);
+console.log(JSON.stringify(values.map(next => {
+  globalThis.location = {search: '?' + new URLSearchParams({next})};
+  return resolveNext();
+})));
+"""
+        self.assertEqual(json.loads(run_node(script, json.dumps(destinations))), pages + ["/index.html"] * 3)
 
 
 class AnalysisPageHelpersTest(unittest.TestCase):

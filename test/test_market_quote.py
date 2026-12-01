@@ -73,6 +73,7 @@ def _depth_iso(fresh=True):
 
 class TestFetchQuotesAfFirst(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.object(market_mod, "_lookup_name", side_effect=lambda symbol: symbol))
         market_mod.quote_cache._cache.clear()
         market_mod.quote_snapshot_cache._cache.clear()
         self.p_index = mock.patch.object(market_mod, "_is_index_symbol", side_effect=_is_index)

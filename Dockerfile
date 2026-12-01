@@ -6,7 +6,7 @@ RUN groupadd -r appuser && useradd -r -g appuser -u ${UID} -m -d /app appuser
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt && pip list --format=freeze > /app/installed-packages.txt
 
 # 放在 pip 之后: site-packages 里已编好的 pyc 保留 (启动快), 只是不再让运行期
 # 往容器可写层新写 __pycache__

@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 _VISUAL_DIR = Path(__file__).resolve().parents[1]
@@ -25,6 +26,7 @@ class SearchHistoryApiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import trades
+        cls.enterClassContext(patch("app.check_rate_limit", return_value=True))
         cls._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cls._db = Path(cls._tmpdir.name) / "test_search_history.db"
         cls._orig_db = trades._db_path
@@ -81,6 +83,18 @@ class SearchHistoryApiTest(unittest.TestCase):
         r = self.client.get("/api/me/search-history")
         self.assertEqual(r.status_code, 200)
         return [h["symbol"] for h in r.get_json()["history"]]
+
+    def test_stale_tab_cannot_write_or_delete_new_accounts_history(self):
+        owner = self.client.get("/api/me/search-history").get_json()["user_id"]
+        self.assertIsInstance(owner, int)
+        stale = owner + 1
+        headers = self._csrf(self.client)
+        update = self.client.put("/api/me/search-history", json={"user_id": stale, "history": []},
+                                 headers=headers)
+        delete = self.client.delete("/api/me/search-history?symbol=000001.SZ&user_id=" + str(stale),
+                                    headers=headers)
+        self.assertEqual((update.status_code, delete.status_code), (409, 409))
+        self.assertEqual(self._symbols(), ["000001.SZ", "600000.SH"])
 
     def test_delete_one_and_persist(self):
         r = self._delete("600000.SH")

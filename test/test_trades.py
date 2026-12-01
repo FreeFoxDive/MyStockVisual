@@ -811,6 +811,39 @@ class TestBatchTrade(TradesTestCase):
         self.assertAlmostEqual(t["pnl"], 1500.0, places=2)
         self.assertAlmostEqual(t["return_pct"], 15.0, places=2)
 
+    def test_backfilled_entry_date_migrates_and_keeps_recorded_reason(self):
+        uid = self._make_user()
+        legs = self._ui_legs(
+            {"side": "buy", "price": 11, "quantity": 100, "date": "2026-01-07", "reason": "加仓"},
+            {"side": "buy", "price": 10, "quantity": 100, "date": "2026-01-05", "reason": "突破买入"},
+        )
+        trade = trades.create_trade(uid, self._batch(legs=legs))
+        self.assertEqual((trade["entry_date"], trade["entry_reason"]), ("2026-01-05", "加仓"))
+        conn = trades.get_conn()
+        try:
+            conn.execute("UPDATE trades SET entry_date='2026-01-07' WHERE id=?", (trade["id"],))
+            conn.execute("PRAGMA user_version=0")
+            conn.commit()
+        finally:
+            conn.close()
+        trades.init_db(self.db_path)
+        rows, total = trades.list_trades(uid, {"from": "2026-01-05", "to": "2026-01-05"})
+        self.assertEqual(total, 1)
+        self.assertEqual(rows[0]["entry_reason"], "加仓")
+
+    def test_batch_stats_bound_connections_and_date_filter(self):
+        uid = self._make_user()
+        for sell_day in ("2026-01-07",) * 12 + ("2026-01-08",):
+            legs = self._ui_legs(
+                {"side": "buy", "price": 10, "quantity": 100, "date": "2026-01-05"},
+                {"side": "sell", "price": 12, "quantity": 100, "date": sell_day},
+            )
+            trades.create_trade(uid, self._batch(legs=legs))
+        with mock.patch.object(trades, "get_conn", wraps=trades.get_conn) as connections:
+            summary = trades.compute_stats(uid, "2026-01-07", "2026-01-07")["summary"]
+        self.assertLessEqual(connections.call_count, 2)
+        self.assertEqual((summary["closed_count"], summary["total_pnl"]), (12, 2400))
+
     def test_batch_oversell_rejected(self):
         uid = self._make_user()
         legs = self._ui_legs(
@@ -1175,8 +1208,8 @@ class TestRiskPricesAndMonitorAuth(TradesTestCase):
         pos = {p["symbol"]: p for p in trades.list_hold_expire_positions()}
         self.assertEqual(pos["000001.SZ"]["hold_anchor_date"], "2026-08-19")
         self.assertEqual(pos["000002.SZ"]["hold_anchor_date"], "2026-08-19")
-        # 父行 entry_date 跟笔数首买, 可与起算日不同
-        self.assertEqual(pos["000002.SZ"]["entry_date"], "2026-08-19")
+        # 首买日取最早成交日期，到期锚点取最后一次增仓日。
+        self.assertEqual(pos["000002.SZ"]["entry_date"], "2026-08-03")
         self.assertEqual(pos["000001.SZ"]["entry_date"], "2026-08-03")
 
     def test_trade_row_attaches_hold_days(self):

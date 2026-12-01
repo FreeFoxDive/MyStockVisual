@@ -1,11 +1,10 @@
-"""行情接入层: REST 轮询 (Starter 套餐) + 预留 WebSocket 实现位。
+"""行情接入层: REST 轮询 + 预留 WebSocket 实现位。
 
 监控循环只用按代码查询 quotes.get(symbols=...), 禁用 universes= 池查询,
 以免挤占选股的 20/min 额度。
 
 quotes 令牌桶硬上限 6 次/分钟 (额度 60/min 的 10%)。
-depth 走 depth_get_batch（底层 depth.get 逐只，本地 30 次/分钟）；
-与 AF 原生 depth.batch 分离，Starter 套餐可用。
+盘口优先按市场走原生批量；仅明确缺少批量权益的市场当日走逐只回退（30 次/分钟）。
 429 按响应体 retry_after_ms 退避。
 """
 from __future__ import annotations
@@ -16,6 +15,9 @@ import logging
 from datetime import datetime
 
 import af_intraday
+import af_limits
+import market_hours
+from logger import redact_message
 
 
 log = logging.getLogger("feed")
@@ -23,7 +25,7 @@ log = logging.getLogger("feed")
 
 QUOTES_BATCH = 50
 QUOTES_RATE_PER_MIN = 6          # 硬上限, 给选股留余量
-DEPTH_GET_RATE_PER_MIN = 30      # depth.get 模拟 batch：1 只/次，本地令牌桶
+DEPTH_GET_RATE_PER_MIN = 30      # 批量权益不足时监控逐只盘口的共享额度
 DEPTH_NEAR_LIMIT_PCT = 0.015     # 距涨跌停 1.5% 才拉盘口
 DEPTH_NEAR_STOP_PCT = 0.01       # 距止损 1% 才拉盘口
 
@@ -65,6 +67,14 @@ def _retry_after_ms(exc):
             except (TypeError, ValueError):
                 pass
     resp = getattr(exc, "response", None)
+    status = getattr(exc, "status_code", None) or getattr(resp, "status_code", None)
+    if status == 429:
+        details = getattr(exc, "details", None)
+        if isinstance(details, dict):
+            try:
+                return int(details["retry_after_ms"])
+            except (KeyError, TypeError, ValueError):
+                pass
     if resp is not None:
         body = getattr(resp, "json", None)
         if callable(body):
@@ -74,6 +84,8 @@ def _retry_after_ms(exc):
                     return int(data["retry_after_ms"])
             except Exception:
                 pass
+    if status is not None:
+        return 60_000 if status == 429 else None
     msg = str(exc)
     if "429" in msg or "rate" in msg.lower() or "限流" in msg:
         return 60_000
@@ -98,40 +110,71 @@ def _by_market(symbols):
     return groups
 
 
-def depth_get_batch(af, symbols, bucket: TokenBucket, *, log_skip: bool = True):
-    """用 depth.get 逐只模拟 batch（与 AF 原生 depth.batch 分离）。
-
-    每只 symbol 消耗 bucket 1 令牌；令牌不足时跳过该只，已取得的仍返回。
-    返回 {symbol: depth_dict}。
-    """
-    symbols = list(dict.fromkeys(s for s in symbols if s))
-    out = {}
+def _depth_get_items(af, symbols, bucket, log_skip, on_attempt=None):
     for sym in symbols:
         if not bucket.try_acquire(1):
             if log_skip:
-                log.warning("depth.get 令牌不足, 跳过 %s", sym)
-            continue
+                log.debug("depth.get 额度用完，从 %s 起跳过本批剩余标的", sym)
+            break
+        if on_attempt is not None:
+            on_attempt()
         try:
             d = af.depth.get(sym)
             if d:
-                out[sym] = d
+                yield sym, d
         except Exception as e:
             if _retry_after_ms(e) is not None:
                 raise
-            log.warning("depth.get 失败 %s: %s", sym, e)
-    return out
+            log.warning("depth.get 失败 %s (%s)", sym, type(e).__name__)
+
+
+def depth_get_batch(af, symbols, bucket: TokenBucket, *, log_skip: bool = True):
+    """逐只查询，每只消耗一枚令牌。供独立探针使用。"""
+    return dict(_depth_get_items(af, dict.fromkeys(s for s in symbols if s), bucket, log_skip))
+
+
+def _depth_plan_denied(exc):
+    """只有上游明确指出套餐或批量访问模式未授权，才允许消耗逐只额度。"""
+    if getattr(exc, "status_code", None) not in (402, 403):
+        return False
+    if getattr(exc, "code", "") in {"PLAN_REQUIRED", "PLAN_NOT_INCLUDED", "PLAN_UPGRADE_REQUIRED"}:
+        return True
+    message = str(exc).strip().casefold()
+    if message.startswith("access mode 'batch' not available for "):
+        return True
+    mentions_depth = any(name in message for name in ("depth", "盘口", "五档", "order book"))
+    feature_denied = message.startswith("feature not enabled:")
+    market_denied = message.startswith("no permission for ") and "(markets:" in message
+    if mentions_depth and (feature_denied or market_denied):
+        return True
+    return any(phrase in message for phrase in (
+        "not available on your current plan", "not available for your plan",
+        "not included in your plan", "not included in your current plan",
+        "当前套餐不支持", "当前套餐未开通", "当前套餐不包含",
+    ))
+
+
+def _depth_native_chunk(af, batch, bucket):
+    if not bucket.try_acquire():
+        return {}
+    books = af.depth.batch(batch)
+    if not isinstance(books, dict):
+        return {}
+    return {s: books[s] for s in batch if isinstance(books.get(s), dict) and books[s]}
+
+
+def _depth_chunks(symbols):
+    for market, group in _by_market(dict.fromkeys(s for s in symbols if s)).items():
+        for batch in _chunks(group, af_limits.BATCH_SIZE):
+            yield market, batch
 
 
 def depth_batch_native(af, symbols):
-    """AF 原生 depth.batch（高套餐）。Starter 会 PermissionError，勿在监控主路径调用。"""
-    symbols = list(dict.fromkeys(s for s in symbols if s))
-    if not symbols:
-        return {}
+    """只走原生接口，每批独立记账，权限及限流错误原样传给调用者。"""
+    bucket = af_limits.shared_endpoint_budget("depth_batch")
     out = {}
-    for batch in _chunks(symbols, QUOTES_BATCH):
-        result = af.depth.batch(batch) or {}
-        if isinstance(result, dict):
-            out.update(result)
+    for _, batch in _depth_chunks(symbols):
+        out.update(_depth_native_chunk(af, batch, bucket))
     return out
 
 
@@ -143,8 +186,15 @@ class RestFeed:
     def __init__(self, get_af, fallback_quotes=None):
         self._get_af = get_af
         self._fallback_quotes = fallback_quotes
-        self._quotes_bucket = TokenBucket(QUOTES_RATE_PER_MIN)
-        self._depth_get_bucket = TokenBucket(DEPTH_GET_RATE_PER_MIN)
+        self._quotes_bucket = af_limits.shared_endpoint_budget(
+            "quotes_symbol", allocation="monitor", rate=QUOTES_RATE_PER_MIN)
+        self._depth_get_bucket = af_limits.shared_endpoint_budget(
+            "depth_symbol", allocation="monitor", rate=DEPTH_GET_RATE_PER_MIN)
+        self._depth_batch_bucket = af_limits.shared_endpoint_budget("depth_batch")
+        self._depth_denied_day = {}     # {市场: 最近一次明确被拒的北京时间日期}
+        self._next_depth_symbol = None
+        self._depth_backoff_until = {"batch": 0.0, "single": 0.0}
+        self._next_quote_symbol = None
         self._limit_cache = {}          # {day: {symbol: {limit_up, limit_down, name}}}
         self._limit_lock = threading.Lock()
         self.backoff_until = 0.0        # monotonic deadline
@@ -155,10 +205,14 @@ class RestFeed:
     def in_backoff(self) -> bool:
         return time.monotonic() < self.backoff_until
 
-    def _set_backoff(self, retry_after_ms):
+    def _set_backoff(self, retry_after_ms, *, depth=None):
         sec = max(1.0, (retry_after_ms or 60_000) / 1000.0)
-        self.backoff_until = time.monotonic() + sec
-        log.warning(f"429 退避 {sec:.0f}s")
+        deadline = time.monotonic() + sec
+        if depth is None:
+            self.backoff_until = deadline
+        else:
+            self._depth_backoff_until[depth] = deadline
+        log.warning("%s 429 退避 %.0fs", "quotes" if depth is None else f"depth.{depth}", sec)
 
     def quotes(self, symbols):
         """按代码拉快照, 返回 {symbol: quote_dict}。
@@ -176,22 +230,26 @@ class RestFeed:
             return {}
         if self.in_backoff():
             return {}
-        n_req = (len(symbols) + QUOTES_BATCH - 1) // QUOTES_BATCH
-        if not self._quotes_bucket.try_acquire(n_req):
-            log.warning("quotes 令牌不足, 跳过本轮")
-            return {}
+        if self._next_quote_symbol in symbols:
+            start = symbols.index(self._next_quote_symbol)
+            symbols = symbols[start:] + symbols[:start]
+        attempted = []
+        out = {}
         try:
-            af = self._get_af()
-            out = {}
             for batch in _chunks(symbols, QUOTES_BATCH):
-                df = af.quotes.get(symbols=batch, to_dataframe=True)
+                if not self._quotes_bucket.try_acquire():
+                    self._next_quote_symbol = batch[0]
+                    break
+                attempted.extend(batch)
+                df = self._get_af().quotes.get(symbols=batch, to_dataframe=True)
+                self._next_quote_symbol = symbols[len(attempted) % len(symbols)]
                 if df is None or getattr(df, "empty", True):
                     continue
                 for _, row in df.iterrows():
                     q = _row_to_quote(row)
                     if q and q.get("symbol"):
                         out[q["symbol"]] = q
-            missing = [s for s in symbols if s not in out]
+            missing = [s for s in attempted if s not in out]
             if missing:
                 out.update(self._fallback(missing))
             self._publish_snapshot(out)
@@ -200,9 +258,15 @@ class RestFeed:
             wait = _retry_after_ms(e)
             if wait is not None:
                 self._set_backoff(wait)
+                self._next_quote_symbol = batch[0]
+                if out:
+                    self._publish_snapshot(out)
+                    return out
                 raise RateLimited(str(e), retry_after_ms=wait) from e
             log.warning(f"quotes 失败, 尝试回退: {e}")
-            return self._fallback(symbols)
+            out.update(self._fallback([s for s in attempted if s not in out]))
+            self._publish_snapshot(out)
+            return out
 
     @staticmethod
     def _publish_snapshot(out):
@@ -256,7 +320,6 @@ class RestFeed:
     def instruments(self, symbols):
         """当日涨跌停价, 进程内按交易日缓存。返回 {symbol: {limit_up, limit_down, name}}。"""
         symbols = list(dict.fromkeys(s for s in symbols if s))
-        import market_hours
         day = market_hours.now().strftime("%Y-%m-%d")
         with self._limit_lock:
             cache = self._limit_cache.get(day, {})
@@ -290,22 +353,65 @@ class RestFeed:
             cache = self._limit_cache[day]
             return {s: cache[s] for s in symbols if s in cache}
 
+    def _depth_singles(self, af, symbols):
+        if self._next_depth_symbol in symbols:
+            start = symbols.index(self._next_depth_symbol)
+            symbols = symbols[start:] + symbols[:start]
+        next_symbols = iter(symbols[1:] + symbols[:1])
+
+        def advance():
+            self._next_depth_symbol = next(next_symbols)
+
+        return _depth_get_items(af, symbols, self._depth_get_bucket, log_skip=True, on_attempt=advance)
+
     def depth(self, symbols):
-        """五档盘口 batch 语义；底层 depth_get_batch（depth.get 逐只，30/min）。"""
-        symbols = list(dict.fromkeys(s for s in symbols if s))
+        """优先原生批量。某市场明确缺少权益时，当天仅该市场回退逐只查询。"""
         if not symbols:
             return {}
         try:
-            return depth_get_batch(
-                self._get_af(), symbols, self._depth_get_bucket, log_skip=True,
-            )
+            af = self._get_af()
         except Exception as e:
-            wait = _retry_after_ms(e)
-            if wait is not None:
-                self._set_backoff(wait)
-                raise RateLimited(str(e), retry_after_ms=wait) from e
-            log.warning("depth_get_batch 失败: %s", e)
+            log.warning("获取盘口客户端失败 (%s)", type(e).__name__)
             return {}
+
+        today = market_hours.now().date()
+        out = {}
+        singles = []
+        rate_error = None
+        for market, batch in _depth_chunks(symbols):
+            if self._depth_denied_day.get(market) == today:
+                singles.extend(batch)
+                continue
+            if time.monotonic() < self._depth_backoff_until["batch"]:
+                continue
+            try:
+                out.update(_depth_native_chunk(af, batch, self._depth_batch_bucket))
+            except Exception as e:
+                if _depth_plan_denied(e):
+                    self._depth_denied_day[market] = today
+                    singles.extend(batch)
+                    log.warning("%s 市场缺少批量盘口权益，当日回退逐只查询 (%s)", market, redact_message(e))
+                    continue
+                wait = _retry_after_ms(e)
+                if wait is None:
+                    log.warning("盘口请求失败 (%s, %s): %s", market, type(e).__name__, redact_message(e))
+                else:
+                    self._set_backoff(wait, depth="batch")
+                    rate_error = e, wait
+        if singles and time.monotonic() >= self._depth_backoff_until["single"]:
+            try:
+                out.update(self._depth_singles(af, singles))
+            except Exception as e:
+                wait = _retry_after_ms(e)
+                if wait is None:
+                    log.warning("逐只盘口失败: %s", redact_message(e))
+                else:
+                    self._set_backoff(wait, depth="single")
+                    rate_error = e, wait
+        if rate_error and not out:
+            exc, wait = rate_error
+            raise RateLimited(str(exc), retry_after_ms=wait) from exc
+        return out
 
     def seed_intraday(self, symbols):
         """用当日 1m 分时补种序列。返回 {symbol: [{ts, price, volume}, ...]}。
@@ -328,11 +434,16 @@ class RestFeed:
             return {}
         out = {}
         missing = []
-        for group in _by_market(symbols).values():
+        groups = [batch for group in _by_market(symbols).values()
+                  for batch in _chunks(group, af_limits.BATCH_SIZE)]
+        for group in groups:
             if not af_intraday.available(group[0]):
                 missing.extend(group)
                 continue
             try:
+                if not af_limits.shared_endpoint_budget("intraday_symbol").try_acquire():
+                    missing.extend(group)
+                    continue
                 dfs = af.klines.intraday_batch(group, to_dataframe=True) or {}
             except Exception as e:
                 if af_intraday.is_permission_error(e):
@@ -347,8 +458,11 @@ class RestFeed:
                 if samples:
                     out[sym] = samples
             missing.extend(s for s in group if s not in out)
-        for group in _by_market(missing).values():
+        for group in (batch for symbols_in_market in _by_market(missing).values()
+                      for batch in _chunks(symbols_in_market, af_limits.BATCH_SIZE)):
             try:
+                if not af_limits.shared_endpoint_budget("kline_minute_batch").try_acquire():
+                    break
                 more = af.klines.batch(
                     group, period="1m", count=240, adjust="none", to_dataframe=True
                 ) or {}

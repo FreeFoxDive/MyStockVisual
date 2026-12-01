@@ -325,7 +325,7 @@ process.stdout.write(JSON.stringify({
                      "intradaySessionSlots", "intradayPad", "intradayAvgLabel",
                      "fetchIntraday", "unpackChartRows")
         script = "\n".join(_extract_fn(self.src, name) for name in functions) + """
-const noop = () => {}, closePriceInput = noop, flushPendingSave = noop, syncSymbolUrl = noop,
+const noop = () => {}, closePriceInput = noop, flushPendingSave = noop, leaveDrawingView = noop, syncSymbolUrl = noop,
       ensureQuoteStream = noop, applySidePanels = noop, markFirstChart = noop,
       redrawDrawings = noop, cacheGridRects = noop, refreshPriceTagLayout = noop,
       fetchDepth = noop, _cleanLocalStorage = noop, showToast = message => { throw Error(message); };

@@ -1,14 +1,25 @@
 services:
   stock-visual:
-    build: .
+    build:
+      context: .
+      args:
+        UID: "${VISUAL_UID:-1000}"
     container_name: stock-visual
     ports:
       - "127.0.0.1:8888:8888"
     env_file:
       - .env
     volumes:
-      - ./.cache:/app/.cache
-      - ./data:/app/data
+      - type: bind
+        source: ./.cache
+        target: /app/.cache
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data
+        target: /app/data
+        bind:
+          create_host_path: false
     restart: unless-stopped
     # 1GB 宿主上 visual 之外常态已占 ~470MB。上限让 OOM 发生在 cgroup 内,
     # 只杀本容器, 不再触发宿主 global OOM (SSH/journald 失联那条链)。

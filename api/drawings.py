@@ -24,7 +24,7 @@ def drawings_get():
     if not symbol or not period:
         return _error("缺少 symbol/period 参数")
     drawings = trades.get_chart_drawings(user["id"], symbol, period)
-    response = _json({"symbol": symbol, "period": period, "drawings": drawings})
+    response = _json({"user_id": user["id"], "symbol": symbol, "period": period, "drawings": drawings})
     response.headers["Cache-Control"] = "private, no-cache"
     response.vary.add("Cookie")
     response.set_etag(hashlib.sha256(str(user["id"]).encode() + b":" + response.data).hexdigest())
@@ -39,6 +39,8 @@ def drawings_put():
     body = _read_json_body()
     if body is None:
         return _error("请求体无效 JSON", 400)
+    if "user_id" in body and (type(body["user_id"]) is not int or body["user_id"] != user["id"]):
+        return _error("登录账号已更换，请刷新页面", 409)
     symbol = (body.get("symbol") or "").strip()
     period = (body.get("period") or "").strip()
     if not symbol or not period:

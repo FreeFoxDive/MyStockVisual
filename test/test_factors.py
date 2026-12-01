@@ -8,11 +8,14 @@
 """
 from __future__ import annotations
 
+import gzip
+import pickle
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +28,8 @@ if str(_VISUAL_DIR) not in sys.path:
 
 import factors  # noqa: E402
 import screener_metrics as sm  # noqa: E402
+
+TODAY_QUOTE_MS = int(datetime(2026, 9, 18, 10, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
 
 _chart_env = mock.patch.dict("os.environ", {"DAILY_CHART_DISABLE": "1"})
 
@@ -278,6 +283,27 @@ class StoreTestCase(StoreTestCaseBase):
         self.assertEqual(factors.load_shares()["600000.SH"], (1.2e9, 1.5e9))
         self.assertLess(factors.shares_age_days(), 0.01)
 
+    def test_backfill_reads_only_already_observed_share_counts(self):
+        factors.init_store()
+        with mock.patch.object(factors, "_now_dt", return_value=datetime(2026, 9, 18, 18)):
+            factors.save_shares({"000001.SZ": (100.0, 150.0)})
+        with mock.patch.object(factors, "_now_dt", return_value=datetime(2026, 9, 21, 18)):
+            factors.save_shares({"600000.SH": (500.0, 800.0)})
+        self.assertEqual(factors.load_shares(as_of="2026-09-18", dated=True),
+                         {"000001.SZ": (100.0, 150.0, "2026-09-18")})
+
+    def test_legacy_snapshot_version_survives_restart_and_republication(self):
+        day = "2026-09-18"
+        factors.SNAP_DIR.mkdir(parents=True)
+        df = pd.DataFrame([{"close": 10}])
+        with gzip.open(factors._snapshot_path(day), "wb") as handle:
+            pickle.dump({"day": day, "df": df, "saved_at": 123.4}, handle)
+        first = factors.current_version()
+        factors._snap_cache["key"] = None
+        self.assertEqual(factors.current_version(), first)
+        factors._write_snapshot(day, df)
+        self.assertNotEqual(factors.current_version(), first)
+
     def test_snapshot_write_read_and_version(self):
         factors.init_store()
         df = pd.DataFrame([{"symbol": "600000.SH", "close": 10.0},
@@ -286,7 +312,7 @@ class StoreTestCase(StoreTestCaseBase):
         self.assertEqual(factors.snapshot(), (None, None))
         factors._write_snapshot("2026-09-18", df)
         self.assertEqual(factors.available_days(), ["2026-09-18"])
-        self.assertEqual(factors.current_version(), "2026-09-18")
+        self.assertTrue(factors.current_version().startswith("2026-09-18@"))
         got, day = factors.snapshot()
         self.assertEqual(day, "2026-09-18")
         self.assertEqual(len(got), 2)
@@ -500,6 +526,47 @@ class LiveSnapshotTest(StoreTestCaseBase):
                 self.assertEqual(factors.live_snapshot(), (None, None), phase)
                 fetch.assert_not_called()
 
+    def test_live_recalculation_keeps_close_metadata_and_uses_new_publication(self):
+        day = "2026-09-17"
+        bars = _df([10.0] * 60, end=day)
+        rows = [{"symbol": sym, "name": sym, "trade_date": day, "close": 10,
+                 "above_ma20": False, "industry": "银行", "pe": 7.5, "pledge_ratio": 2.5}
+                for sym in ("600000.SH", "000001.SZ")]
+        # 本用例使用的隔离仓只保留目标快照。
+        factors._snapshot_path("2026-09-18").unlink()
+        factors._write_snapshot(day, pd.DataFrame(rows))
+        quote = {"last_price": 11, "open": 10.5, "low": 10.2, "high": 11.3,
+                 "volume": 1000, "amount": 11000, "timestamp": TODAY_QUOTE_MS}
+        self.enterContext(mock.patch.object(factors, "_now_dt", return_value=datetime(2026, 9, 18, 10, 30)))
+        self.enterContext(mock.patch("market_hours.session_phase", return_value="trading"))
+        fetch = self.enterContext(mock.patch.object(factors, "_fetch_quotes", return_value={rows[0]["symbol"]: quote}))
+        self.enterContext(mock.patch.object(factors, "load_bars_many", return_value={rows[0]["symbol"]: bars}))
+        conds, error = sm.clean([{"metric": "industry", "value": "银行"},
+                                      {"metric": "pe", "value": 7, "value2": 8},
+                                      {"metric": "above_ma20"}])
+        self.assertIsNone(error)
+        frame, version = factors.live_snapshot()
+        active, quiet = frame.to_dict("records")
+        self.assertTrue(sm.evaluate_all(active, conds)[0])
+        self.assertFalse(sm.evaluate_all(quiet, conds)[0])
+        self.assertEqual(active["close"], 11)
+        self.assertEqual(active["pledge_ratio"], 2.5)
+        self.assertEqual(active["close_factors_as_of"], day)
+        self.assertEqual(quiet["trade_date"], day)
+        self.assertEqual(factors.live_snapshot()[1], version)
+        # 同一收盘版本、同一 TTL 内重启，重新拉到的不同价格不能共用旧运行的结果键。
+        factors._live_cache["df"] = None
+        quote.update(last_price=11.1)
+        restarted, restart_version = factors.live_snapshot()
+        self.assertEqual(restarted.iloc[0]["close"], 11.1)
+        self.assertNotEqual(restart_version, version)
+        rows[0]["pe"] = 30
+        factors._write_snapshot(day, pd.DataFrame(rows))
+        fresh, newer = factors.live_snapshot()
+        self.assertNotEqual(newer, version)
+        self.assertFalse(sm.evaluate_all(fresh.iloc[0].to_dict(), conds)[0])
+        self.assertEqual(fetch.call_count, 3)
+
     def test_trading_phase_proceeds_to_fetch(self):
         factors._live_cache.update({"day": None, "ts": 0.0, "df": None, "version": None})
         with mock.patch("market_hours.session_phase", lambda v=None: "trading"), \
@@ -636,6 +703,7 @@ class StatusTest(StoreTestCaseBase):
 
 class ExternalMetaTest(unittest.TestCase):
     def test_all_sources_failing_is_recorded_not_raised(self):
+        self.enterContext(mock.patch.object(factors, "_now_dt", return_value=datetime(2026, 9, 18, 18)))
         broken = mock.Mock(side_effect=RuntimeError("源挂了"))
         with mock.patch.object(factors, "_src_spot", broken), \
              mock.patch.object(factors, "_src_yjbb", broken), \
@@ -650,6 +718,7 @@ class ExternalMetaTest(unittest.TestCase):
             self.assertTrue(status.startswith("fail:"), f"{name}={status}")
 
     def test_sources_merge_into_symbol_rows(self):
+        self.enterContext(mock.patch.object(factors, "_now_dt", return_value=datetime(2026, 9, 18, 18)))
         with mock.patch.object(factors, "_src_spot", lambda: {"600000": {"pe": 6.5, "pb": 0.6}}), \
              mock.patch.object(factors, "_src_yjbb",
                                lambda day: {"_period": "20260630",
@@ -670,6 +739,26 @@ class ExternalMetaTest(unittest.TestCase):
         self.assertNotIn("000001.SZ", rows, "无数据的标的不进结果")
         self.assertIn("ok:", sources["yjbb"])
 
+    def test_backfill_excludes_future_cross_sections_and_later_disclosures(self):
+        spot = self.enterContext(mock.patch.object(factors, "_src_spot", return_value={"600000": {"pe": 17.5}}))
+        for source in ("_src_flow", "_src_pledge", "_src_etf_premium"):
+            self.enterContext(mock.patch.object(factors, source, return_value={}))
+        self.enterContext(mock.patch.object(factors, "_src_lhb", return_value={}))
+        frame = pd.DataFrame([{"股票代码": "600000", "净资产收益率": 3, "最新公告日期": "2026-09-11"},
+                              {"股票代码": "000001", "净资产收益率": 9, "最新公告日期": "2026-09-21"}])
+        self.enterContext(mock.patch("akshare.stock_yjbb_em", return_value=frame))
+        self.enterContext(mock.patch.object(factors, "_now_dt", return_value=datetime(2026, 9, 21, 18)))
+        symbols = ["600000.SH", "000001.SZ"]
+        old, sources = factors.external_meta("2026-09-18", symbols)
+        spot.assert_not_called()
+        self.assertTrue(sources["spot"].startswith("unavailable"))
+        self.assertNotIn("pe", old[symbols[0]])
+        self.assertEqual(old[symbols[0]]["financial_as_of"], "2026-09-11")
+        self.assertNotIn(symbols[1], old)
+        latest, _ = factors.external_meta("2026-09-21", symbols)
+        self.assertEqual(latest[symbols[0]]["pe"], 17.5)
+        self.assertEqual(latest[symbols[1]]["roe"], 9)
+
 
 class BuildTest(StoreTestCaseBase):
     """build(): mock 取数与外部源, 断言 bars/快照/builds 落库与通知。"""
@@ -680,6 +769,7 @@ class BuildTest(StoreTestCaseBase):
                 "000001.SZ": _df([70.0 - 0.3 * i for i in range(120)], end=day)}
 
     def test_build_writes_snapshot_and_records(self):
+        self.enterContext(mock.patch.object(factors, "_now_dt", return_value=datetime(2026, 9, 18, 19)))
         factors.init_store()
         notes = []
         with mock.patch.object(factors, "universe",
@@ -725,7 +815,8 @@ class BuildTest(StoreTestCaseBase):
                        {"batches": 1, "done": 1, "failed_batches": 0, "source": "daily_chart"})
             return _iter()
 
-        def fetch(symbols, count=factors.BARS_COUNT, progress_cb=None):
+        def fetch(symbols, count=factors.BARS_COUNT, progress_cb=None, *, through_day=None):
+            self.assertEqual(through_day, "2026-09-18")
             fetched.append(list(symbols))
 
             def _iter():
@@ -753,6 +844,30 @@ class BuildTest(StoreTestCaseBase):
             out = factors.build(day="2026-09-18")
         self.assertEqual(out.get("reason"), "already")
         fb.assert_not_called()
+
+    def test_historical_build_uses_target_window_and_keeps_unknown_valuations_empty(self):
+        day, symbol = "2026-09-18", "600000.SH"
+        self.enterContext(mock.patch.object(factors, "_now_dt", return_value=datetime(2026, 9, 21, 19)))
+        self.enterContext(mock.patch.object(factors, "universe", return_value=[(symbol, "浦发")]))
+        self.enterContext(mock.patch.object(factors, "external_meta",
+                                           return_value=({symbol: {"eps": 5, "bps": 20}}, {})))
+        self.enterContext(mock.patch.object(factors, "load_shares", return_value={symbol: (1000, 2000, day)}))
+        bars = _df([50.] * 150, end=day)
+        af = mock.Mock()
+        af.klines.batch.return_value = {symbol: bars}
+        self.enterContext(mock.patch("market.get_af", return_value=af))
+        self.assertTrue(factors.build(day, force=True, notify=False)["ok"])
+        kwargs = af.klines.batch.call_args.kwargs
+        cutoff = datetime.fromtimestamp(kwargs["end_time"] / 1000, timezone(timedelta(hours=8)))
+        self.assertEqual(cutoff.date().isoformat(), day)
+        row = factors.snapshot(day)[0].iloc[0]
+        self.assertEqual(row["close"], 50.)
+        for name in ("pe", "pb", "float_value", "total_value"):
+            self.assertIsNone(row.get(name))
+        old = factors._snapshot_path(day).read_bytes()
+        af.klines.batch.return_value = {}
+        self.assertFalse(factors.build(day, force=True, notify=False)["ok"])
+        self.assertEqual(factors._snapshot_path(day).read_bytes(), old)
 
     def test_build_error_marks_row_and_notifies(self):
         factors.init_store()
@@ -890,7 +1005,12 @@ class AsOfAndLiveBarTest(unittest.TestCase):
                              tzinfo=dt_mod.timezone(dt_mod.timedelta(hours=8))).timestamp()
         self.assertFalse(factors._quote_is_today(
             {"volume": 100, "timestamp": ts}, "2026-09-18"))
-        self.assertTrue(factors._quote_is_today({"volume": 100}, "2026-09-18"))
+        self.assertFalse(factors._quote_is_today(
+            {"volume": 100, "timestamp": ts * 1000}, "2026-09-18"))
+        self.assertTrue(factors._quote_is_today(
+            {"volume": 100, "timestamp": TODAY_QUOTE_MS}, "2026-09-18"))
+        for invalid in (None, float("nan"), "20260918103000"):
+            self.assertFalse(factors._quote_is_today({"volume": 100, "timestamp": invalid}, "2026-09-18"))
 
     def test_patch_updates_amount_and_skips_zero_volume(self):
         bars = _df([10.0] * 40, end="2026-09-17")
@@ -899,7 +1019,8 @@ class AsOfAndLiveBarTest(unittest.TestCase):
         self.assertEqual(len(untouched), len(bars))
         patched = factors._patch_last_bar(
             bars, "2026-09-18",
-            {"volume": 123, "amount": 456, "high": 12, "low": 9, "open": 10}, 11)
+            {"volume": 123, "amount": 456, "high": 12, "low": 9, "open": 10,
+             "timestamp": TODAY_QUOTE_MS}, 11)
         self.assertEqual(str(patched.index[-1])[:10], "2026-09-18")
         self.assertAlmostEqual(float(patched["close"].iloc[-1]), 11.0)
         self.assertAlmostEqual(float(patched["amount"].iloc[-1]), 456.0)
@@ -908,7 +1029,8 @@ class AsOfAndLiveBarTest(unittest.TestCase):
         same_day = _df([10.0] * 40, end="2026-09-18")
         replaced = factors._patch_last_bar(
             same_day, "2026-09-18",
-            {"volume": 200, "amount": 999, "high": 12, "low": 9, "open": 10}, 11)
+            {"volume": 200, "amount": 999, "high": 12, "low": 9, "open": 10,
+             "timestamp": TODAY_QUOTE_MS}, 11)
         self.assertEqual(len(replaced), len(same_day))
         self.assertAlmostEqual(float(replaced["amount"].iloc[-1]), 999.0)
         self.assertAlmostEqual(float(replaced["close"].iloc[-1]), 11.0)
@@ -925,6 +1047,23 @@ class AsOfAndLiveBarTest(unittest.TestCase):
         self.assertEqual(seen, [(1, 1)], "取快照期间要回报进度")
         self.assertLessEqual(factors.live_quote_rate(), 108)
 
+    def test_live_token_wait_times_out_without_contacting_provider(self):
+        af, bucket = mock.Mock(), mock.Mock()
+        bucket.try_acquire.return_value = False
+        clock = [10.0]
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        with mock.patch("market.get_af", return_value=af), \
+             mock.patch("af_limits.shared_endpoint_budget", return_value=bucket), \
+             mock.patch.object(factors.time, "monotonic", side_effect=lambda: clock[0]), \
+             mock.patch.object(factors.time, "sleep", side_effect=advance):
+            with self.assertRaisesRegex(TimeoutError, "取令牌超时"):
+                factors._fetch_quotes(["600000.SH"])
+        self.assertEqual(clock[0], 75.0)
+        af.quotes.get.assert_not_called()
+
     def test_live_snapshot_reads_bars_once_and_skips_stale(self):
         """有当日快照的标的一次读出; 无快照/量为 0 的不读K、不重算。"""
         base = pd.DataFrame([
@@ -932,13 +1071,14 @@ class AsOfAndLiveBarTest(unittest.TestCase):
             {"symbol": "000001.SZ", "name": "平安", "close": 12.0, "prev_close": 12.0},
         ])
         quotes = {"600000.SH": {"last_price": 11.0, "volume": 100, "amount": 1100,
-                                "high": 11.2, "low": 10.5, "open": 10.6},
-                  "000001.SZ": {"last_price": 12.5, "volume": 0}}
+                                "high": 11.2, "low": 10.5, "open": 10.6, "timestamp": TODAY_QUOTE_MS},
+                  "000001.SZ": {"last_price": 12.5, "volume": 100,
+                                "timestamp": TODAY_QUOTE_MS - 86_400_000}}
         calls = {"load": 0, "compute": 0}
 
         def load_many(symbols):
             calls["load"] += 1
-            self.assertEqual(symbols, ["600000.SH"], "量为 0 的标的不该读K")
+            self.assertEqual(symbols, ["600000.SH"], "过期快照不该读K")
             return {"600000.SH": _df([10.0] * 40, end="2026-09-17")}
 
         def compute(df, symbol="", name="", float_shares=None):
@@ -950,7 +1090,7 @@ class AsOfAndLiveBarTest(unittest.TestCase):
              mock.patch.object(factors, "_now_dt",
                                lambda: datetime(2026, 9, 18, 10, 30)), \
              mock.patch("market_hours.session_phase", lambda now=None: "trading"), \
-             mock.patch.object(factors, "_fetch_quotes", lambda syms, progress_cb=None: quotes), \
+             mock.patch.object(factors, "_fetch_quotes", lambda syms, **kwargs: quotes), \
              mock.patch.object(factors, "load_bars_many", load_many), \
              mock.patch.object(factors, "load_shares", lambda: {}), \
              mock.patch.object(factors, "compute_factors", compute):
@@ -993,7 +1133,8 @@ class OHLCFactorAdmissionTest(unittest.TestCase):
 
     def test_live_bad_quote_or_history_cannot_reuse_stale_factors(self):
         rec = {"symbol": "600000.SH", "name": "浦发", "close": 10., "prev_close": 10.}
-        good = {"last_price": 10., "open": 10., "high": 10.1, "low": 9.9, "volume": 100.}
+        good = {"last_price": 10., "open": 10., "high": 10.1, "low": 9.9, "volume": 100.,
+                "timestamp": TODAY_QUOTE_MS}
         bars = _df([10.] * 40, end="2026-09-17")
         bad_quote = dict(good, high=9.8)
         self.assertIsNone(factors._live_apply(rec, {"600000.SH": bad_quote},
@@ -1006,13 +1147,14 @@ class OHLCFactorAdmissionTest(unittest.TestCase):
         base = pd.DataFrame([{"symbol": "600000.SH", "name": "浦发", "close": 10., "prev_close": 10.}])
         for fields in ({"high": 9.}, {"last_price": np.nan}, {"last_price": np.inf},
                        {"last_price": None}):
-            quote = {"last_price": 10., "open": 10., "high": 10.1, "low": 9.9, "volume": 100.}
+            quote = {"last_price": 10., "open": 10., "high": 10.1, "low": 9.9, "volume": 100.,
+                     "timestamp": TODAY_QUOTE_MS}
             quote.update(fields)
             with mock.patch.object(factors, "_fetch_quotes", return_value={"600000.SH": quote}), \
                  mock.patch.object(factors, "load_shares", return_value={}), \
                  mock.patch.object(factors, "load_bars_many", return_value={}), \
                  self.assertLogs(factors.log, level="WARNING") as output:
-                table, version = factors._live_snapshot_compute(base, "2026-09-17", 600,
+                table, version = factors._live_snapshot_compute(base, "2026-09-17",
                                                                 datetime(2026, 9, 18, 10, 30), None)
             self.assertTrue(table.empty)
             self.assertEqual(list(table.columns), list(base.columns))
@@ -1031,11 +1173,11 @@ class YjbbPeriodTest(unittest.TestCase):
         def fake(date):
             if date == "20251231":
                 return pd.DataFrame([{
-                    "股票代码": "600000", "净资产收益率": 1.0,
+                    "股票代码": "600000", "净资产收益率": 1.0, "最新公告日期": "2026-02-01",
                     "所处行业": "银行", "每股收益": 1.0, "每股净资产": 1.0,
                 }])
             if date == "20250930":
-                rows = [{"股票代码": f"{i:06d}", "净资产收益率": 2.0,
+                rows = [{"股票代码": f"{i:06d}", "净资产收益率": 2.0, "最新公告日期": "2025-10-30",
                          "所处行业": "银行", "每股收益": 1.0, "每股净资产": 1.0}
                         for i in range(factors.YJBB_MIN_ROWS)]
                 return pd.DataFrame(rows)
@@ -1052,6 +1194,10 @@ class StreamingBuildTest(StoreTestCaseBase):
 
     UNI = [("600000.SH", "浦发"), ("000001.SZ", "平安"), ("600519.SH", "茅台"),
            ("000002.SZ", "万科")]
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(factors, "_now_dt", return_value=datetime(2026, 9, 18, 19)))
 
     def _frames(self, day="2026-09-18"):
         return {
@@ -1236,8 +1382,22 @@ class BuildChildTest(StoreTestCaseBase):
         spawn.assert_not_called()
 
 
-@unittest.skipIf(sys.platform == "win32", "flock 仅 POSIX")
 class HeavyLockTest(StoreTestCaseBase):
+    def test_another_process_observes_the_published_lock(self):
+        # 以原生平台的内核锁测试独立 Python 进程；进程退出会自动释放锁。
+        probe = ("import factors, sys; from pathlib import Path; "
+                 "factors.CACHE_DIR=Path(sys.argv[1]); "
+                 "sys.exit(0 if factors.heavy_lock.acquire(blocking=False) else 1)")
+        args = [sys.executable, "-c", probe, str(factors.CACHE_DIR)]
+        self.assertTrue(factors.heavy_lock.acquire(blocking=False))
+        try:
+            self.assertEqual(subprocess.run(args, cwd=_VISUAL_DIR, timeout=20).returncode, 1)
+        finally:
+            factors.heavy_lock.release()
+        self.assertEqual(subprocess.run(args, cwd=_VISUAL_DIR, timeout=20).returncode, 0)
+        self.assertTrue(factors.heavy_lock.acquire(blocking=False))
+        factors.heavy_lock.release()
+
     def test_second_holder_is_refused_until_release(self):
         import threading
         self.assertTrue(factors.heavy_lock.acquire(blocking=False))
@@ -1258,7 +1418,7 @@ class LiveSnapshotGuardTest(unittest.TestCase):
         {"symbol": "600519.SH", "name": "茅台", "close": 100.0, "prev_close": 99.0},
     ])
     QUOTES = {s: {"last_price": p, "volume": 100, "amount": 100 * p,
-                  "high": p, "low": p, "open": p}
+                  "high": p, "low": p, "open": p, "timestamp": TODAY_QUOTE_MS}
               for s, p in (("600000.SH", 11.0), ("000001.SZ", 12.5), ("600519.SH", 101.0))}
 
     def setUp(self):
@@ -1276,7 +1436,7 @@ class LiveSnapshotGuardTest(unittest.TestCase):
             mock.patch.object(factors, "snapshot", lambda day=None: (self.BASE, "2026-09-18")),
             mock.patch.object(factors, "_now_dt", lambda: datetime(2026, 9, 18, 10, 30)),
             mock.patch("market_hours.session_phase", lambda now=None: "trading"),
-            mock.patch.object(factors, "_fetch_quotes", lambda syms, progress_cb=None: self.QUOTES),
+            mock.patch.object(factors, "_fetch_quotes", lambda syms, **kwargs: self.QUOTES),
             mock.patch.object(factors, "load_bars_many", load_many),
             mock.patch.object(factors, "load_shares", lambda: {}),
             mock.patch.object(factors, "compute_factors", compute),

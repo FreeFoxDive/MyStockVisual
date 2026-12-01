@@ -81,6 +81,19 @@ class QuoteSseTest(unittest.TestCase):
         self.stream.QUOTE_SSE_TICK = self._orig_tick
         self.stream.QUOTE_SSE_MAX_LIFETIME = self._orig_lifetime
 
+    def test_revoked_session_closes_active_stream_and_releases_slot(self):
+        with mock.patch.object(self.stream, "SESSION_CHECK_INTERVAL", 0):
+            resp = self.client.get(f"/api/stream/quotes?symbols={SYM}", buffered=False)
+            try:
+                chunks = resp.iter_encoded()
+                self.assertIn(b"retry", next(chunks))
+                self.assertIn(b"event: market", next(chunks))
+                trades.reset_password(self.uid, "new-sse-password")
+                self.assertIsNone(next(chunks, None))
+                self.assertEqual(self._count_free_slots(), self.stream.QUOTE_SSE_MAX_CLIENTS)
+            finally:
+                resp.close()
+
     def _frames(self, url, n=2):
         """读前 n 帧后立即关闭 (不触发无限循环)。"""
         resp = self.client.get(url, buffered=False)

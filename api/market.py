@@ -10,7 +10,7 @@ import market
 import market_hours
 import quote_snapshots
 from api import api_bp
-from api.common import _error, _json, _monitor_error_label, _require_user
+from api.common import _error, _json, _monitor_error_label, _require_admin, _require_user
 from logger import sanitize_error as _sanitize_error
 from market import (
     _fetch_mairui_quota,
@@ -42,12 +42,6 @@ def ping():
 # ── 深度健康检查 (/api/health) ──
 _HEALTH_DB_TTL = 10.0
 _health_db_cache = {"ts": 0.0, "ok": True}
-_LOOPBACK = {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"}
-
-
-def _is_loopback_request():
-    addr = (request.remote_addr or "").strip().lower()
-    return addr in _LOOPBACK
 
 
 def _db_ok_cached():
@@ -98,14 +92,14 @@ def _monitor_stalled(mon, now):
 def health():
     """容器 HEALTHCHECK / 运维探针: 正常 200, 异常 503。
 
-    仅 loopback 返回明细; 其余来源只给 {ok}(避免暴露内部状态给未认证用户)。
+    管理员会话可以读取诊断明细。
     """
     now = market_hours.now()
     db_ok = _db_ok_cached()
     mon = _monitor_health()
     ok = bool(db_ok and mon.get("running") and not _monitor_stalled(mon, now))
     payload = {"ok": ok, "time": str(now)}
-    if _is_loopback_request():
+    if _require_admin():
         import memguard
         import watchdog
         wd = watchdog.get_state()

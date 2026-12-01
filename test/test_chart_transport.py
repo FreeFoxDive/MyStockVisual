@@ -147,6 +147,7 @@ class ChartTransportTest(unittest.TestCase):
 
         with patch.object(kline, "kline_cache_long", market.TTLCache()), \
              patch.object(kline, "fetch_kline_ex", return_value=(frame, "stock", "daily_chart")) as source, \
+             patch.object(kline, "_is_index_symbol", return_value=False), \
              patch.object(kline, "_attach_quote"), patch.object(kline, "_is_etf", return_value=False), \
              patch.object(kline, "peek_instrument_meta", return_value=None):
             self.assertFalse(get(9).get_json()["meta"]["cached"])

@@ -82,9 +82,9 @@ tr:hover td { background: var(--btn-hover); }
     <table>
       <thead>
         <tr><th>交易日</th><th>状态</th><th>入表</th><th>拉取</th><th>缺失</th>
-            <th>进度</th><th>完成时间</th><th>异常</th></tr>
+            <th>进度</th><th>完成时间</th><th>来源覆盖</th><th>异常</th></tr>
       </thead>
-      <tbody id="fac-tbody"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+      <tbody id="fac-tbody"><tr><td colspan="9" class="empty">加载中…</td></tr></tbody>
     </table>
   </div>
 
@@ -186,7 +186,7 @@ async function loadUsers() {
     document.getElementById('admin-tbody').innerHTML = users.map(u => {
       const mon = u.is_admin
         ? '<span class="badge">恒开</span>'
-        : `<label style="cursor:pointer;font-size:13px"><input type="checkbox" ${u.monitor_enabled ? 'checked' : ''} onchange="toggleMonitor(${u.id}, this.checked)"> 授权</label>`;
+        : `<label style="cursor:pointer;font-size:13px"><input type="checkbox" ${u.monitor_enabled ? 'checked' : ''} onchange="toggleMonitor(${u.id}, this.checked)"> 参与持仓监控</label>`;
       return `
       <tr>
         <td>${escHtml(u.username)}${u.is_admin ? ' <span class="badge">管理员</span>' : ''}</td>
@@ -369,6 +369,21 @@ const FAC_STATE_TEXT = { idle: "未构建", running: "构建中", done: "完成"
 let facTimer = null;
 let facStatus = null;   // 最近一次状态 (强制重建确认框用)
 
+function factorSourceCoverage(sources) {
+  if (typeof sources === 'string') {
+    try { sources = JSON.parse(sources); } catch (_) { return '—'; }
+  }
+  const names = { spot:'行情估值', yjbb:'业绩报表', flow:'资金流', lhb:'龙虎榜', pledge:'质押', etf_premium:'ETF 溢价', shares:'股本', bars:'日 K' };
+  const entries = Object.entries(sources || {}).filter(([key]) => !key.startsWith('_'));
+  if (!entries.length) return '—';
+  const available = entries.filter(([, status]) => String(status).startsWith('ok:')).length;
+  const rows = entries.map(([key, status]) => {
+    const text = String(status).replace(/^unavailable:/, '不可用 · ').replace(/^fail:/, '失败 · ').replace(/^ok:/, '可用 · ');
+    return `<div>${escHtml(names[key] || key)} · ${escHtml(text)}</div>`;
+  });
+  return `<details><summary>${available}/${entries.length} 可用</summary>${rows.join('')}</details>`;
+}
+
 async function loadFactors() {
   clearTimeout(facTimer);
   let delay = 60000;
@@ -412,8 +427,9 @@ async function loadFactors() {
         <td>${r.n_missing == null ? '—' : r.n_missing}</td>
         <td>${r.percent == null ? '—' : r.percent + '%'}</td>
         <td>${fmtTs(r.done_at)}</td>
+        <td>${factorSourceCoverage(r.sources)}</td>
         <td class="reason-cell">${escHtml(r.error || '')}</td>
-      </tr>`).join('') || '<tr><td colspan="8" class="empty">暂无记录</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="9" class="empty">暂无记录</td></tr>';
     document.getElementById('fac-updated').textContent = '更新于 ' + new Date().toLocaleTimeString();
   } catch (e) {
     document.getElementById('fac-status').textContent = '因子库状态加载失败：' + e.message;

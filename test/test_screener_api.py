@@ -11,7 +11,11 @@ mock; 路由用例只落库 (worker 不在测试里启动)。
 import gzip
 import json
 import os
+import shutil
+import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import tempfile
 import time
@@ -92,7 +96,9 @@ class KlineRateTest(unittest.TestCase):
         self.assertLessEqual(rate + feed.QUOTES_RATE_PER_MIN, af_limits.limit("quotes_symbol"))
         self.assertEqual(feed.QUOTES_RATE_PER_MIN, 6)
         with mock.patch.dict(os.environ, {"FACTORS_LIVE_QUOTES_PER_MIN": "9999"}):
-            self.assertEqual(factors.live_quote_rate(), af_limits.bucket_rate("quotes_symbol"))
+            import market
+            self.assertEqual(factors.live_quote_rate() + feed.QUOTES_RATE_PER_MIN + market.QUOTE_RATE_PER_MIN,
+                             af_limits.bucket_rate("quotes_symbol"))
 
     def test_existing_web_buckets_untouched(self):
         import feed
@@ -198,7 +204,6 @@ class ScreenerTestBase(unittest.TestCase):
         from api import screener as _scr
         with _scr._push_lock:
             _scr._push_log.clear()
-        _scr._pending_stop.clear()
         factors._write_snapshot("2026-09-18", SNAPSHOT)
         self.client = self._login("scr_bob")
         self.admin = self._login("scr_admin")
@@ -224,7 +229,8 @@ class MetricsCatalogTest(ScreenerTestBase):
         data = self.client.get("/api/screener/metrics").get_json()
         groups = [g["group"] for g in data["groups"]]
         self.assertEqual(groups, ["技术指标", "量价", "基本面/估值", "资金与筹码"])
-        self.assertEqual(data["data_version"], "2026-09-18")
+        self.assertEqual(data["factor_day"], "2026-09-18")
+        self.assertEqual(data["data_version"], factors.current_version())
         by_key = {m["key"]: m for g in data["groups"] for m in g["metrics"]}
         self.assertEqual(by_key["industry"]["options"], sorted(["银行", "电池"]))
         self.assertEqual(by_key["above_ma20"]["kind"], "bool")
@@ -232,6 +238,111 @@ class MetricsCatalogTest(ScreenerTestBase):
 
 
 class ScreenerRunRouteTest(ScreenerTestBase):
+    def test_independent_processes_share_the_active_job_constraint(self):
+        probe = ("import sys, trades; from pathlib import Path; "
+                 "trades._db_path=Path(sys.argv[1]); "
+                 "print(trades.create_screener_run(int(sys.argv[2]), []))")
+        args = [sys.executable, "-c", probe, str(trades._db_path), str(self.uid["scr_bob"])]
+
+        def submit(_):
+            return subprocess.check_output(args, cwd=_VISUAL_DIR, text=True, timeout=15).strip()
+
+        with ThreadPoolExecutor(2) as pool:
+            runs = list(pool.map(submit, range(2)))
+        self.assertEqual(sum(s.isdigit() for s in runs), 1)
+        self.assertEqual(runs.count("None"), 1)
+
+    def test_waiting_live_job_is_cancellable_and_second_worker_cannot_claim_it(self):
+        from api import screener
+        upstream = mock.Mock()
+        entered, release = threading.Event(), threading.Event()
+
+        def hanging(**kwargs):
+            entered.set()
+            release.wait(10)
+            return pd.DataFrame()
+
+        upstream.quotes.get.side_effect = hanging
+        self.enterContext(mock.patch("market_hours.session_phase", return_value="trading"))
+        self.enterContext(mock.patch("market.get_af", return_value=upstream))
+        self.enterContext(mock.patch("af_limits.shared_endpoint_budget", return_value=mock.Mock()))
+        self.enterContext(mock.patch.object(notify, "notify"))
+        run_id = self._post("/api/screener/run", {"conditions": CONDS_AND, "price_mode": "live"}).get_json()["run_id"]
+        with ThreadPoolExecutor(1) as pool:
+            run = pool.submit(screener._process_next)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertFalse(screener._process_next())
+                self.assertEqual(trades.get_screener_run(run_id)["status"], "running")
+                # 绕过请求进程的内存标志，模拟另一 Web 进程接受停止请求。
+                self.assertEqual(trades.stop_screener_run(run_id), "stopping")
+                self.assertTrue(run.result(timeout=3))
+                self.assertEqual(trades.get_screener_run(run_id)["status"], "stopped")
+                self.assertFalse(factors._live_quote_slot.acquire(blocking=False))
+            finally:
+                release.set()
+        self.assertTrue(factors._live_quote_slot.acquire(timeout=2))
+        factors._live_quote_slot.release()
+
+    def test_concurrent_submits_create_one_active_run(self):
+        clients = [self._login("scr_bob") for _ in range(2)]
+        barrier = threading.Barrier(2)
+        original = trades.create_screener_run
+
+        def create(*args, **kwargs):
+            barrier.wait(timeout=5)
+            return original(*args, **kwargs)
+
+        def submit(client):
+            return self._post("/api/screener/run", {"conditions": CONDS_AND}, client=client).status_code
+
+        with mock.patch.object(trades, "create_screener_run", side_effect=create), ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sorted(pool.map(submit, clients)), [200, 409])
+        run = trades.active_screener_run(user_id=self.uid["scr_bob"])
+        trades.stop_screener_run(run["id"])
+        self.assertEqual(submit(clients[0]), 200)
+
+    def test_republication_invalidates_results_and_preserves_strict_json(self):
+        from api import screener
+        params = {"conditions": [{"metric": "above_ma20"}]}
+        sample = SNAPSHOT.copy()
+        sample.loc[1, "chip_profit"] = float("nan")
+        factors._write_snapshot("2026-09-18", sample)
+        submitted = self._post("/api/screener/run", params).get_json()
+        with mock.patch.object(notify, "notify"):
+            screener._process_next()
+        version = factors.current_version()
+        factors._snap_cache["key"] = None  # 模拟 Web 进程重启后从文件恢复版本
+        self.assertEqual(factors.current_version(), version)
+        url = f"/api/screener/runs/{submitted['run_id']}?offset=1&limit=1"
+        response = self.client.get(url)
+        self.assertIsNone(response.get_json()["results"][0]["chip_profit"])
+        if shutil.which("node"):
+            subprocess.run(["node", "-e", "JSON.parse(require('node:fs').readFileSync(0, 'utf8'))"],
+                           input=response.data, check=True)
+        # 旧库 Python 默认编码过的裸 NaN，应在详情和复制旧结果时转为 null。
+        conn = trades.get_conn()
+        try:
+            conn.execute("UPDATE screener_runs SET results=? WHERE id=?",
+                         ('[{"symbol":"X","chip_profit":NaN}]', submitted["run_id"]))
+            conn.commit()
+        finally:
+            conn.close()
+        cached = self._post("/api/screener/run", params).get_json()
+        self.assertTrue(cached["from_cache"])
+        raw = self.client.get(f"/api/screener/runs/{cached['run_id']}").data
+        self.assertNotIn(b"NaN", raw)
+        sample["above_ma20"] = False
+        factors._write_snapshot("2026-09-18", sample)
+        new = self._post("/api/screener/run", params).get_json()
+        self.assertFalse(new.get("from_cache"))
+        with mock.patch.object(notify, "notify"):
+            screener._process_next()
+        detail = self.client.get(f"/api/screener/runs/{new['run_id']}").get_json()
+        self.assertEqual(detail["results"], [])
+        self.assertEqual(detail["factor_day"], "2026-09-18")
+        self.assertNotEqual(detail["data_version"], version)
+
     def test_run_rejects_bad_body(self):
         self.assertEqual(self._post("/api/screener/run",
                                     {"conditions": [{"metric": "bogus"}]}).status_code, 400)
@@ -281,7 +392,7 @@ class ScreenerRunRouteTest(ScreenerTestBase):
         from api import screener as scr
         from screener_metrics import clean
         clean_conds, _err = clean(CONDS_AND)
-        key = scr._cache_key("and", clean_conds, "2026-09-18", "close")
+        key = scr._cache_key("and", clean_conds, factors.current_version(), "close")
         trades.update_screener_run(run_id, cache_key=key,
                                    results=[{"symbol": "600000.SH", "hit_count": 2}],
                                    total=3)
@@ -306,7 +417,7 @@ class ScreenerRunRouteTest(ScreenerTestBase):
         trades.update_screener_run(run["id"], status="done", results=[],
                                    data_version="2026-09-18",
                                    cache_key=scr._cache_key("and", clean_conds,
-                                                            "2026-09-18", "close"))
+                                                            factors.current_version(), "close"))
         r = self._post("/api/screener/run", {"conditions": CONDS_AND, "mode": "or"})
         self.assertFalse(r.get_json().get("from_cache"), "不同 mode 不能复用")
 
@@ -450,11 +561,10 @@ class ScreenerRunRouteTest(ScreenerTestBase):
         trades.claim_screener_run(run_id)       # 已 running, 但 _current["id"] 还是 None
         r = self._post("/api/screener/stop", {"run_id": run_id})
         self.assertTrue(r.get_json()["ok"])
-        self.assertIn(run_id, scr._pending_stop, "窗口内的取消要先记账")
+        self.assertTrue(trades.screener_stop_requested(run_id), "窗口内的取消须持久化")
         with mock.patch.object(notify, "notify"):
             scr._execute(trades.get_screener_run(run_id))
         self.assertEqual(trades.get_screener_run(run_id)["status"], "stopped")
-        self.assertNotIn(run_id, scr._pending_stop)
 
     def test_stop_semantics(self):
         run_id = trades.create_screener_run(self.uid["scr_bob"], CONDS_AND)
@@ -628,14 +738,14 @@ class ScreenerScanTest(ScreenerTestBase):
 
     def test_live_mode_falls_back_when_unavailable(self):
         with mock.patch.object(factors, "live_snapshot",
-                               lambda max_age_sec=None, progress_cb=None: (None, None)):
+                               lambda **kwargs: (None, None)):
             row, _n = self._run_scan(CONDS_AND, price_mode="live")
         self.assertEqual(row["status"], "done")
         self.assertEqual(row["data_version"], "2026-09-18", "回退收盘口径")
         self.assertEqual(row["price_mode"], "close", "回退后口径要如实记为收盘")
 
     def test_live_mode_falls_back_when_snapshot_raises(self):
-        def boom(max_age_sec=None, progress_cb=None):
+        def boom(**kwargs):
             raise NameError("af_limits")
         with mock.patch.object(factors, "live_snapshot", boom):
             row, _n = self._run_scan(CONDS_AND, price_mode="live")
@@ -646,10 +756,10 @@ class ScreenerScanTest(ScreenerTestBase):
         """回归: 回退收盘的结果, 第二次 live 请求应当命中同一份缓存而不是重扫。"""
         from api import screener as scr
         with mock.patch.object(factors, "live_snapshot",
-                               lambda max_age_sec=None, progress_cb=None: (None, None)):
+                               lambda **kwargs: (None, None)):
             first, _n1 = self._run_scan(CONDS_AND, price_mode="live")
         with mock.patch.object(factors, "live_snapshot",
-                               lambda max_age_sec=None, progress_cb=None: (None, None)), \
+                               lambda **kwargs: (None, None)), \
              mock.patch.object(scr, "_scan") as scan:
             second, notes = self._run_scan(CONDS_AND, price_mode="live")
         scan.assert_not_called()
@@ -684,7 +794,7 @@ class ScreenerScanTest(ScreenerTestBase):
         live = SNAPSHOT.copy()
         live.loc[live["symbol"] == "300750.SZ", "above_ma20"] = True
         with mock.patch.object(factors, "live_snapshot",
-                               lambda max_age_sec=None, progress_cb=None: (
+                               lambda **kwargs: (
                                    live, "2026-09-18+live@99")):
             row, _n = self._run_scan([{"metric": "above_ma20"}], price_mode="live")
         self.assertEqual(row["data_version"], "2026-09-18+live@99")
@@ -806,12 +916,15 @@ class FactorsRouteTest(ScreenerTestBase):
 
     def test_factor_status_hides_error_detail_from_normal_user(self):
         with mock.patch.object(factors, "status",
-                               lambda: {"state": "error", "snapshot_day": None, "last_days": [],
+                               lambda: {"state": "error", "snapshot_day": None,
+                                        "last_days": [{"error": "internal.example/history"}],
                                         "error": "上游 https://internal.example/x 超时"}):
             user_view = self.client.get("/api/factors/status").get_json()
             admin_view = self.admin.get("/api/factors/status").get_json()
         self.assertNotIn("internal.example", user_view["error"])
         self.assertIn("internal.example", admin_view["error"])
+        self.assertNotIn("internal.example", user_view["last_days"][0]["error"])
+        self.assertIn("internal.example", admin_view["last_days"][0]["error"])
 
     def test_mode_requires_admin_and_persists(self):
         anon = self.app.test_client()

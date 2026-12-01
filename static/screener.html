@@ -50,6 +50,7 @@ button.primary { background: var(--btn-active); color: var(--btn-active-text); b
 #factor-rebuild:hover { background: var(--btn-hover); }
 #factor-rebuild:disabled { opacity: .5; cursor: not-allowed; }
 #run-meta { margin-top: 12px; font-size: 12px; color: var(--text-secondary); }
+.result-dates { display: block; color: var(--text-secondary); margin-top: 4px; }
 #hist-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--text-secondary); }
 #hist-row select { padding: 4px 8px; border: 1px solid var(--input-border); border-radius: 4px; background: var(--input-bg); color: var(--text); font-size: 12px; max-width: 380px; }
 #filter-row { margin-top: 10px; font-size: 12px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
@@ -234,7 +235,7 @@ async function loadMetrics() {
   metricGroups.forEach(g => g.metrics.forEach(m => { METRICS[m.key] = m; }));
   syncInputs();
   renderConds();
-  factorDay = data.data_version || null;
+  factorDay = data.factor_day || data.data_version || null;
 }
 
 /** 指标变更 → 切换输入控件 (bool 无参 / num 单值+op / range 双值 / text 取值)。 */
@@ -426,6 +427,10 @@ function renderResults(results, run) {
       return `<span class="t ${h.ok ? "ok" : "no"}">${h.ok ? "✅" : "❌"}${esc(h.label || "")}${esc(v)}</span>`;
     }).join("");
     const chip = r.chip_profit == null ? "—" : r.chip_profit.toFixed(1) + "%";
+    const dates = run.price_mode === "live" ? [
+      r.price_as_of && "筛选报价 " + r.price_as_of,
+      r.close_factors_as_of && "收盘因子 " + r.close_factors_as_of,
+    ].filter(Boolean).join(" · ") : "";
     const cnt = r.hit_count == null ? "—" : `${r.hit_count}/${nCond}`;
     const full = (r.hit_count != null && r.hit_count === nCond) ? " full" : "";
     return `<tr>
@@ -434,7 +439,7 @@ function renderResults(results, run) {
       <td data-live-price="${esc(r.symbol)}">${VisualLive.price(liveQuotes.get(r.symbol)?.last_price ?? r.close)}</td>
       <td class="${(r.change_pct || 0) >= 0 ? "pos" : "neg"}">${r.change_pct == null ? "—" : r.change_pct.toFixed(2) + "%"}</td>
       <td class="count${full}">${cnt}</td>
-      <td class="hits">${hits}</td>
+      <td class="hits">${hits}${dates ? `<small class="result-dates">${esc(dates)}</small>` : ""}</td>
       <td>${chip}</td></tr>`;
   }).join("");
   document.getElementById("result-tbody").innerHTML = rows;
@@ -444,6 +449,7 @@ function renderRun(run) {
   const meta = document.getElementById("run-meta");
   if (!run) {
     meta.textContent = "";
+    meta.title = "";
     document.getElementById("result-wrap").style.display = "none";
     document.getElementById("filter-row").style.display = "none";
     return;
@@ -457,8 +463,9 @@ function renderRun(run) {
     : `命中 <b>${n}</b> 只`
       + (run.truncated ? `（已达单次上限，仅保留前 ${n} 只）` : "");
   meta.innerHTML = `条件（${modeTxt}）：${esc(conds)} · ${state}`
-    + (run.data_version ? ` · 数据 ${esc(run.data_version)}` : "")
+    + (run.factor_day || run.data_version ? ` · 数据 ${esc(run.factor_day || run.data_version)}` : "")
     + (run.done_at ? ` · ${fmtTime(run.done_at)}` : "");
+  meta.title = run.data_version || "";
   renderFilterRow(run);
   renderResults(run.results, run);
 }

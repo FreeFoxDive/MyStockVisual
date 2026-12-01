@@ -21,11 +21,33 @@ jobs:
 
       - uses: docker/setup-buildx-action@v4
 
+      - name: Prepare Compose bind mounts as the deployment user
+        run: |
+          mkdir -p .cache data
+          echo "VISUAL_UID=$(id -u)" >> "$GITHUB_ENV"
+          touch .env
+
       - name: Build image (no push)
         uses: docker/build-push-action@v7
         with:
           context: .
           push: false
-          tags: mystockvisual-server:ci
+          load: true
+          build-args: UID=${{ env.VISUAL_UID }}
+          tags: visual-ci-stock-visual
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify non-root writes to both Compose bind mounts
+        run: |
+          docker compose -p visual-ci config --quiet
+          docker compose -p visual-ci run --pull never --rm --no-deps stock-visual python -c '
+          import os, sqlite3
+          from contextlib import closing
+          from pathlib import Path
+          assert os.getuid() != 0
+          for path in (Path("/app/data"), Path("/app/.cache")):
+              assert path.stat().st_uid == os.getuid()
+              with closing(sqlite3.connect(path / "smoke.db")) as db:
+                  db.execute("CREATE TABLE smoke(value INTEGER)")
+                  db.commit()'

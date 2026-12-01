@@ -57,7 +57,7 @@ globalThis.document = {
   querySelectorAll: () => [],
 };
 const STATE = { symbol: '000001.SZ', period: '1d', chart: null,
-  draw: { enabled: false, tool: 'select', selectedId: null, drawings: [], suggest: null, draft: null,
+  draw: { _loadedKey: '000001.SZ:1d', enabled: false, tool: 'select', selectedId: null, drawings: [], suggest: null, draft: null,
           drag: null, _hover: null, _priceEdit: null } };
 function hideMonitorInput() {}
 function hideSuggestBox() {}

@@ -137,6 +137,26 @@ class TestModelPositionStats(AnalysisTestCase):
 
 
 class TestRealizedCurve(AnalysisTestCase):
+    def test_later_sales_are_excluded_from_historical_summary_curve_and_details(self):
+        uid = self._user()
+        self._batch(uid, [
+            {"side": "buy", "price": 10, "quantity": 200, "date": "2026-01-05"},
+            {"side": "sell", "price": 11, "quantity": 100, "date": "2026-01-06"},
+            {"side": "sell", "price": 12, "quantity": 100, "date": "2026-01-09"},
+        ])
+        self._closed(uid, exit_date="2026-01-09")
+        early = self._run(uid, start="2026-01-05", end="2026-01-07")
+        self.assertEqual(early["summary"]["open_count"], 2)
+        self.assertEqual(early["summary"]["open_cost"], 2000)
+        self.assertEqual(early["summary"]["open_partial_pnl"], 100)
+        self.assertEqual(early["summary"]["total_pnl"], 100)
+        self.assertTrue(all(row["status"] == "open" and row["exit_date"] is None for row in early["trades"]))
+        batch = next(row for row in early["trades"] if row["type"] == "batch")
+        self.assertEqual((batch["leg_count"], batch["quantity"], batch["pnl"]), (2, 100, 100))
+        final = self._run(uid, start="2026-01-05", end="2026-01-09")
+        self.assertEqual(final["summary"]["closed_count"], 2)
+        self.assertEqual(final["summary"]["total_pnl"], 400)
+
     def test_simple_pnl_lands_on_exit_day_and_position_clears(self):
         uid = self._user()
         self._closed(uid, entry_price=10, exit_price=12, quantity=1000,
@@ -255,6 +275,46 @@ class TestRealizedCurve(AnalysisTestCase):
 
 
 class TestMarkToMarket(AnalysisTestCase):
+    def test_legacy_symbol_alias_uses_normalized_price_book(self):
+        for symbol in ("600000", "600000.SH"):
+            uid = self._user("alias_" + symbol.replace(".", "_"))
+            self._closed(uid, status="open", symbol=symbol, exit_date=None, exit_price=None,
+                         exit_reason=None, entry_price=10, quantity=100)
+
+            def many(request, *, deadline):
+                self.assertEqual(list(request), ["600000.SH"])
+                return {"600000.SH": {day: {"close": 12} for day in request["600000.SH"]}}
+
+            with mock.patch("market.get_daily_bars_many", side_effect=many):
+                result = self._run(uid, start="2026-01-05", end="2026-01-06", mode="mtm")
+            self.assertEqual(result["summary"]["total_pnl"], 200)
+
+    def test_compare_reuses_each_symbol_date_and_one_absolute_deadline(self):
+        uid = self._user()
+        first, second = [model["id"] for model in trades.list_models(active_only=True)[:2]]
+        for mid, symbol in ((first, "600000.SH"), (second, "600000.SH"), (second, "000001.SZ")):
+            self._closed(uid, status="open", exit_price=None, exit_date=None, exit_reason=None,
+                         symbol=symbol, model_id=mid, entry_price=10, quantity=100, entry_date="2026-01-05")
+        lookups = set()
+        deadlines = []
+        def many(wanted, *, deadline):
+            deadlines.append(deadline)
+            dates = {(symbol, day) for symbol, days in wanted.items() for day in days}
+            self.assertFalse(lookups.intersection(dates))
+            lookups.update(dates)
+            if "000001.SZ" in wanted:
+                raise RuntimeError("source unavailable")
+            return {s: {day: {"close": 12.0} for day in days} for s, days in wanted.items()}
+        with mock.patch("market.get_daily_bars_many", side_effect=many), \
+             mock.patch("market.get_daily_bars") as single:
+            result = self._run(uid, model_id=first, start="2026-01-05", end="2026-01-06",
+                               mode="mtm", compare=True, capital=100000)
+        self.assertEqual(len(deadlines), 2)
+        self.assertEqual(deadlines[0], deadlines[1])
+        self.assertEqual({s for s, _ in lookups}, {"600000.SH", "000001.SZ"})
+        self.assertEqual(result["summary"]["total_pnl"], 200)
+        single.assert_not_called()
+
     def _closes(self, mapping):
         def fetcher(symbol, dates):
             return {day: {"close": mapping[day]} for day in dates if day in mapping}
@@ -305,7 +365,7 @@ class TestMarkToMarket(AnalysisTestCase):
                      entry_price=10, quantity=100, entry_date="2026-01-05")
         seen = {}
 
-        def many(symbol_dates):
+        def many(symbol_dates, *, deadline):
             seen.update(symbol_dates)
             return {
                 symbol: {day: {"date": day, "close": 12.0, "high": 13.0, "low": 11.0} for day in days}

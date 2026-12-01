@@ -42,6 +42,7 @@ class MonitorApiTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cls.enterClassContext(mock.patch("market._lookup_name", side_effect=lambda symbol: symbol))
         cls._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cls._db = Path(cls._tmpdir.name) / "test_monitor_page.db"
         cls._orig_db = trades._db_path

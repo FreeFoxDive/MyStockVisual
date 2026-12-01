@@ -140,7 +140,7 @@ td.sym a:hover { color: var(--btn-active); }
   <label class="switch" id="mon-switch-wrap" title="关闭后你的持仓将退出监控循环" style="display:none">
     <input type="checkbox" id="mon-switch" onchange="onMonToggle(this.checked)">
     <span class="track"></span>
-    <span>我的监控</span>
+    <span>参与持仓监控</span>
   </label>
   <span id="admin-hint" class="dim" style="display:none;font-size:12px">管理员监控恒开</span>
   <button id="btn-theme" onclick="toggleTheme()" title="切换主题">🌙</button>
@@ -307,7 +307,11 @@ function render(data) {
   document.getElementById("svc-text").textContent = running
     ? `监控运行中 · ${st.n_symbols || 0} 标的` : "监控未运行";
   document.getElementById("st-n").textContent = st.n_symbols ?? "—";
-  document.getElementById("st-last").textContent = "最近轮询 " + (st.last_poll || "—");
+  const coverage = st.n_fresh_quotes != null && st.n_fresh_quotes < st.n_symbols
+    ? ` · 本轮 ${st.n_symbols - st.n_fresh_quotes} 只待有效成交报价` : "";
+  const basis = st.n_missing_hfq_basis
+    ? ` · ${st.n_missing_hfq_basis} 条后复权线待参考价` : "";
+  document.getElementById("st-last").textContent = "最近轮询 " + (st.last_poll || "—") + coverage + basis;
   document.getElementById("st-backend").textContent = "推送后端 " + (st.backend || "—");
   const positions = data.positions || [];
   document.getElementById("st-risk").textContent = positions.filter(p => p.has_risk_prices).length;

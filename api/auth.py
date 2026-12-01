@@ -14,11 +14,10 @@ from security import (
     apply_session_cookie,
     check_login_ip,
     clear_login_failure,
-    client_ip,
     login_lock_remaining,
     new_csrf_token,
     record_login_failure,
-    request_is_https,
+    secure_cookies,
 )
 
 auth_bp = Blueprint("auth", __name__)
@@ -37,7 +36,7 @@ def _error(msg, code=400):
 
 @auth_bp.route("/api/auth/login", methods=["POST"])
 def login():
-    ip = client_ip(request.headers, request.remote_addr)
+    ip = request.remote_addr or "0.0.0.0"
     if not check_login_ip(ip):
         return _error("登录尝试过于频繁，请稍后重试", 429)
 
@@ -64,7 +63,7 @@ def login():
 
     clear_login_failure(username)
     token, expires = result
-    https = request_is_https(request.headers)
+    https = secure_cookies(request)
     resp = _json({"ok": True, "username": username, "expires_at": expires})
     apply_session_cookie(resp, token, https=https)
     apply_csrf_cookie(resp, new_csrf_token(), https=https)
@@ -76,7 +75,7 @@ def logout():
     token = request.cookies.get(SESSION_COOKIE)
     if token:
         trades.delete_session(token)
-    https = request_is_https(request.headers)
+    https = secure_cookies(request)
     resp = _json({"ok": True})
     apply_session_cookie(resp, None, clear=True, https=https)
     return resp
@@ -94,5 +93,5 @@ def auth_me():
         "monitor_enabled": bool(user.get("is_admin") or user.get("monitor_enabled")),
     })
     if not request.cookies.get(CSRF_COOKIE):
-        apply_csrf_cookie(resp, new_csrf_token(), https=request_is_https(request.headers))
+        apply_csrf_cookie(resp, new_csrf_token(), https=secure_cookies(request))
     return resp

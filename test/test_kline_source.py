@@ -133,10 +133,10 @@ class _FakeUrlopenResp:
 
 
 def _fsjy_rows(n=8):
-    return [{"d": "2026-02-06 13:15", "o": 1524.96, "h": 1526.0,
+    return [{"d": f"2026-02-06 13:{5*i:02d}", "o": 1524.96, "h": 1526.0,
              "l": 1520.56, "c": 1520.56, "v": 1078, "e": 164359250.0,
              "zf": 0.36, "hs": 0.01, "zd": -0.28, "zde": -4.24,
-             "ud": "2026-03-29 23:13:44"}] * n
+             "ud": "2026-03-29 23:13:44"} for i in range(n)]
 
 
 def _fake_akshare(stock_daily=None, fund_daily=None, index_daily=None,
@@ -540,6 +540,26 @@ class TestSingleFlight(KlineSourceTestBase):
 
 
 class TestMinuteStalenessGuard(KlineSourceTestBase):
+    def test_last_close_valid_across_holiday_but_not_after_next_open(self):
+        from datetime import datetime
+        df = _minute_df(end="2026-09-30 15:00")
+        with mock.patch.object(market.market_hours, "now", return_value=datetime(2026, 10, 2, 11)):
+            self.assertTrue(kline_source._minute_fresh(df, symbol="600519.SH", intraday=True))
+        with mock.patch.object(market.market_hours, "now", return_value=datetime(2026, 10, 12, 11)):
+            self.assertFalse(kline_source._minute_fresh(df, symbol="600519.SH", intraday=True))
+
+    def test_normalize_rejects_missing_prices_and_deduplicates_before_count(self):
+        df = _minute_df(end="2026-09-30 15:00")
+        self.assertIsNone(market._normalize(df[["close"]], prefer_time=True))
+        repeated = pd.concat([df.iloc[-1:]] * 5)
+        self.assertIsNone(market._normalize(repeated, prefer_time=True))
+        updated = df.iloc[-1:].copy()
+        updated["volume"] = 123.0
+        result = market._normalize(pd.concat([df.iloc[::-1], updated]), prefer_time=True)
+        self.assertTrue(result.index.is_monotonic_increasing)
+        self.assertTrue(result.index.is_unique)
+        self.assertEqual(result["volume"].iloc[-1], 123.0)
+
     def test_stale_minute_data_rejected(self):
         stale_end = (market.market_hours.now() - pd.Timedelta(days=40)).strftime("%Y-%m-%d %H:%M")
         # 必须 mock 兜底源: 否则过旧的 alphafeed 被拒后链路会真实访问 akshare,

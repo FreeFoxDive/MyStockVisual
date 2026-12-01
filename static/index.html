@@ -1618,6 +1618,7 @@ const STATE = {
     _priceEdit: null,    // 数值编辑会话 {id, before} (before=打开前的锚点快照, Esc 还原用)
     undo: [],
     _loadedKey: null,    // 最近一次从服务器加载的 symbol:period
+    _loadedUserId: null, // 与画线数据一起返回的账号 ID
     _autoLines: null,    // 自动建议线缓存
     _autoKey: null,
     _labels: [],         // updateChart 的面板标签 graphic (重绘时合并)
@@ -4908,6 +4909,10 @@ function updateInfo(data) {
 // SEARCH HISTORY (localStorage + 服务端跟账号同步)
 // ═══════════════════════════════════════════════════════════════
 const HIST_KEY = 'visual_search_history';
+// 旧的共享键无法确认属主。只在服务器识别本页账号后使用该账号自己的本地副本。
+let historyOwner = null;
+let historySync = null;
+let historyWrite = Promise.resolve();
 const HIST_MAX = 20;
 const HIST_VIEW_MAX_TABLET = 10; // 平板只展示最近 10 条 (存储仍留 HIST_MAX 条)
 const LS_CACHE_BUDGET = 2 * 1024 * 1024; // vk_/vi_ 缓存上限 2MB，保留历史/配置键
@@ -4960,18 +4965,21 @@ function _cleanLocalStorage() {
 }
 
 function loadHistory() {
+  if (historyOwner === null) return [];
   try {
-    return sortHistory(JSON.parse(localStorage.getItem(HIST_KEY) || '[]'));
+    return sortHistory(JSON.parse(localStorage.getItem(HIST_KEY + ':' + historyOwner) || '[]'));
   } catch (e) { return []; }
 }
 
 function saveHistory(list) {
+  if (historyOwner === null) return;
+  const key = HIST_KEY + ':' + historyOwner;
   const sorted = sortHistory(list).slice(0, HIST_MAX);
   try {
-    localStorage.setItem(HIST_KEY, JSON.stringify(sorted));
+    localStorage.setItem(key, JSON.stringify(sorted));
   } catch (e) {
     _cleanLocalStorage();
-    try { localStorage.setItem(HIST_KEY, JSON.stringify(sorted)); } catch (_) {}
+    try { localStorage.setItem(key, JSON.stringify(sorted)); } catch (_) {}
   }
 }
 
@@ -5020,33 +5028,51 @@ function mergeHistory(local, server) {
 }
 
 function pushHistoryToServer(list) {
+  if (historyOwner === null) return;
   const payload = sortHistory(list).slice(0, HIST_MAX);
   // 本地被清缓存后可能是 []，禁止上传空列表抹掉服务端已有历史
   if (!payload.length) return;
-  fetch('/api/me/search-history', {
+  const body = JSON.stringify({ user_id: historyOwner, history: payload });
+  historyWrite = historyWrite.then(() => fetch('/api/me/search-history', {
     method: 'PUT',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ history: payload }),
-  }).catch(() => {});
+    body,
+  })).catch(() => {});
 }
 
-async function syncHistoryWithServer() {
+function syncHistoryWithServer() {
+  if (!historySync) {
+    historySync = readHistoryFromServer().finally(() => { historySync = null; });
+  }
+  return historySync;
+}
+
+async function readHistoryFromServer() {
   try {
     const resp = await fetch('/api/me/search-history', { credentials: 'same-origin' });
     if (!resp.ok) return;
     const data = await resp.json();
+    if (!Number.isSafeInteger(data.user_id) || data.user_id < 1) return;
+    historyOwner = data.user_id;
     const merged = mergeHistory(loadHistory(), data.history || []);
     saveHistory(merged);
     // 仅在有内容时回写；空 merged 表示两边都没有，无需 PUT
-    if (merged.length) pushHistoryToServer(merged);
+    if (merged.length && JSON.stringify(merged) !== JSON.stringify(sortHistory(data.history || []))) {
+      pushHistoryToServer(merged);
+    }
     renderHistoryTags();
-  } catch (_) { /* 未登录或网络失败: 仅用本地 */ }
+  } catch (_) { /* 尚未确认账号时，保持历史为空。 */ }
 }
 
-function addToHistory(symbol, name, type) {
+async function addToHistory(symbol, name, type) {
+  const ts = Date.now();
+  if (historyOwner === null) {
+    await syncHistoryWithServer();
+    if (historyOwner === null) return;
+  }
   const list = loadHistory().filter(h => h.symbol !== symbol);
-  list.unshift({ symbol, name, ts: Date.now(), type: type || deriveSymbolType(symbol) });
+  list.unshift({ symbol, name, ts, type: type || deriveSymbolType(symbol) });
   saveHistory(list);
   pushHistoryToServer(list);
   renderHistoryTags();
@@ -5059,12 +5085,6 @@ function deriveSymbolType(symbol) {
   const code = s.split('.')[0];
   if (/^[A-Z]+$/.test(code)) return 'us';
   return ''; // A股/ETF/指数: 历史标签不区分 (旧数据兼容)
-}
-
-/** 类型徽标 (历史标签) */
-function typeBadge(type) {
-  const MAP = { index: '指数', etf: 'ETF', hk: '港股', us: '美股' };
-  return MAP[type] ? `<span class="type-badge tb-${esc(type)}">${MAP[type]}</span>` : '';
 }
 
 function esc(s) {
@@ -5111,13 +5131,26 @@ function renderHistoryTags() {
   bar.classList.toggle('edit', editOn);
   const editBtn = document.getElementById('hist-edit');
   if (editBtn) editBtn.setAttribute('aria-pressed', editOn ? 'true' : 'false');
-  // 角标按下标传参 (同 screener.html delCond(i)): 不把 symbol 插进内联 JS
-  tags.innerHTML = view.map((h, i) =>
-    `<span class="history-tag" onclick="switchToHistory('${esc(h.symbol)}')" title="${esc(h.symbol)}">
-      ${typeBadge(h.type)}${esc(h.name)}
-      <span class="tag-del" title="删除" onclick="event.stopPropagation();delHistoryTag(${i})">✕</span>
-    </span>`
-  ).join('');
+  const badges = { index: '指数', etf: 'ETF', hk: '港股', us: '美股' };
+  tags.replaceChildren(...view.map((h, i) => {
+    const tag = document.createElement('span');
+    tag.className = 'history-tag';
+    tag.title = h.symbol;
+    tag.addEventListener('click', () => switchToHistory(h.symbol));
+    if (Object.hasOwn(badges, h.type)) {
+      const badge = document.createElement('span');
+      badge.className = 'type-badge tb-' + h.type;
+      badge.textContent = badges[h.type];
+      tag.append(badge);
+    }
+    const del = document.createElement('span');
+    del.className = 'tag-del';
+    del.title = '删除';
+    del.textContent = '✕';
+    del.addEventListener('click', event => { event.stopPropagation(); delHistoryTag(i); });
+    tag.append(h.name, del);
+    return tag;
+  }));
 }
 
 /** 手机: 搜索框聚焦时展开搜索记录, 失焦收起 (带宽限, 免得点标签时先收起来点空)。 */
@@ -5179,8 +5212,9 @@ function delHistoryTag(idx) {
 /** 服务端跟删: 否则下次 syncHistoryWithServer 会把删掉的标签合并回来。
  *  失败静默 (同 pushHistoryToServer): 离线删除会在下次加载时复活。 */
 function deleteHistoryOnServer(symbol) {
-  fetch('/api/me/search-history?symbol=' + encodeURIComponent(symbol), { method: 'DELETE' })
-    .catch(() => {});
+  if (historyOwner === null) return;
+  const url = '/api/me/search-history?' + new URLSearchParams({ symbol, user_id: historyOwner });
+  historyWrite = historyWrite.then(() => fetch(url, { method: 'DELETE' })).catch(() => {});
 }
 
 function switchToHistory(symbol) {
@@ -7389,6 +7423,7 @@ function switchPeriod(period) {
   // 换周期前收掉画线数值编辑并立刻落库 (画线按 代码+周期 分库, 换完再存会记到新周期名下)
   closePriceInput(false);
   flushPendingSave();
+  leaveDrawingView();
   STATE._periodSwitching = true;
   applyPeriodUI(period);
   syncSymbolUrl(true); // 周期写入 URL: 刷新/分享/从监控中心跳转保持一致
@@ -7453,6 +7488,7 @@ function switchSymbol(symbol) {
   // 换完再存会把上一只的画线写到新标的名下 (flushPendingSave 见画线同步一节)。
   closePriceInput(false);
   flushPendingSave();
+  leaveDrawingView();
   STATE.symbol = symbol;
   try { history.pushState({ symbol }, '', chartUrl(symbol, STATE.period)); } catch (e) { /* ignore */ }
   return true;
@@ -8074,26 +8110,52 @@ function showCnTab(tab) {
     if (!rows.length) { body.innerHTML = hint + '<div style="color:var(--text-secondary)">暂无数据</div>'; return; }
     // 股东变化: 近三年折线图 + 常显的全部记录明细表 (不走通用表格)
     if (tab === 'holder-change') { renderHolderChangeTab(data, body); return; }
-    const cols = Object.keys(rows[0]).slice(0, 7);
-    const hl = data.highlight_symbol ? String(data.highlight_symbol) : "";
-    body.innerHTML = hint + `<table><thead><tr>${cols.map(c => `<th>${escHtml(c)}</th>`).join("")}</tr></thead>
-      <tbody>${rows.map(r => {
-        const rowHl = hl && String(r[cols[0]]) === hl ? ' class="hl"' : "";
-        return `<tr${rowHl}>${cols.map(c => {
-          const v = r[c];
-          if (typeof v === "string" && v.startsWith("http")) {
-            return `<td><a href="${escHtml(v)}" target="_blank" rel="noopener noreferrer" style="color:var(--btn-active)">查看</a></td>`;
-          }
-          const cls = typeof v === "number" ? (v >= 0 ? "pos" : "neg") : "";
-          return `<td class="${cls}">${typeof v === "number" ? fmtNum(v) : escHtml(v)}</td>`;
-        }).join("")}</tr>`;
-      }).join("")}</tbody></table>`;
+    body.innerHTML = hint;
+    body.append(cnDataTable(rows, data.highlight_symbol));
   }).catch(e => {
     if (seq !== _cnSeq) return;                // 过期请求的报错不覆盖新内容
     body.innerHTML = `<div style="color:var(--down-text)">加载失败: ${escHtml(e.message || e)}</div>`;
   }).finally(() => {
     if (seq === _cnSeq) fitCnDrawer();         // 仅当前请求按内容宽度自适应
   });
+}
+
+function cnDataTable(rows, highlight) {
+  const cols = Object.keys(rows[0]).slice(0, 7);
+  const table = document.createElement('table');
+  const header = table.createTHead().insertRow();
+  for (const column of cols) {
+    const th = document.createElement('th');
+    th.textContent = column;
+    header.append(th);
+  }
+  const tbody = table.createTBody();
+  for (const record of rows) {
+    const row = tbody.insertRow();
+    if (highlight && String(record[cols[0]]) === String(highlight)) row.className = 'hl';
+    for (const column of cols) {
+      const value = record[column];
+      const cell = row.insertCell();
+      if (typeof value === 'number') {
+        cell.className = value >= 0 ? 'pos' : 'neg';
+        cell.textContent = Number.isInteger(value) ? String(value) : value.toFixed(2);
+        continue;
+      }
+      cell.textContent = value ?? '';
+      if (column !== '链接' || typeof value !== 'string') continue;
+      let url;
+      try { url = new URL(value); } catch (_) { continue; }
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') continue;
+      const link = document.createElement('a');
+      link.href = url.href;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.style.color = 'var(--btn-active)';
+      link.textContent = '查看';
+      cell.replaceChildren(link);
+    }
+  }
+  return table;
 }
 
 window.addEventListener('resize', fitCnDrawer);
@@ -8817,6 +8879,7 @@ function paintTouchGuide(c2, P, ctx) {
 }
 
 function drawPointer(e) {
+  if (STATE.draw._loadedKey !== STATE.symbol + ':' + STATE.period) return null;
   const ctx = drawCtx();
   if (!ctx) return null;
   const px = e.offsetX, py = e.offsetY;
@@ -9119,6 +9182,11 @@ function toggleDrawMode() {
   if (!dr.enabled) {
     if (STATE.period === 'intraday') { showToast('分时视图暂不支持画线, 请切换到 K 线周期', { type: 'warn' }); return; }
     if (!drawSupported()) { showToast('图表尚未就绪', { type: 'warn' }); return; }
+    if (dr._loadedKey !== STATE.symbol + ':' + STATE.period) {
+      loadDrawings(true);
+      showToast('正在读取当前图表的画线，请稍后再编辑');
+      return;
+    }
     dr.enabled = true;
     document.getElementById('btn-draw').classList.add('active');
     // 已经弹出的提示框立即收掉 (重绘走 next frame, 否则会闪在画线落点上)
@@ -9790,36 +9858,79 @@ function onDrawEscape() {
 }
 
 // ── 服务器同步 ──
-async function loadDrawings() {
-  if (STATE.draw._input) STATE.draw._input.cancel();
+const drawingWrites = new Map();
+const drawingDrafts = new Map();
+
+function leaveDrawingView() {
+  const dr = STATE.draw;
+  dr._read = null;
+  dr._failedKey = null;
+  dr._loadedKey = null;
+  dr._loadedUserId = null;
+  if (dr._input) dr._input.cancel();
+  dr.drawings = [];
+  dr.undo = [];
+  dr.draft = null;
+  dr.drag = null;
+  dr._autoLines = null;
+  selectDrawing(null);
+}
+
+async function loadDrawings(retry = false) {
   const key = STATE.symbol + ':' + STATE.period;
   if (STATE.draw._loadedKey === key) { redrawDrawings(); return; }
   if (STATE.period === 'intraday') return;
+  if (STATE.draw._read?.key === key || (!retry && STATE.draw._failedKey === key)) return;
   // 换股/换周期会整批替换画线: 数值编辑会话必须收掉, 否则会写到一个已不在列表里的对象
   closePriceInput(false);
   // 选区与依附控件 (迷你菜单/监控输入/建议浮框) 都属于上一只标的: 立即收掉,
   // 后面两条提前 return (请求失败/竞态) 也就不会留下残留控件
   selectDrawing(null);
-  STATE.draw._loadedKey = key;
+  const read = { key };
+  STATE.draw._read = read;
+  STATE.draw._failedKey = null;
+  const current = () => STATE.draw._read === read && STATE.symbol + ':' + STATE.period === key;
   try {
+    const pending = drawingWrites.get(key);
+    if (pending) await pending;
+    if (!current()) return;
     const resp = await fetch(`/api/drawings?symbol=${encodeURIComponent(STATE.symbol)}&period=${encodeURIComponent(STATE.period)}`);
-    if (!resp.ok) return;
+    if (!resp.ok) throw new Error('drawings read failed');
     const data = await resp.json();
-    if (STATE.symbol + ':' + STATE.period !== key) return; // 竞态
-    STATE.draw.drawings = (data.drawings || []).map(d => Drawings.normalize(d)).filter(Boolean);
+    if (!current()) return;
+    if (!Array.isArray(data.drawings) || !Number.isSafeInteger(data.user_id) || data.user_id < 1) {
+      throw new Error('invalid drawings');
+    }
+    const draft = drawingDrafts.get(data.user_id + ':' + key);
+    const drawings = draft ? JSON.parse(draft.body).drawings : data.drawings;
+    STATE.draw.drawings = drawings.map(d => Drawings.normalize(d)).filter(Boolean);
+    STATE.draw._loadedUserId = data.user_id;
+    STATE.draw._loadedKey = key;
     STATE.draw.undo = [];
     STATE.draw._autoLines = null;
+    if (draft) writeDrawingDraft(draft);
     const first = STATE.klineData?.klines[0]?.date;
     if (first && STATE.draw.drawings.some(d => d.points.some(p => p.t && p.t < first))) loadOlderKlines(true);
-  } catch (e) { /* 离线/未登录: 画线仅本会话内存态 */ }
+  } catch (_) {
+    if (!current()) return;
+    STATE.draw._failedKey = key;
+    showToast('画线读取失败，当前图表暂时无法编辑画线', {
+      type: 'err', actionLabel: '重试', onAction: () => {
+        if (STATE.symbol + ':' + STATE.period === key) loadDrawings(true);
+      },
+    });
+  } finally {
+    if (STATE.draw._read === read) STATE.draw._read = null;
+  }
   redrawDrawings();
 }
 
 let _saveTimer = null;
-let _saveKey = null;   // 排期时的 {symbol, period}: 防抖期间换了股/周期, 这批数据就不属于当前键了
+let _saveKey = null;   // 保留读出这批画线的账号、标的和周期
 function scheduleSave() {
+  if (STATE.draw._loadedKey !== STATE.symbol + ':' + STATE.period) return;
   clearTimeout(_saveTimer);
-  _saveKey = { symbol: STATE.symbol, period: STATE.period };
+  _saveKey = { user_id: STATE.draw._loadedUserId, symbol: STATE.symbol, period: STATE.period };
   _saveTimer = setTimeout(saveDrawings, 800);
 }
 
@@ -9832,20 +9943,56 @@ function flushPendingSave() {
 }
 
 async function saveDrawings() {
-  const key = _saveKey || { symbol: STATE.symbol, period: STATE.period };
+  const key = _saveKey;
+  _saveKey = null;
   _saveTimer = null;
-  if (key.period === 'intraday') return;
+  if (!key || key.period === 'intraday' || !Number.isSafeInteger(key.user_id)
+      || key.user_id !== STATE.draw._loadedUserId) return;
   if (key.symbol !== STATE.symbol || key.period !== STATE.period) return;   // 已换标的: 别写到新键上
-  try {
-    await fetch('/api/drawings', {
-      method: 'PUT',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        symbol: key.symbol, period: key.period, drawings: STATE.draw.drawings,
-      }),
+  const view = key.symbol + ':' + key.period;
+  if (STATE.draw._loadedKey !== view) return;
+  const draft = { view, ownerKey: key.user_id + ':' + view,
+                  body: JSON.stringify({ ...key, drawings: STATE.draw.drawings }) };
+  drawingDrafts.set(draft.ownerKey, draft);
+  return writeDrawingDraft(draft);
+}
+
+async function writeDrawingDraft(draft) {
+  const { view, ownerKey, body } = draft;
+  if (drawingDrafts.get(ownerKey) !== draft || draft.pending) return;
+  const previous = drawingWrites.get(view);
+  const write = async () => {
+    if (previous) await previous;
+    if (drawingDrafts.get(ownerKey) !== draft) return;
+    const resp = await fetch('/api/drawings', {
+      method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body,
     });
-  } catch (e) { /* 静默: 下次编辑再同步 */ }
+    if (!resp.ok && resp.status !== 409) throw new Error('drawings write failed');
+    if (drawingDrafts.get(ownerKey) === draft) drawingDrafts.delete(ownerKey);
+    if (resp.status === 409) {
+      showToast('登录账号已更换，本次画线未保存，请刷新页面', { type: 'err' });
+    }
+  };
+  const pending = write().catch(() => {
+    if (drawingDrafts.get(ownerKey) !== draft) return;
+    showToast(view + ' 的画线未能保存', {
+      type: 'err', actionLabel: '重试保存', onAction: () => {
+        if (_saveKey && _saveKey.user_id + ':' + _saveKey.symbol + ':' + _saveKey.period === ownerKey) {
+          flushPendingSave();
+        } else {
+          writeDrawingDraft(draft);
+        }
+      },
+    });
+  });
+  draft.pending = pending;
+  drawingWrites.set(view, pending);
+  try {
+    await pending;
+  } finally {
+    draft.pending = null;
+    if (drawingWrites.get(view) === pending) drawingWrites.delete(view);
+  }
 }
 
 // 修正建议浮框按钮
@@ -10636,16 +10783,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Restore last search from history (本地) + 与账号同步
+  // 服务端确认账号后再恢复历史。
   renderHistoryTags();
   watchHistoryBarBreakpoint();
   wireHistoryBarFocus();
-  const hist = loadHistory();
-  if (hist.length > 0) {
-    const last = hist[0];
-    document.getElementById('symbol-input').value = last.symbol;
-    STATE.symbol = normalizeChartSymbol(last.symbol);
-  }
 
   // 支持从交易记录/监控中心跳转 ?symbol=000001.SZ 自动加载 (URL 参数优先于历史恢复);
   // 趋势线监控还带 ?period=1w|1M, 定位到被监控的那个周期 (画线按 代码+周期 分库)
@@ -10674,6 +10815,7 @@ document.addEventListener('DOMContentLoaded', () => {
       // 否则收尾时的保存会按新标的名下写出上一只的 drawings (fetch 未回来或失败时)
       closePriceInput(false);
       flushPendingSave();
+      leaveDrawingView();
       STATE.symbol = s;
       document.getElementById('symbol-input').value = s;
       applyPeriodUI(nextPeriod);
@@ -10746,7 +10888,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (STATE.stockInfo) renderStockInfo(STATE.stockInfo);
     if (typeof posCalcModalOpen === 'function' && posCalcModalOpen()) renderPosCalcModal({ refill: true });
   });
-  if (!hist.length && !jumpSymbol) {
+  if (!jumpSymbol) {
     bootReady().then(() => {
       const synced = loadHistory();
       if (synced.length > 0) {
@@ -10757,7 +10899,7 @@ document.addEventListener('DOMContentLoaded', () => {
       scheduleInit();
     }).catch(scheduleInit);
   } else {
-    scheduleInit();  // 地址或本机历史已确定标的，账号配置到达后再应用
+    scheduleInit();  // 地址已确定标的，账号配置到达后再应用
   }
 
 

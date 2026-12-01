@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -52,9 +53,7 @@ _push_lock = threading.Lock()
 # 取数: 扫描只读因子库快照 (factors), 拉K/限速都在那边 (90% 额度, 见 factors.kline_rate)
 _job_lock = threading.Lock()
 _current = {"id": None, "stop": False}   # 正在执行的任务 id 与取消标志
-# 已请求取消、但 worker 尚未把 id 写进 _current 的任务 (认领与写内存态之间有窗口,
-# 不记账的话这期间的取消会丢); _execute 开头会认领并立即置 stop。
-_pending_stop: set = set()
+_queue_owner = factors.HeavyLock()
 _wake = threading.Event()
 _worker: threading.Thread | None = None
 _worker_lock = threading.Lock()
@@ -210,7 +209,13 @@ def _notify_done(run, results, stopped, total, n_cond, mode, truncated=False, fr
 # ── 扫描执行 ──
 def _stopped(run_id):
     with _job_lock:
-        return _current["id"] == run_id and _current["stop"]
+        local_stop = _current["id"] == run_id and _current["stop"]
+    return local_stop or trades.screener_stop_requested(run_id)
+
+
+def _check_cancelled(run_id):
+    if _stopped(run_id):
+        raise factors.LiveScanCancelled()
 
 
 def _result_row(rec, conditions, hits):
@@ -228,10 +233,23 @@ def _result_row(rec, conditions, hits):
             "metric": c["metric"], "label": c.get("label") or spec.get("label"),
             "ok": bool(ok), "unit": spec.get("unit") or "", "value": shown,
         })
+    def numeric(field):
+        raw = rec.get(field)
+        if isinstance(raw, int):
+            return raw
+        try:
+            value = float(raw)
+        except (ValueError, OverflowError, TypeError):
+            return None
+        return value if math.isfinite(value) else None
+
     return {
         "symbol": rec.get("symbol"), "name": rec.get("name"),
-        "close": rec.get("close"), "change_pct": rec.get("change_pct"),
-        "chip_profit": rec.get("chip_profit"),
+        "close": numeric("close"), "change_pct": numeric("change_pct"),
+        "chip_profit": numeric("chip_profit"),
+        "trade_date": rec.get("trade_date"),
+        "price_as_of": rec.get("price_as_of", rec.get("trade_date")),
+        "close_factors_as_of": rec.get("close_factors_as_of", rec.get("trade_date")),
         "hit_count": sum(1 for ok, _v in hits if ok),
         "hits": detail,
     }
@@ -295,10 +313,11 @@ def _execute(run):
     price_mode = run.get("price_mode") or "close"
     _run_ctx[run_id] = run
     with _job_lock:
-        _current.update({"id": run_id, "stop": run_id in _pending_stop})
-        _pending_stop.discard(run_id)
+        _current.update({"id": run_id, "stop": False})
     try:
-        df, data_version = factors.snapshot()
+        _check_cancelled(run_id)
+        df, day = factors.snapshot()
+        data_version = factors.snapshot_version(df, day)
         eff_mode = price_mode
         live_available = False
         if price_mode == "live":
@@ -309,7 +328,10 @@ def _execute(run):
             try:
                 live_df, live_ver = factors.live_snapshot(
                     progress_cb=lambda done, total: trades.update_screener_run(
-                        run_id, progress=done, total=total))
+                        run_id, progress=done, total=total),
+                    check_cancelled=lambda: _check_cancelled(run_id))
+            except factors.LiveScanCancelled:
+                raise
             except Exception as e:
                 log.warning("盘中快照失败, 回退收盘口径 run=%s: %s",
                             run_id, _sanitize_error(e))
@@ -325,6 +347,7 @@ def _execute(run):
         if df is None or (len(df) == 0 and not live_available):
             raise RuntimeError(factors.missing_snapshot_message())
 
+        _check_cancelled(run_id)
         cap = _max_symbols()
         if cap and len(df) > cap:
             df = df.head(cap)
@@ -345,7 +368,7 @@ def _execute(run):
                     or len(cached["results"]),
                     total=cached.get("total") or total, done_at=done_at)
                 try:
-                    _notify_done(dict(run), cached["results"], False, total,
+                    _notify_done(dict(run), cached["results"], trades.screener_stop_requested(run_id), total,
                                  len(conditions), mode,
                                  truncated=bool(cached.get("truncated")), from_cache=True)
                 except Exception as e:
@@ -362,10 +385,12 @@ def _execute(run):
             done_at=trades._now_iso(), progress=done, truncated=int(truncated),
             data_version=data_version)
         try:
-            _notify_done(dict(run), results, stopped, total, len(conditions), mode,
+            _notify_done(dict(run), results, stopped or trades.screener_stop_requested(run_id), total, len(conditions), mode,
                          truncated=truncated)
         except Exception as e:
             log.warning("选股完成通知失败: %s", _sanitize_error(e))
+    except factors.LiveScanCancelled:
+        trades.update_screener_run(run_id, status="stopped", done_at=trades._now_iso(), results=[])
     except Exception as e:
         detail = _sanitize_error(e)
         log.warning("选股扫描失败 run=%s: %s", run_id, detail)
@@ -378,7 +403,6 @@ def _execute(run):
     finally:
         with _job_lock:
             _current.update({"id": None, "stop": False})
-            _pending_stop.discard(run_id)
         _run_ctx.pop(run_id, None)
         try:
             trades.prune_screener_runs(run["user_id"])
@@ -388,11 +412,20 @@ def _execute(run):
 
 def _process_next():
     """取队首任务执行 (无任务立即返回)。"""
+    if not _queue_owner.acquire(blocking=False, path=trades._db_path.with_suffix(".screener.lock")):
+        return False
+    try:
+        return _process_owned_queue()
+    finally:
+        _queue_owner.release()
+
+
+def _process_owned_queue():
     run = trades.active_screener_run()
     if not run:
         return False
     if run["status"] == "running":
-        # 单进程单 worker: 启动时遗留的 running 不可能真在跑, 收尾掉免得堵住队列
+        # 能获得队列文件锁说明没有其它进程正在执行该 running 任务。
         trades.update_screener_run(run["id"], status="error", error="服务重启中断",
                                    done_at=trades._now_iso())
         return True
@@ -440,6 +473,7 @@ def _run_summary(r):
         "n_results": r.get("n_results"),
         "truncated": bool(r.get("truncated")),
         "data_version": r.get("data_version"), "price_mode": r.get("price_mode"),
+        "factor_day": (r.get("data_version") or "")[:10] or None,
     }
 
 
@@ -460,7 +494,8 @@ def screener_metrics_catalog():
     if df is not None:
         text_fields = [m["field"] for m in metrics.METRICS if m["kind"] == "text"]
         options = metrics.text_field_options(df, text_fields)
-    return _json({"groups": metrics.catalog(options), "data_version": day,
+    return _json({"groups": metrics.catalog(options), "factor_day": day,
+                  "data_version": factors.snapshot_version(df, day),
                   "metrics": [{"key": m["key"], "label": m["label"], "group": m["group"],
                                "kind": m["kind"], "unit": m["unit"], "hint": m["hint"]}
                               for m in metrics.METRICS]})
@@ -487,16 +522,15 @@ def screener_run():
     if price_mode not in PRICE_MODES:
         return _error("价格口径无效")
 
-    df, data_version = factors.snapshot()
+    df, day = factors.snapshot()
     if df is None:
         return _error(factors.missing_snapshot_message(for_scan=True), 503)
+    data_version = factors.snapshot_version(df, day)
     options = metrics.text_field_options(
         df, [m["field"] for m in metrics.METRICS if m["kind"] == "text"])
     clean, err = metrics.clean(body.get("conditions"), options)
     if err:
         return _error(err)
-    if trades.active_screener_run(user_id=user["id"]):
-        return _error("你已有任务在排队或运行中", 409)
 
     cap = _max_symbols()
     # 收盘口径可以在提交时就去重 (版本已知); 盘中口径的实际版本要等 live 快照,
@@ -512,6 +546,8 @@ def screener_run():
                 truncated=int(cached.get("truncated") or 0),
                 progress=cached.get("progress") or len(cached["results"]),
                 total=cached.get("total") or len(df))
+            if run_id is None:
+                return _error("你已有任务在排队或运行中", 409)
             trades.prune_screener_runs(user["id"])
             return _json({"ok": True, "run_id": run_id, "position": 0,
                           "from_cache": True, "n_results": len(cached["results"]),
@@ -519,6 +555,8 @@ def screener_run():
 
     run_id = trades.create_screener_run(user["id"], clean, mode=mode,
                                         price_mode=price_mode, cache_key=key)
+    if run_id is None:
+        return _error("你已有任务在排队或运行中", 409)
     wake()
     return _json({"ok": True, "run_id": run_id,
                   "position": trades.screener_queue_position(run_id)})
@@ -553,7 +591,7 @@ def screener_status():
         "active": _active_payload(active) if active else None,
         "recent": [_run_summary(r) for r in recent],
         "current": current,
-        "factor_day": factors.current_version(),
+        "factor_day": factors.latest_snapshot_day(),
     })
 
 
@@ -619,8 +657,6 @@ def screener_stop():
         with _job_lock:
             if _current["id"] == target["id"]:
                 _current["stop"] = True
-            else:
-                _pending_stop.add(target["id"])
     return _json({"ok": True, "status": status})
 
 
@@ -641,5 +677,5 @@ def admin_screener_runs():
     return _json({
         "queue": [_active_payload(r) | {"username": r.get("username")} for r in queue],
         "recent": [_run_summary(r) | {"username": r.get("username")} for r in recent],
-        "factor_day": factors.current_version(),
+        "factor_day": factors.latest_snapshot_day(),
     })

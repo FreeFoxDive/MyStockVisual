@@ -371,7 +371,9 @@ class DrawSaveKeyTest(unittest.TestCase):
     """
 
     HARNESS = r"""
-const STATE = { symbol: 'A.SZ', period: '1d', draw: { drawings: [{ id: 'd1' }] } };
+const STATE = { symbol: 'A.SZ', period: '1d', draw: { _loadedUserId: 8, _loadedKey: 'A.SZ:1d', drawings: [{ id: 'd1' }] } };
+const drawingWrites = new Map();
+const drawingDrafts = new Map();
 const calls = [];
 let seq = 0;
 const timers = new Map();
@@ -411,6 +413,7 @@ const actions = {
             + _extract_fn(self.src, "scheduleSave") + "\n"
             + _extract_fn(self.src, "flushPendingSave") + "\n"
             + _extract_fn(self.src, "saveDrawings") + "\n"
+            + _extract_fn(self.src, "writeDrawingDraft") + "\n"
             + self.HARNESS
         )
         return json.loads(run_node(script, json.dumps(plan)))
@@ -428,6 +431,7 @@ const actions = {
             ["symbol", "A.SZ"], ["schedule"], ["drawing", "d3"], ["flush"],
         ])
         self.assertEqual(out[-1]["last"]["symbol"], "A.SZ")
+        self.assertEqual(out[-1]["last"]["user_id"], 8)
         self.assertEqual(out[-1]["last"]["drawings"], [{"id": "d3"}])
         self.assertEqual(out[-1]["pending"], 0, "flush 之后不应还留着定时器")
 

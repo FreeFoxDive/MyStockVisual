@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from datetime import datetime
 from unittest import mock
 
 import pandas as pd
@@ -108,6 +109,10 @@ class _Budget:
 
 class _Base(unittest.TestCase):
     def setUp(self):
+        import tempfile
+        from pathlib import Path
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(market_mod.af_limits, "BUDGET_DIR", Path(root)))
         af_intraday.reset()
         self.i_df = _sdk_df()
         self.b_df = _sdk_df(n=240)
@@ -117,6 +122,7 @@ class _Base(unittest.TestCase):
         self._patchers = [
             mock.patch.object(market_mod, "get_af", return_value=self.af),
             mock.patch.object(market_mod, "_intraday_budget", self.budget),
+            mock.patch("market_hours.now", return_value=datetime.fromisoformat(f"{DAY}T09:37")),
             # 港/美股令牌桶是进程级共享的 (容量 8/min): 用例之间会互相把桶抽干, 让港/美股
             # 用例变成"看跑的顺序决定过不过"。这里换成恒放行, 与本文件要测的熔断无关。
             mock.patch.object(market_mod, "_hkus_kline_bucket", _Budget()),
@@ -130,6 +136,14 @@ class _Base(unittest.TestCase):
 
 
 class TestIntrodayPreference(_Base):
+    def test_stale_intraday_transparently_uses_fresh_minutes(self):
+        self.kl.batch_result = _sdk_df(n=60)
+        with mock.patch("market_hours.now", return_value=datetime.fromisoformat(f"{DAY}T10:30")):
+            df, source = kline_source.fetch_kline_df("intraday", SYM, "1m", 240)
+        self.assertEqual(self.kl.names, ["intraday", "batch"])
+        self.assertEqual(df.index[-1], pd.Timestamp(f"{DAY} 10:30"))
+        self.assertEqual(source, "alphafeed_intraday")
+
     def test_uses_intraday_and_skips_batch(self):
         """有权限: 走日内走势接口, 一根都不碰分钟K批量。"""
         df = self.fetch()
@@ -270,6 +284,18 @@ class TestPermissionLatch(_Base):
 
 
 class TestIntradayBudget(_Base):
+    def test_minute_chart_and_monitor_fallback_share_last_token(self):
+        import af_limits
+        minute = af_limits.shared_endpoint_budget("kline_minute_batch")
+        self.assertTrue(minute.try_acquire(af_limits.bucket_rate("kline_minute_batch") - 1))
+        af = mock.Mock()
+        af.klines.batch.return_value = {}
+        with mock.patch.object(af_intraday, "available", return_value=False):
+            feed_mod.RestFeed(lambda: af).seed_intraday([SYM])
+        af.klines.batch.assert_called_once()
+        with self.assertRaises(market_mod.kline_source.SourceBusy):
+            market_mod._fetch_af_minute(SYM, "1m", 240)
+
     def test_budget_exhausted_skips_intraday(self):
         """额度桶空 → 本次直接用原接口, 且不熔断。"""
         self.budget.grant = False

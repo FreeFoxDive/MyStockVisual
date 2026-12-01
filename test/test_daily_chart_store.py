@@ -47,7 +47,28 @@ def _frame(closes, start="2026-01-05"):
 
 
 class ChartStoreTest(unittest.TestCase):
+    def test_old_factor_iterator_keeps_generation_and_patch_until_released(self):
+        symbols = ["600000.SH", "600001.SH"]
+        day = "2026-11-20"
+        old = {s: _frame(range(8, 13)) for s in symbols}
+        store.publish_frames(old, count=5, as_of=day)
+        store.patch_frames({symbols[1]: _frame(range(18, 23))})
+        reader = store.factor_batches(symbols, 5, day, batch_size=1)
+        self.assertEqual(next(reader)[0][symbols[0]]["close"].iloc[-1], 12)
+        old_dir = Path(store.open_store().path)
+        store.publish_frames({s: _frame(range(28, 33)) for s in symbols}, count=5, as_of=day)
+        self.assertEqual(store.daily_frame(symbols[1])["close"].iloc[-1], 32)
+        self.assertTrue(old_dir.is_dir())
+        with mock.patch.object(store, "_load_gen") as map_files:
+            with self.assertRaises(FileNotFoundError):
+                store._leased_gen(old_dir)
+            map_files.assert_not_called()
+        self.assertEqual(next(reader)[0][symbols[1]]["close"].iloc[-1], 22)
+        reader.close()
+        self.assertFalse(old_dir.exists())
+
     def setUp(self):
+        self.enterContext(mock.patch.object(market, "_is_index_symbol", side_effect={"000001.SH"}.__contains__))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         store.relocate(Path(self.tmp.name))
@@ -174,6 +195,19 @@ class ChartStoreTest(unittest.TestCase):
         self.assertEqual(len(batch["600000.SH"]), 10)
         self.assertEqual(stats["source"], "daily_chart")
         self.assertEqual(float(batch["600000.SH"]["close"].iloc[-1]), 40.0)
+
+    def test_factor_batches_take_history_before_tail_and_report_truncated_windows(self):
+        symbol = "600000.SH"
+        frame = _frame(range(1, 311))
+        store.publish_frames({symbol: frame}, count=310, as_of=frame.index[-1].date().isoformat())
+        for end, present in ((155, True), (100, False)):
+            day = frame.index[end - 1].date().isoformat()
+            batch, _ = next(store.factor_batches([symbol], 150, day))
+            if present:
+                self.assertEqual(len(batch[symbol]), 150)
+                self.assertEqual(batch[symbol].iloc[-1]["close"], end)
+            else:
+                self.assertNotIn(symbol, batch)
 
     def test_chart_hit_skips_source_chain(self):
         store.publish_frames(

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
@@ -85,11 +86,46 @@ def compute_quant_analysis(
     elif not deduct_fees:
         fee_config = None
 
-    # 未注入 bar_fetcher 时盯市走日K批量; 单测注入的 fetcher 仍逐只调用。
-    batch_closes = bar_fetcher is None
     fetcher = _memo_fetcher(bar_fetcher or _market_bars)
     rows, models = _load_trades(user_id, "all")
     start_d, end_d = _resolve_range(rows, model_key, start_d, end_d, today_d)
+    price_books = defaultdict(dict)
+    quote_deadline = None
+
+    def batch_closes(spans):
+        nonlocal quote_deadline
+        aliases = {symbol: symbol for symbol in spans}
+        if bar_fetcher is None:
+            import market
+            aliases = {symbol: market.normalize_symbol(symbol) for symbol in spans}
+        wanted = defaultdict(set)
+        for symbol, days in spans.items():
+            code = aliases[symbol]
+            wanted[code].update(days.difference(price_books[code]))
+        missing = {symbol: sorted(days) for symbol, days in wanted.items() if days}
+        if not missing:
+            return {symbol: price_books[code] for symbol, code in aliases.items()}
+        if bar_fetcher is None:
+            if quote_deadline is None:
+                quote_deadline = time.monotonic() + market.MTM_QUOTE_WAIT_SEC
+            try:
+                books = market.get_daily_bars_many(missing, deadline=quote_deadline)
+            except Exception as exc:
+                # The market batch path owns bounded fallback. Keep missing dates
+                # in the request snapshot so a comparison cannot retry indefinitely.
+                log.warning("盯市批量日K不可用: %s", type(exc).__name__)
+                books = {}
+        else:
+            books = {}
+            for symbol, dates in missing.items():
+                try:
+                    books[symbol] = fetcher(symbol, dates) or {}
+                except Exception as exc:
+                    log.warning("盯市日K不可用 %s: %s", symbol, type(exc).__name__)
+        for symbol, dates in missing.items():
+            fresh = books.get(symbol) or {}
+            price_books[symbol].update((day, fresh.get(day)) for day in dates)
+        return {symbol: price_books[code] for symbol, code in aliases.items()}
 
     result = _analyze(
         rows, models, model_key, start_d, end_d, capital, mode,
@@ -169,7 +205,11 @@ def _analyze(
 ):
     selected = [r for r in rows if _match_model(r, model_key)]
     start_s, end_s = start_d.isoformat(), end_d.isoformat()
-    preps = [_prepare(r, fee_config, deduct_fees, start_s, end_s) for r in selected]
+    preps = []
+    for row in selected:
+        historical = _trade_as_of(row, end_s)
+        if historical is not None:
+            preps.append(_prepare(historical, fee_config, deduct_fees, start_s, end_s))
     days = _axis(start_d, end_d, preps)
     warnings = []
 
@@ -300,16 +340,9 @@ def _load_trades(user_id, model_key):
         elif model_key != "all":
             sql += " AND model_id=?"
             params.append(model_key)
+        conn.execute("BEGIN")
         rows = [dict(r) for r in conn.execute(sql, params)]
-        for row in rows:
-            if row.get("type") == "batch":
-                legs = conn.execute(
-                    "SELECT * FROM trade_legs WHERE trade_id=? ORDER BY date, IFNULL(time, ''), id",
-                    (row["id"],),
-                ).fetchall()
-                row["legs"] = [dict(leg) for leg in legs]
-            else:
-                row["legs"] = None
+        trades.attach_batch_legs(conn, rows)
         models = {
             r["id"]: {"name": r["name"], "active": bool(r["active"])}
             for r in conn.execute("SELECT id, name, active FROM models")
@@ -317,6 +350,29 @@ def _load_trades(user_id, model_key):
     finally:
         conn.close()
     return rows, models
+
+
+def _trade_as_of(row, end_s):
+    """将状态、数量、成本和明细投影到区间末日。输入仍供模型比较重复使用。"""
+    if row["entry_date"] > end_s:
+        return None
+    if row.get("type") != "batch":
+        if row.get("exit_date") and row["exit_date"] > end_s:
+            return dict(row, status="open", exit_date=None, exit_price=None, exit_reason=None, exit_note=None)
+        return row
+    legs = [leg for leg in row["legs"] if leg["date"] <= end_s]
+    if len(legs) == len(row["legs"]):
+        return row
+    if not legs:
+        return None
+    metrics = trades._batch_metrics(row["symbol"], legs, None)
+    sells = [leg for leg in legs if leg["side"] == "sell"]
+    closed = metrics["net_qty"] == 0
+    return dict(row, legs=legs, quantity=metrics["net_qty"], entry_price=metrics["avg_cost"],
+                status="closed" if closed else "open",
+                exit_date=max(leg["date"] for leg in sells) if closed else None,
+                exit_price=None, exit_reason=sells[0].get("reason") if sells else None,
+                exit_note=sells[0].get("note") if sells else None)
 
 
 def _prepare(row, fee_config, deduct_fees, start_s, end_s):
@@ -482,14 +538,7 @@ def _mtm_curve(preps, days, capital, fetcher, warnings, *, batch_closes=False):
     warned = set()
     books = None
     if batch_closes and spans:
-        try:
-            import market
-            books = market.get_daily_bars_many({
-                symbol: sorted(wanted) for symbol, wanted in spans.items()
-            })
-        except Exception as exc:
-            log.warning("盯市批量日K失败, 改逐只: %s", type(exc).__name__)
-            books = None
+        books = batch_closes(spans)
     for symbol, wanted in spans.items():
         dates = sorted(wanted)
         if books is not None:

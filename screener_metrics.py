@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import operator
 import os
 
@@ -186,14 +187,14 @@ def evaluate(key, row, cond):
     kind = spec["kind"]
     raw = row.get(spec["field"])
     if kind == "text":
-        got = "" if raw is None else str(raw)
+        got = raw if isinstance(raw, str) else ""
         want = "" if cond.get("value") is None else str(cond.get("value"))
         return (bool(got) and got == want), (got or None)
     try:
         val = float(raw)
     except (TypeError, ValueError):
         return False, None
-    if val != val:      # NaN
+    if not math.isfinite(val):
         return False, None
     scale = spec.get("scale") or 1.0
     if scale != 1.0:
@@ -255,7 +256,9 @@ def clean(raw, options=None):
         elif kind == "num":
             try:
                 item["value"] = float(item["value"])
-            except (TypeError, ValueError):
+                if not math.isfinite(item["value"]):
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
                 return None, f"{spec['label']} 需要填写数值"
             if item["op"] not in OPS_BY_KIND["num"]:
                 item["op"] = spec["op"]
@@ -263,7 +266,9 @@ def clean(raw, options=None):
             try:
                 item["value"] = float(item["value"])
                 item["value2"] = float(item["value2"])
-            except (TypeError, ValueError):
+                if not all(math.isfinite(item[k]) for k in ("value", "value2")):
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
                 return None, f"{spec['label']} 需要填写区间上下限"
         out.append(item)
     if not out:

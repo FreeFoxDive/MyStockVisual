@@ -189,7 +189,14 @@ class ChandelierReplayTests(unittest.TestCase):
         ])
         af = mock.Mock()
         af.klines.batch.return_value = {"000001.SZ": data}
-        bars = monitor.fetch_replay_bars(af, "000001.SZ", "2026-11-17")
+        with mock.patch("af_limits.shared_endpoint_budget") as budget:
+            budget.return_value.try_acquire.return_value = False
+            with self.assertRaises(monitor.feed_mod.RateLimited):
+                monitor.fetch_replay_bars(af, "000001.SZ", "2026-11-17")
+            af.klines.batch.assert_not_called()
+            budget.return_value.try_acquire.return_value = True
+            bars = monitor.fetch_replay_bars(af, "000001.SZ", "2026-11-17")
+            budget.assert_called_with("kline_minute_batch")
         self.assertEqual((bars[0]["open"], bars[0]["low"], bars[0]["volume"]), (10, 9.10, 100))
         fixture = self.fixture()
         fixture["bars"] = bars

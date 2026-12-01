@@ -69,7 +69,7 @@ class QuantPageStaticTest(unittest.TestCase):
         self.assertIn('href="/quant.html"', self.trades)
         self.assertNotIn("/admin.html#models", self.trades)
         # 登录回跳白名单
-        self.assertIn("if (next === '/quant.html') return '/quant.html';", self.login)
+        self.assertIn("'/quant.html'", _extract_fn(self.login, "resolveNext", "login.html"))
 
     def test_ignore_table_columns(self):
         head = self.src[self.src.index('id="ignore-tbody"') - 1200:self.src.index('id="ignore-tbody"')]

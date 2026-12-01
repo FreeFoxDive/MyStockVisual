@@ -33,6 +33,8 @@ import market
 import market_hours
 import perf
 import quote_snapshots
+import trades
+from security import SESSION_COOKIE
 from api import api_bp
 from api.common import _error, _json, _require_user
 
@@ -43,6 +45,7 @@ QUOTE_SSE_MAX_CLIENTS = max(1, int(os.environ.get("QUOTE_SSE_MAX_CLIENTS", "3"))
 # 保活/断线探测间隔: 客户端断开后最多 ~1s 归还并发槽, 避免连续换股叠满 3 槽返回 429
 QUOTE_SSE_TICK = max(0.05, float(os.environ.get("QUOTE_SSE_TICK", "0.25")))
 QUOTE_SSE_MAX_SYMBOLS = 50
+SESSION_CHECK_INTERVAL = 30.0
 SSE_ZSTD_MIN_SYMBOLS = 20
 # 单连接最长寿命: 到期正常结束流(非异常), 浏览器按 retry 自动重连,
 # 避免半死连接(客户端消失但 TCP 未报错)无限占用 waitress 线程。
@@ -152,6 +155,7 @@ def stream_quotes():
     except ValueError:
         return _error("无效 count", 400)
 
+    session_token = request.cookies.get(SESSION_COOKIE)
     encoding = _sse_encoding(len(symbols))
     slot = _sse_slots
     if not slot.acquire(blocking=False):
@@ -201,11 +205,16 @@ def stream_quotes():
             # 按 TICK 小步唤醒: 未到推送点发注释帧保活, 一旦客户端断开, 下一次
             # 写入即失败并触发 finally 归还槽位 (而非等满 INTERVAL 才醒)。
             start = time.monotonic()
+            next_session_check = start + SESSION_CHECK_INTERVAL
             last_tail = start - INDICATOR_SSE_INTERVAL
             last_depth = start - DEPTH_SSE_INTERVAL
             last_push = start - QUOTE_SSE_INTERVAL  # 首帧立即推送
             while True:
                 now = time.monotonic()
+                if now >= next_session_check:
+                    if not trades.get_session(session_token):
+                        return
+                    next_session_check = now + SESSION_CHECK_INTERVAL
                 if now - start >= QUOTE_SSE_MAX_LIFETIME:
                     # 到期正常结束(返回而非抛异常/非 200), 浏览器会按 retry 重连
                     yield ": rotate\n\n"

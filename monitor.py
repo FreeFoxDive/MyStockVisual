@@ -69,6 +69,7 @@ CH_MORNING_END = (9, 15)
 CH_CLOSE_SLOTS = ((14, 49, "ch_close_1449"), (14, 54, "ch_close_1454"))
 CH_CATCHUP_RETRY_SEC = 300
 CH_QUOTE_MAX_AGE = 120        # 尾盘预警窗口长度；跨窗口的旧报价不能触发本窗口提醒
+DEPTH_QUOTE_MAX_SKEW = 30    # 五档和成交快照必须属于同一轮附近的行情
 HOLD_EXIT_AM = (10, 0)         # 到期日上午提醒
 HOLD_EXIT_AM_END = (11, 30)
 HOLD_EXIT_PM = (14, 0)         # 到期日下午提醒
@@ -85,6 +86,8 @@ _status = {
     "last_poll": None,
     "last_poll_ts": None,
     "n_symbols": 0,
+    "n_fresh_quotes": None,
+    "n_missing_hfq_basis": 0,
     "last_error": None,
     "in_backoff": False,
 }
@@ -281,23 +284,54 @@ def _in_open_window(now_dt):
     return (9 * 60 + 30) <= t <= (OPEN_WINDOW_END[0] * 60 + OPEN_WINDOW_END[1])
 
 
-def _ask_pressure(depth):
-    if not depth:
+def _book_number(value):
+    if isinstance(value, bool):
         return None
-    asks = depth.get("ask_volumes") or []
-    bids = depth.get("bid_volumes") or []
-    sa = sum(asks[:5]) if asks else 0
-    sb = sum(bids[:5]) if bids else 0
-    if sb <= 0:
-        return None if sa <= 0 else 99.0
-    return sa / sb
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
 
 
-def _sealed_limit_up(depth):
-    if not depth:
+def _book_levels(depth, field, count):
+    levels = depth.get(field) if isinstance(depth, dict) else None
+    if not isinstance(levels, (list, tuple)) or len(levels) < count:
+        return None
+    values = tuple(_book_number(v) for v in levels[:count])
+    return values if None not in values else None
+
+
+def _ask_pressure(depth):
+    """五档必须两侧齐全。显式的零量可用，未知档位不视为零。"""
+    asks = _book_levels(depth, "ask_volumes", 5)
+    bids = _book_levels(depth, "bid_volumes", 5)
+    if asks is None or bids is None:
+        return None
+    ask_total, bid_total = sum(asks), sum(bids)
+    if not math.isfinite(ask_total) or not math.isfinite(bid_total):
+        return None
+    if bid_total == 0:
+        return 99.0 if ask_total else None
+    ratio = ask_total / bid_total
+    return ratio if math.isfinite(ratio) else None
+
+
+def _sealed_limit_up(depth, price, limit_up):
+    if not limit_up or not isinstance(depth, dict):
         return False
-    asks = depth.get("ask_volumes") or []
-    return len(asks) > 0 and asks[0] == 0
+    # ETF 等标的可能报到厘。仅容许二进制浮点尾差，不按「分」取整或放宽一档。
+    tolerance = 4 * math.ulp(limit_up)
+    if not math.isclose(price, limit_up, rel_tol=0.0, abs_tol=tolerance):
+        return False
+    asks = _book_levels(depth, "ask_volumes", 1)
+    bids = _book_levels(depth, "bid_volumes", 1)
+    if asks != (0,) or bids is None or bids[0] <= 0:
+        return False
+    if "bid_prices" not in depth:
+        return True
+    best = _book_levels(depth, "bid_prices", 1)
+    return best is not None and math.isclose(best[0], limit_up, rel_tol=0.0, abs_tol=tolerance)
 
 
 def _fmt_pct(x):
@@ -628,22 +662,22 @@ def evaluate_alerts(position, metrics, limits=None, depth=None, now_dt=None):
     tp = position.get("take_profit")
     be = position.get("breakeven")
     entry = position.get("entry_price")
-    limit_up = (limits or {}).get("limit_up")
+    if chandelier_position(position):
+        return _evaluate_chandelier_stop(position, metrics, now_dt, limits)
+    limit_up = _book_number((limits or {}).get("limit_up"))
+    pressure = _ask_pressure(depth)
     out = []
 
-    def add(atype, extra):
+    def add(atype, extra, *, display_price=None):
         bits = [
-            f"现价{p:.2f}",
+            "现价" + (display_price or f"{p:.2f}"),
             extra,
             f"1m速度{_fmt_pct(metrics.get('v60'))}",
             f"量比{metrics['vol_ratio']:.1f}" if metrics.get("vol_ratio") is not None else "量比—",
         ]
-        if depth and _ask_pressure(depth) is not None:
-            bits.append(f"卖/买压{_ask_pressure(depth):.1f}")
+        if pressure is not None:
+            bits.append(f"卖/买压{pressure:.1f}")
         out.append({"alert_type": atype, "price": p, "detail": " | ".join(bits)})
-
-    if chandelier_position(position):
-        return _evaluate_chandelier_stop(position, metrics, now_dt, limits)
 
     # 1) 止损击穿
     if sl is not None and sl > 0 and p <= sl:
@@ -665,12 +699,10 @@ def evaluate_alerts(position, metrics, limits=None, depth=None, now_dt=None):
         if prev is not None and p <= be < prev:
             add("be_broken", f"跌破保本{be:.2f}")
 
-    # 4) 涨停封板 (官方口径: 卖1量=0)
-    if _sealed_limit_up(depth):
-        extra = f"涨停封板 卖1=0"
-        if limit_up:
-            extra += f" 板价{limit_up:.2f}"
-        add("limit_up_sealed", extra)
+    # 4) 涨停封板：官方板价上有买一，卖一量为零。
+    if _sealed_limit_up(depth, p, limit_up):
+        board_price = format(limit_up, ".15g")
+        add("limit_up_sealed", f"涨停封板 卖1=0 板价{board_price}", display_price=board_price)
 
     # 5) 加速接近止损
     if sl is not None and sl > 0 and p > sl:
@@ -692,7 +724,6 @@ def evaluate_alerts(position, metrics, limits=None, depth=None, now_dt=None):
             and metrics.get("a") is not None and metrics["a"] < 0
         )
         vol_ok = metrics.get("vol_ratio") is None or metrics["vol_ratio"] >= VOL_RATIO_MIN
-        pressure = _ask_pressure(depth)
         pressure_ok = pressure is None or pressure >= ASK_PRESSURE_MIN
         open_special = (
             _in_open_window(now_dt)
@@ -1014,11 +1045,37 @@ PRICE_ALERT_COOLDOWN_SEC = 1800  # 同一条预警 30 分钟冷却
 
 
 def _price_alert_metric(q, metric):
-    if metric == "price":
-        return q.get("last_price")
-    if metric == "change_pct":
-        return q.get("change_pct")
+    field = {"price": "last_price", "change_pct": "change_pct"}.get(metric)
+    try:
+        value = float(q[field])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _live_alert_quote(q, now_dt):
+    if not q or not market_hours.in_session(now_dt, strict=True):
+        return None
+    metrics = chandelier_quote_metrics(q, now_dt)
+    if metrics and market_hours.in_session(datetime.fromtimestamp(float(q["timestamp"]), _CST), strict=True):
+        return metrics
     return None
+
+
+def _depth_for_quote(book, quote):
+    if not isinstance(book, dict):
+        return None
+    from market import _safe_epoch
+    stamp = _safe_epoch(book.get("timestamp"))
+    quote_stamp = _safe_epoch(quote.get("timestamp"))
+    if stamp is None or quote_stamp is None or abs(stamp - quote_stamp) > DEPTH_QUOTE_MAX_SKEW:
+        return None
+    book_time = datetime.fromtimestamp(stamp, _CST)
+    quote_time = datetime.fromtimestamp(quote_stamp, _CST)
+    if (book_time.date() != quote_time.date() or
+            not market_hours.in_session(book_time, strict=True)):
+        return None
+    return book
 
 
 def _evaluate_price_alerts(alerts, quotes, now_dt, persist=True, notify=True):
@@ -1026,11 +1083,10 @@ def _evaluate_price_alerts(alerts, quotes, now_dt, persist=True, notify=True):
     fired = []
     for a in alerts:
         q = quotes.get(a["symbol"])
-        if not q:
+        metrics = _live_alert_quote(q, now_dt)
+        if not metrics:
             continue
-        last = q.get("last_price")
-        if last is None:
-            continue
+        last = metrics["price"]
         ok = True
         for cond in a["rule"]:
             val = _price_alert_metric(q, cond["metric"])
@@ -1295,7 +1351,8 @@ def _load_bar_dates(symbol, period, adjust="forward"):
     ent = _bar_dates_cache.get(key)
     if ent:
         dates = ent[1][0]
-        ttl = _BAR_DATES_TTL if dates and dates[-1] == day else _BAR_DATES_TTL_PENDING
+        complete = dates and dates[-1] == day and (period != "1d" or adjust != "hfq" or ent[2])
+        ttl = _BAR_DATES_TTL if complete else _BAR_DATES_TTL_PENDING
         if now - ent[0] < ttl:
             return ent[1]
     try:
@@ -1310,31 +1367,53 @@ def _load_bar_dates(symbol, period, adjust="forward"):
     dates = [str(d)[:10] for d in df.index]
     result = dates, len(dates)
     _bar_dates_cache.pop(key, None)
-    _bar_dates_cache[key] = (now, result)
+    ref_open = None
+    if period == "1d" and adjust == "hfq" and dates[-1] == day and "open" in getattr(df, "columns", ()):
+        ref_open = _positive_number(df["open"].iloc[-1])
+    _bar_dates_cache[key] = (now, result, ref_open)
     while len(_bar_dates_cache) > _BAR_DATES_MAX:
         _bar_dates_cache.pop(next(iter(_bar_dates_cache)))
     return result
 
 
+def _hfq_alert_price(symbol, quote, day):
+    raw_open = _positive_number(quote.get("open"))
+    if raw_open:
+        _load_bar_dates(symbol, "1d", "hfq")
+        entry = _bar_dates_cache.get((symbol, "1d", "hfq", day))
+        if entry and entry[2]:
+            return _positive_number(float(quote["last_price"]) * entry[2] / raw_open)
+    log.debug("跳过后复权趋势线 %s %s：缺当日同口径开盘价", symbol, day)
+    return None
+
+
 def _evaluate_trendline_monitors(monitors, quotes, now_dt, persist=True, notify=True):
     """趋势线跌破/往上突破: 逐条评估, 每条每日一次, 落库+钉钉/ntfy 推送。"""
     fired = []
+    missing_basis = 0
     bars_cache = {}   # (symbol, period) -> (dates, n) | None
     today = now_dt.strftime("%Y-%m-%d")
     for m in monitors:
         q = quotes.get(m["symbol"]) or {}
-        price = q.get("last_price")
-        if price is None or price <= 0:
+        metrics = _live_alert_quote(q, now_dt)
+        if not metrics:
             continue
+        price = metrics["price"]
         key = (m["symbol"], m["period"], m.get("adjust") or "forward")
         if key not in bars_cache:
             bars_cache[key] = _load_bar_dates(m["symbol"], m["period"], key[2])
         bars_info = bars_cache[key]
         if not bars_info:
+            if key[2] == "hfq":
+                missing_basis += 1
             continue
         up = m.get("dir") == "up"
+        basis_price = _hfq_alert_price(m["symbol"], q, today) if key[2] == "hfq" else price
+        if basis_price is None:
+            missing_basis += 1
+            continue
         r = evaluate_trendline_break(
-            m["points"], m["line_type"], m["pct"], bars_info[0], price,
+            m["points"], m["line_type"], m["pct"], bars_info[0], basis_price,
             "up" if up else "down", period=m["period"])
         if not r:
             continue
@@ -1348,6 +1427,8 @@ def _evaluate_trendline_monitors(monitors, quotes, now_dt, persist=True, notify=
             f" {verb}{m['pct']:g}%: 现价{price:.2f} 线值{r['value']:.2f}"
             f" 阈值{r['threshold']:.2f} ({m['period']})"
         )
+        if key[2] == "hfq":
+            detail += f" 后复权比较价{basis_price:.2f}"
         if persist:
             trades.insert_monitor_alert(
                 m["user_id"], None, m["symbol"], alert_type, today,
@@ -1358,6 +1439,7 @@ def _evaluate_trendline_monitors(monitors, quotes, now_dt, persist=True, notify=
                 now_dt.isoformat(timespec="seconds"),
             )
         fired.append({"monitor": m, "price": price, "detail": detail})
+    _set_status(n_missing_hfq_basis=missing_basis)
     if fired and notify:
         now_str = now_dt.strftime("%Y-%m-%d %H:%M")
         titles = {"down": "趋势线跌破预警", "up": "趋势线向上突破预警"}
@@ -1387,7 +1469,8 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
     line_symbols = {m["symbol"] for m in line_monitors}
     symbols = list(dict.fromkeys(
         [p["symbol"] for p in positions] + sorted(alert_symbols | line_symbols)))
-    _set_status(n_symbols=len(symbols), last_poll=started.isoformat(timespec="seconds"),
+    _set_status(n_symbols=len(symbols), n_fresh_quotes=None, n_missing_hfq_basis=0,
+                last_poll=started.isoformat(timespec="seconds"),
                 last_poll_ts=time.time())
     prune_buffers(symbols)
     if not symbols:
@@ -1422,23 +1505,22 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
 
     # 慢请求返回时，交易所的时间戳可能晚于本轮开始。用收到行情时的时钟判断新鲜度与预警窗口。
     now_dt = now_dt or market_hours.now()
+    quotes = {sym: q for sym, q in quotes.items() if _live_alert_quote(q, now_dt)}
+    _set_status(n_fresh_quotes=len(quotes))
     for sym, q in quotes.items():
-        # 兜底时间戳必须用 epoch 真钟: now_dt 是 naive 北京墙钟, 其 .timestamp()
-        # 在 UTC 容器上按 UTC 解释会产生 +8h 伪值, 毒化序列并冻结后续样本。
-        ts = q.get("timestamp") or time.time()
-        append_sample(sym, ts, q.get("last_price"), q.get("volume"))
+        append_sample(sym, q["timestamp"], q["last_price"], q["volume"])
 
     # 任意条件预警 (价格/涨跌幅, AND 组合, 30 分钟冷却)
     if price_alerts:
         try:
-            _evaluate_price_alerts(price_alerts, quotes, now_dt)
+            _evaluate_price_alerts(price_alerts, quotes, now_dt, persist=persist, notify=notify)
         except Exception as e:
             log.warning(f"价格预警评估失败: {e}")
 
     # 趋势线跌破/往上突破监控 (每条线每日一次)
     if line_monitors:
         try:
-            _evaluate_trendline_monitors(line_monitors, quotes, now_dt)
+            _evaluate_trendline_monitors(line_monitors, quotes, now_dt, persist=persist, notify=notify)
         except Exception as e:
             log.warning(f"趋势线监控评估失败: {e}")
 
@@ -1472,7 +1554,9 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
     fired = []
     today = now_dt.strftime("%Y-%m-%d")
     for pos in positions:
-        q = quotes.get(pos["symbol"]) or {}
+        q = quotes.get(pos["symbol"])
+        if not q:
+            continue
         is_chandelier = chandelier_position(pos)
         if is_chandelier:
             metrics = chandelier_quote_metrics(q, now_dt)
@@ -1491,7 +1575,7 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
             )
         alerts = evaluate_alerts(
             pos, metrics, limits=limits_map.get(pos["symbol"]),
-            depth=depths.get(pos["symbol"]), now_dt=now_dt,
+            depth=_depth_for_quote(depths.get(pos["symbol"]), q), now_dt=now_dt,
         )
         if is_chandelier and not alerts and not pos.get("ch_pending"):
             preview = evaluate_chandelier_close(pos, metrics["price"], now_dt)
@@ -1821,6 +1905,9 @@ def _save_fixture(symbol, day, payload):
 
 def fetch_replay_bars(af, symbol, day):
     """拉历史 1m (adjust=none), 只保留 day 当日。"""
+    from af_limits import shared_endpoint_budget
+    if not shared_endpoint_budget("kline_minute_batch").try_acquire():
+        raise feed_mod.RateLimited("回放分钟 K 额度已用完，请稍后重试")
     dfs = af.klines.batch(
         [symbol], period="1m", count=240, adjust="none",
         to_dataframe=True, end_time=_end_time_ms(day),
@@ -1920,7 +2007,7 @@ def replay(spec_list, persist_fixture=True, position_overrides=None):
     if key:
         try:
             from alphafeed import AlphaFeed
-            af = AlphaFeed(api_key=key, timeout=float(os.environ.get("AF_TIMEOUT_SEC", "30")))
+            af = AlphaFeed(api_key=key, timeout=float(os.environ.get("AF_TIMEOUT_SEC", "30")), max_retries=0)
         except Exception as e:
             log.warning(f"AlphaFeed 不可用: {e}")
 
@@ -2049,7 +2136,7 @@ def main():
         key = os.environ.get("AF_API_KEY", "")
         if not key:
             raise RuntimeError("未设置 AF_API_KEY")
-        return AlphaFeed(api_key=key, timeout=float(os.environ.get("AF_TIMEOUT_SEC", "30")))
+        return AlphaFeed(api_key=key, timeout=float(os.environ.get("AF_TIMEOUT_SEC", "30")), max_retries=0)
 
     if args.once:
         f = feed_mod.RestFeed(_get_af)

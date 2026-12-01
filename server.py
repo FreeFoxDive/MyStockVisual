@@ -33,7 +33,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from app import bootstrap_admin, create_app, start_background_jobs  # noqa: E402
-from security import RATE_LIMIT_PER_MIN  # noqa: E402
+from security import RATE_LIMIT_PER_MIN, proxy_options  # noqa: E402
 
 log = logging.getLogger("server")
 
@@ -89,6 +89,7 @@ def main():
 
 
 def _run_server(args, listen):
+    proxy = proxy_options()
     app = create_app()
     bootstrap_admin()
     _install_thread_excepthook()
@@ -114,7 +115,7 @@ def _run_server(args, listen):
     try:
         from waitress import serve
         threads = max(2, int(os.environ.get("WAITRESS_THREADS", "8")))
-        serve(app, threads=threads, **listen)
+        serve(app, threads=threads, **proxy, **listen)
     except KeyboardInterrupt:
         log.info("服务器已停止")
 

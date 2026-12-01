@@ -144,6 +144,7 @@ class KlineCacheTest(unittest.TestCase):
         url = f"/api/kline?symbol={self.SYMBOL}&period=1w&adjust=hfq&format=rows"
         source_responses = [(None, None, None), (df.copy(), "test", "mock"), (df, "test", "mock")]
         with mock.patch.object(self.api, "fetch_kline_ex", side_effect=source_responses) as fetch, \
+             mock.patch.object(self.api, "_is_index_symbol", return_value=False), \
              mock.patch.object(self.api, "_attach_quote"), mock.patch.object(self.api, "_is_etf", return_value=False):
             first = self.client.get(url).get_json()["meta"]
             second = self.client.get(url).get_json()["meta"]
@@ -247,6 +248,7 @@ class KlineCacheTest(unittest.TestCase):
     def test_chips_endpoint_returns_payload(self):
         payload = {"buckets": [{"price": 10.0, "weight": 1.0}], "avgCost": 10.0}
         with mock.patch.object(self.api, "get_chips", return_value=payload) as gc, \
+             mock.patch.object(self.api, "_is_index_symbol", return_value=False), \
              mock.patch.object(self.api, "_is_etf", return_value=False):
             r = self.client.get(f"/api/chips?symbol={self.SYMBOL}")
         self.assertEqual(r.status_code, 200)
@@ -275,6 +277,7 @@ class KlineCacheTest(unittest.TestCase):
     def test_chips_endpoint_forwards_period(self):
         """period 透传给 get_chips (周/月K 用更长日线窗口)。"""
         with mock.patch.object(self.api, "get_chips", return_value=None) as gc, \
+             mock.patch.object(self.api, "_is_index_symbol", return_value=False), \
              mock.patch.object(self.api, "_is_etf", return_value=False):
             r = self.client.get(f"/api/chips?symbol={self.SYMBOL}&period=1w")
         self.assertEqual(r.status_code, 200)
@@ -282,6 +285,7 @@ class KlineCacheTest(unittest.TestCase):
 
     def test_chips_endpoint_invalid_period_falls_back_daily(self):
         with mock.patch.object(self.api, "get_chips", return_value=None) as gc, \
+             mock.patch.object(self.api, "_is_index_symbol", return_value=False), \
              mock.patch.object(self.api, "_is_etf", return_value=False):
             self.client.get(f"/api/chips?symbol={self.SYMBOL}&period=5m")
         gc.assert_called_once_with(self.SYMBOL, "1d")

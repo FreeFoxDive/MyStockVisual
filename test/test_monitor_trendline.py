@@ -16,7 +16,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -26,6 +26,10 @@ if str(_VISUAL_DIR) not in sys.path:
 
 import trades  # noqa: E402
 import notify  # noqa: E402
+
+
+def _quote(now, price, **fields):
+    return {"last_price": price, "volume": 1, "timestamp": now.replace(tzinfo=timezone(timedelta(hours=8))).timestamp(), **fields}
 
 
 def _dates(n):
@@ -370,20 +374,43 @@ class LineMonitorEvalTest(unittest.TestCase):
         self._save([_drawing("dadj", adjust="none")])
         mons = self.mon._load_line_monitors()
         self.assertEqual(mons[0]["adjust"], "none")
-        now = datetime(2026, 9, 13, 10, 0, 0)
+        now = datetime(2026, 9, 14, 10, 0, 0)
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)) as lbd, \
              mock.patch("dingtalk.send_markdown"), \
              mock.patch("ntfy.send_markdown"):
             self.mon._evaluate_trendline_monitors(
-                mons, {self.SYM: {"last_price": 20.4}}, now)
+                mons, {self.SYM: _quote(now, 20.4)}, now)
         lbd.assert_called_once_with(self.SYM, "1d", "none")
+
+    def test_hfq_threshold_uses_same_day_open_across_ex_date(self):
+        import pandas as pd
+        now = datetime(2026, 9, 14, 10)
+        self._save([_drawing("adj", dtype="hline", adjust="hfq", pct=2,
+                             points=[{"t": "2026-09-11", "p": 100, "off": 0}])])
+        monitors = self.mon._load_line_monitors()
+        bars = pd.DataFrame({"open": [80, 100]}, index=["2026-09-11", "2026-09-14"])
+        with mock.patch("market_hours.now", return_value=now), mock.patch("market.fetch_kline", return_value=(bars, "")):
+            for last, direction, expected in ((10, "down", False), (9.7, "down", True),
+                                               (10.3, "up", True), (10, "up", False)):
+                fired = self.mon._evaluate_trendline_monitors(
+                    [dict(monitors[0], dir=direction)], {self.SYM: _quote(now, last, open=10)},
+                    now, persist=False, notify=False)
+                self.assertEqual(bool(fired), expected)
+                if fired:
+                    self.assertEqual(fired[0]["price"], last)
+                    self.assertIn("后复权比较价", fired[0]["detail"])
+            self.mon._bar_dates_cache.clear()
+            bars.index = ["2026-09-10", "2026-09-11"]
+            self.assertFalse(self.mon._evaluate_trendline_monitors(
+                monitors, {self.SYM: _quote(now, 1, open=10)}, now, persist=False, notify=False))
+            self.assertEqual(self.mon.get_status()["n_missing_hfq_basis"], 1)
 
     def test_evaluate_fires_once_per_day(self):
         self._save([_drawing("d1", name="主升浪支撑")])
         mons = self.mon._load_line_monitors()
-        quotes = {self.SYM: {"last_price": 20.4}}
-        now = datetime(2026, 9, 13, 10, 0, 0)
+        now = datetime(2026, 9, 14, 10, 0, 0)
+        quotes = {self.SYM: _quote(now, 20.4)}
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
             dt, nt = self._patch_notify()
@@ -413,7 +440,7 @@ class LineMonitorEvalTest(unittest.TestCase):
     def test_evaluate_skips_missing_quote(self):
         self._save([_drawing("d1")])
         mons = self.mon._load_line_monitors()
-        now = datetime(2026, 9, 13, 10, 0, 0)
+        now = datetime(2026, 9, 14, 10, 0, 0)
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
             dt, nt = self._patch_notify()
@@ -429,24 +456,23 @@ class LineMonitorEvalTest(unittest.TestCase):
     def test_next_day_fires_again(self):
         self._save([_drawing("d1")])
         mons = self.mon._load_line_monitors()
-        quotes = {self.SYM: {"last_price": 20.4}}
-        day1 = datetime(2026, 9, 13, 10, 0, 0)
-        day2 = datetime(2026, 9, 14, 10, 0, 0)
+        day1 = datetime(2026, 9, 14, 10, 0, 0)
+        day2 = datetime(2026, 9, 15, 10, 0, 0)
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
             dt, nt = self._patch_notify()
             with dt, nt:
                 self.assertEqual(
-                    len(self.mon._evaluate_trendline_monitors(mons, quotes, day1)), 1)
+                    len(self.mon._evaluate_trendline_monitors(mons, {self.SYM: _quote(day1, 20.4)}, day1)), 1)
                 self.assertEqual(
-                    len(self.mon._evaluate_trendline_monitors(mons, quotes, day2)), 1)
+                    len(self.mon._evaluate_trendline_monitors(mons, {self.SYM: _quote(day2, 20.4)}, day2)), 1)
                 notify.flush(5.0)
 
     def test_no_persist_no_notify(self):
         self._save([_drawing("d1")])
         mons = self.mon._load_line_monitors()
-        quotes = {self.SYM: {"last_price": 20.4}}
-        now = datetime(2026, 9, 13, 10, 0, 0)
+        now = datetime(2026, 9, 14, 10, 0, 0)
+        quotes = {self.SYM: _quote(now, 20.4)}
         before = len(trades.list_monitor_alerts(self.uid))
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
@@ -467,19 +493,19 @@ class LineMonitorEvalTest(unittest.TestCase):
             points=[{"t": "d005", "p": 100.0, "off": 0}])])
         mons = self.mon._load_line_monitors()
         self.assertEqual(mons[0]["dir"], "up")
-        now = datetime(2026, 9, 13, 10, 0, 0)
+        now = datetime(2026, 9, 14, 10, 0, 0)
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
             dt, nt = self._patch_notify()
             with dt as d0, nt as n0:
                 self.assertEqual(self.mon._evaluate_trendline_monitors(
-                    mons, {self.SYM: {"last_price": 101.9}}, now), [])
+                    mons, {self.SYM: _quote(now, 101.9)}, now), [])
                 notify.flush(5.0)
             d0.assert_not_called()
             n0.assert_not_called()
             with dt as d, nt as n:
                 fired = self.mon._evaluate_trendline_monitors(
-                    mons, {self.SYM: {"last_price": 102.0}}, now)
+                    mons, {self.SYM: _quote(now, 102.0)}, now)
                 notify.flush(5.0)
             self.assertEqual(len(fired), 1)
             self.assertIn("往上突破", fired[0]["detail"])
@@ -499,8 +525,8 @@ class LineMonitorEvalTest(unittest.TestCase):
             "du", name="压力", dtype="hline", pct=2, direction="up",
             points=[{"t": "d005", "p": 100.0, "off": 0}])], symbol=other)
         mons = self.mon._load_line_monitors()
-        quotes = {self.SYM: {"last_price": 97.0}, other: {"last_price": 103.0}}
-        now = datetime(2026, 9, 13, 10, 0, 0)
+        now = datetime(2026, 9, 14, 10, 0, 0)
+        quotes = {self.SYM: _quote(now, 97.0), other: _quote(now, 103.0)}
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
             dt, nt = self._patch_notify()
@@ -562,8 +588,8 @@ class PollOnceIntegrationTest(unittest.TestCase):
         feed_obj = mock.MagicMock()
         feed_obj.instruments.return_value = {}
         feed_obj.seed_intraday.return_value = {}
-        feed_obj.quotes.return_value = {self.SYM: {"last_price": 2900.0, "volume": 1}}
-        now = datetime(2026, 9, 13, 10, 0, 0)
+        now = datetime(2026, 9, 14, 10, 0, 0)
+        feed_obj.quotes.return_value = {self.SYM: _quote(now, 2900.0)}
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
             with mock.patch("dingtalk.send_markdown") as d, \
@@ -586,6 +612,10 @@ class PollOnceIntegrationTest(unittest.TestCase):
 
 class FeedFallbackTest(unittest.TestCase):
     """RestFeed.quotes: AF 缺失标的 (指数) 回退 fallback_quotes。"""
+
+    def setUp(self):
+        # 快照入缓存时会补全证券名称；这些测试的行情源只返回固定的贵州茅台。
+        self.enterContext(mock.patch("market._lookup_name", return_value="贵州茅台"))
 
     def test_missing_symbol_falls_back(self):
         import pandas as pd

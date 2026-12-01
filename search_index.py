@@ -5,14 +5,17 @@ The index is disposable: callers build a temporary database and publish it with
 """
 from __future__ import annotations
 
-import os
+import heapq
 import json
+import os
 import re
 import sqlite3
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
+from operator import itemgetter
 from pathlib import Path
 
 _connections = threading.local()
@@ -69,17 +72,19 @@ def _connection(path: Path, target: Path):
         return ent[1]
     if ent:
         ent[1].close()
-    con = sqlite3.connect(f"file:{target.as_posix()}?mode=ro", uri=True)
+    con = sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True)
     con.execute("PRAGMA query_only=ON")
     con.execute("PRAGMA cache_size=-4096")
     _connections.entry = (key, con, stamp)
     return con
 
 
-def _tokens(value: str) -> str:
-    value = "".join(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", str(value or "").lower()))
-    # Character tokens work for both Chinese substrings and Latin/code prefixes.
-    return " ".join(dict.fromkeys(value))
+def _tokens(value: str, *, indexing=False):
+    text = unicodedata.normalize("NFKC", str(value or "")).lower()
+    chars = "".join(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", text))
+    terms = list(chars) if indexing or len(chars) < 3 else []
+    terms.extend(chars[i:i + 3] for i in range(len(chars) - 2))
+    return list(dict.fromkeys(terms))
 
 
 def build_index(rows, path: str | Path) -> int:
@@ -91,6 +96,7 @@ def build_index(rows, path: str | Path) -> int:
     try:
         con = sqlite3.connect(tmp)
         con.execute("PRAGMA journal_mode=DELETE")
+        con.execute("PRAGMA user_version=2")
         con.execute("CREATE TABLE securities (symbol TEXT PRIMARY KEY, name TEXT NOT NULL, code TEXT NOT NULL, type TEXT NOT NULL)")
         con.execute("CREATE VIRTUAL TABLE securities_fts USING fts5(symbol, name, code, tokens, content='securities', content_rowid='rowid')")
         clean = []
@@ -103,7 +109,7 @@ def build_index(rows, path: str | Path) -> int:
                 continue
             seen.add(symbol)
             clean.append((symbol, name, code, str(row.get("type") or "stock"),
-                          _tokens(f"{symbol} {name} {code}")))
+                          " ".join(_tokens(f"{symbol} {name} {code}", indexing=True))))
         con.executemany("INSERT INTO securities(symbol,name,code,type) VALUES (?,?,?,?)", [r[:4] for r in clean])
         # contentless rebuild is deterministic and avoids relying on rowid order.
         for rowid, row in enumerate(clean, 1):
@@ -127,30 +133,30 @@ def build_index(rows, path: str | Path) -> int:
             pass
 
 
-def search(path: str | Path, query: str, limit: int | None = None):
-    q = _tokens(query)
-    path = Path(path)
-    target = _resolve(path)
-    if not q or not target:
+def search(path: str | Path, query: str, limit: int | None = None, *, rank=None):
+    raw = unicodedata.normalize("NFKC", str(query or "")).strip().lower()
+    target = _resolve(Path(path))
+    if not raw or not target:
         return []
-    con = _connection(path, target)
-    raw_query = str(query).strip().lower()
-    suffix = " LIMIT ?" if limit else ""
-    exact = con.execute("SELECT symbol,name,code,type FROM securities WHERE lower(symbol)=? OR lower(name)=? OR lower(code)=?" + suffix,
-                        (raw_query, raw_query, raw_query, limit) if limit else (raw_query, raw_query, raw_query)).fetchall()
-    # Exact symbols, names and codes are unambiguous and must not pay for a broad FTS query.
-    if exact:
-        return [{"symbol": r[0], "name": r[1], "code": r[2], "type": r[3]} for r in exact]
-    prefix = con.execute("SELECT symbol,name,code,type FROM securities WHERE lower(name) LIKE ? OR lower(code) LIKE ? OR lower(symbol) LIKE ?" + suffix,
-                         (raw_query + "%", raw_query + "%", raw_query + "%", limit) if limit else (raw_query + "%", raw_query + "%", raw_query + "%")).fetchall()
-    # AND on character tokens narrows candidates while Python keeps ranking exact.
-    match = " AND ".join(q.split())
-    rows = con.execute("SELECT s.symbol,s.name,s.code,s.type FROM securities_fts f JOIN securities s ON s.rowid=f.rowid WHERE securities_fts MATCH ?" + suffix,
-                       (match, limit) if limit else (match,)).fetchall()
-    merged = []
-    seen = set()
-    for row in exact + prefix + rows:
-        if row[0] not in seen:
-            seen.add(row[0])
-            merged.append(row)
-    return [{"symbol": r[0], "name": r[1], "code": r[2], "type": r[3]} for r in merged]
+    con = _connection(Path(path), target)
+    tokens = _tokens(raw)
+    if tokens and con.execute("PRAGMA user_version").fetchone()[0] >= 2:
+        candidates = con.execute(
+            "SELECT s.symbol,s.name,s.code,s.type FROM securities_fts f "
+            "JOIN securities s ON s.rowid=f.rowid WHERE securities_fts MATCH ? ORDER BY s.rowid",
+            (" AND ".join('"' + token + '"' for token in tokens[:32]),),
+        )
+    else:
+        # 老索引尚未做全角归一。下次发布前保留和内存目录相同的匹配语义。
+        candidates = con.execute("SELECT symbol,name,code,type FROM securities ORDER BY rowid")
+
+    def matches():
+        for symbol, name, code, kind in candidates:
+            fields = [unicodedata.normalize("NFKC", field).lower() for field in (symbol, name, code)]
+            if any(raw in field for field in fields):
+                row = {"symbol": symbol, "name": name, "code": code, "type": kind}
+                yield (rank(row) if rank else raw not in fields), row
+
+    order = itemgetter(0)
+    hits = sorted(matches(), key=order) if limit is None else heapq.nsmallest(limit, matches(), key=order)
+    return [row for _, row in hits]

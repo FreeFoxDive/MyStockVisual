@@ -12,7 +12,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -58,7 +58,7 @@ def get_af():
         with _af_lock:
             if _af is None:
                 from alphafeed import AlphaFeed
-                _af = AlphaFeed(api_key=AF_API_KEY, timeout=AF_TIMEOUT_SEC)
+                _af = AlphaFeed(api_key=AF_API_KEY, timeout=AF_TIMEOUT_SEC, max_retries=0)
     return _af
 
 
@@ -743,7 +743,8 @@ kline_cache_long = TTLCache(ttl_seconds=300, max_entries=_KLINE_MEM_MAX)
 # Shared across page connections; 60/min package, reserve 1/5 for other work.
 from live_budget import PacedBudget
 QUOTE_RATE_PER_MIN = 48
-_quote_budget = PacedBudget(QUOTE_RATE_PER_MIN)
+_quote_budget = PacedBudget(QUOTE_RATE_PER_MIN, shared=af_limits.shared_endpoint_budget(
+    "quotes_symbol", allocation="web", rate=QUOTE_RATE_PER_MIN))
 # 麦蕊快照回退预算: AF 未配置/故障时兜底路径也要限速, 否则 1.25s 轮询会把
 # 免费/低套餐额度 (甚至 500/day) 在几分钟内打光, 只剩被动的 429 退避。
 # 计数粒度 = 麦蕊 HTTP 调用次数 (指数/ETF 单只 1 次, 股票批量 20 只 1 次)。
@@ -752,7 +753,8 @@ _mr_quote_budget = PacedBudget(MR_QUOTE_RATE_PER_MIN)
 # 日内走势接口 (分时取数) 预算: 60/min 按 90% 折算 = 54/min, 与「分钟K批量 30/min」
 # 互相独立。按 af_limits 折算而不是吃满额度, 留 10% 给网页/监控链路; 桶空时本次
 # 直接走原接口 (分钟K批量), 不熔断。
-_intraday_budget = PacedBudget(af_limits.bucket_rate("intraday_symbol"))
+_intraday_budget = PacedBudget(af_limits.bucket_rate("intraday_symbol"),
+                              shared=af_limits.shared_endpoint_budget("intraday_symbol"))
 _quote_fetch_lock = threading.Lock()
 _quote_fetch_condition = threading.Condition()
 _quote_fetch_inflight = False
@@ -1187,12 +1189,13 @@ def _fetch_intraday_kline(symbol, period, count, adjust="forward"):
                 df = None
             if df is not None and len(df) > 0:
                 out = _normalize(df, prefer_time=True)
-                if out is not None:
+                if out is not None and kline_source._minute_fresh(
+                        out, symbol=symbol, period=period, intraday=True):
                     return out
                 # 开盘头几分钟只有 1~4 根: _normalize 的「>=5 根」门槛会判无数据,
                 # 而日内走势接口不带前一日尾巴, 永远凑不够。交给原接口 —— 它带回
                 # 前一日的尾部能过门槛, 路由再截当日, 于是 09:31 也能画出一根 bar。
-                log.info(f"日内走势当日仅 {len(df)} 根 (太少), 回退分钟K批量")
+                log.info("日内走势数据不足或已滞后，回退分钟K批量 %s %s", symbol, period)
             else:
                 log.info(f"日内走势无当日数据 {symbol} {period}, 回退分钟K批量")
         else:
@@ -1205,6 +1208,12 @@ def _fetch_intraday_kline(symbol, period, count, adjust="forward"):
             f"{'本市场当日无日内走势权限' if denied else '上游答复但该标的无数据'}"
             f" (symbol={symbol} {period})")
     return None
+
+
+def _take_af_minute_kline_token():
+    budget = af_limits.shared_endpoint_budget("kline_minute_batch")
+    if not budget.try_acquire(lock_wait_s=FOREGROUND_LOCK_WAIT_S):
+        raise kline_source.SourceBusy("分钟K共享额度暂不可用")
 
 
 def _fetch_af_minute(symbol, period, count, adjust="forward"):
@@ -1220,6 +1229,7 @@ def _fetch_af_minute(symbol, period, count, adjust="forward"):
             if not _hkus_kline_bucket.try_acquire():
                 log.warning(f"港美股K线限频跳过 {symbol} {period}")
                 return None, False
+    _take_af_minute_kline_token()
     try:
         af = get_af()
         dfs = af.klines.batch(
@@ -1255,13 +1265,16 @@ def fetch_af_history(symbol, period, count, adjust, end_time):
     """按历史游标取已结束的 K 线，保留明确的空响应和不足五根的末页。"""
     if _symbol_market(symbol) in ("hk", "us") and not _hkus_kline_bucket.try_acquire():
         raise kline_source.SourceBusy("港美股 K 线额度暂不可用")
-    _take_af_daily_kline_token(symbol)
+    if period in MINUTE_PERIODS:
+        _take_af_minute_kline_token()
+    else:
+        _take_af_daily_kline_token(symbol)
     frames = get_af().klines.batch([symbol], period=period, count=count,
                                    adjust=_af_adjust(adjust), end_time=end_time, to_dataframe=True)
     frame = frames.get(symbol) if frames is not None else None
     if frame is None or frame.empty:
         return frame
-    out = _normalize(frame, min_bars=1)
+    out = _normalize(frame, prefer_time=period in MINUTE_PERIODS, min_bars=1)
     if out is None:
         raise ValueError("历史行情格式无效")
     return out[~out.index.duplicated(keep="last")].sort_index()
@@ -1276,8 +1289,7 @@ def _fetch_af_kline(symbol, period, count, adjust="forward"):
     日K与因子库构建共用「日K批量 60/min」额度: 构建吃掉 90% 后取不到令牌就
     按本地忙处理，由 kline_source 走下一数据源，而不是打出 429。
     """
-    if period == "1d":
-        _take_af_daily_kline_token(symbol)
+    _take_af_daily_kline_token(symbol)
     adj = _af_adjust(adjust)
     try:
         af = get_af()
@@ -1437,6 +1449,9 @@ def _serve_chart_store(symbol, period, count, adj, timing, quote_fresh, append_t
         return None
     capacity = int(daily.attrs.get("chart_capacity") or 0)
     truncated = capacity > 0 and len(daily) >= capacity
+    daily = _normalize(daily)
+    if daily is None:
+        return None
     if period == "1d" and truncated and len(daily) < count:
         return None
     try:
@@ -1547,14 +1562,10 @@ def fetch_kline_ex(symbol, period, count, adjust="forward", timing=None,
         else:
             # 分钟线优先 trade_time: JSON 常同时带 trade_date(日) 与 trade_time,
             # 若先按 date 建索引, 同日多根重复 → RSI get_loc 返回 slice
-            if "trade_time" in df.columns:
-                df["trade_time"] = pd.to_datetime(df["trade_time"])
-                df = df.set_index("trade_time")
-            elif "trade_date" in df.columns:
-                df["trade_date"] = pd.to_datetime(df["trade_date"])
-                df = df.set_index("trade_date")
-            df = df.sort_index()
-            return df, cached.get("name", symbol), cached.get("source")
+            df = _normalize(df, prefer_time=period in MINUTE_PERIODS)
+            if df is not None and (period not in MINUTE_PERIODS or
+                                   kline_source._minute_fresh(df, symbol=symbol, period=period)):
+                return df, cached.get("name", symbol), cached.get("source")
 
     if timing is not None:
         timing["disk"] = "miss"
@@ -2062,7 +2073,7 @@ def fetch_display_quotes(symbols, *, live_info=True, **kwargs):
 
 
 def _normalize(df, prefer_time=False, *, preserve_ohlc=False, min_bars=5):
-    """标准化 K 线 DataFrame: 设置日期索引，确保 OHLCV 列存在"""
+    """Normalize timestamps and keep a single, complete OHLC bar at each timestamp."""
     if df is None or len(df) < min_bars:
         return None
     # 选择正确的日期列 (分钟线优先用 trade_time，避免同日 bar 索引重复)
@@ -2075,16 +2086,26 @@ def _normalize(df, prefer_time=False, *, preserve_ohlc=False, min_bars=5):
         if col in df.columns:
             date_col = col
             break
-    if date_col:
-        df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
-        df = df.dropna(subset=[date_col]).set_index(date_col).sort_index()
-
-    for c in ["open", "high", "low", "close", "volume", "amount"]:
-        if c not in df.columns:
-            df[c] = 0.0
-        df[c] = pd.to_numeric(df[c], errors="coerce")
+    prices = ["open", "high", "low", "close"]
+    if not preserve_ohlc and not set(prices).issubset(df.columns):
+        return None
+    df = df.copy()
+    stamps = df.pop(date_col) if date_col else df.index
+    if pd.api.types.is_numeric_dtype(stamps.dtype):
+        return None
+    df.index = pd.DatetimeIndex(pd.to_datetime(stamps, errors="coerce"), name=date_col or df.index.name)
+    df = df.loc[~df.index.isna()].sort_index(kind="stable")
+    for c in [*prices, "volume", "amount"]:
+        if c in df:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+        else:
+            df[c] = np.nan if c in prices else 0.0
     if not preserve_ohlc:
-        df = df.dropna(subset=["close"])
+        valid = (np.isfinite(df[prices]).all(axis=1)
+                 & (df["high"] >= df[["open", "close", "low"]].max(axis=1))
+                 & (df["low"] <= df[["open", "close"]].min(axis=1)))
+        df = df.loc[valid]
+    df = df.loc[~df.index.duplicated(keep="last")]
     return df if len(df) >= min_bars else None
 
 
@@ -2092,7 +2113,7 @@ def _normalize(df, prefer_time=False, *, preserve_ohlc=False, min_bars=5):
 # AF depth 限额 30/min (实测 429: "Rate limit exceeded (30/min)");
 # 取 4/5 = 24/min，滚动窗口无突发限速，给其它调用留余量。
 AF_DEPTH_LIMIT_PER_MIN = float(os.environ.get("AF_DEPTH_RATE_PER_MIN", "30") or "30")
-DEPTH_RATE_PER_MIN = max(1.0, AF_DEPTH_LIMIT_PER_MIN * 4.0 / 5.0)
+DEPTH_RATE_PER_MIN = max(1.0, min(30.0, AF_DEPTH_LIMIT_PER_MIN) * 4.0 / 5.0)
 _depth_cache = TTLCache(ttl_seconds=60.0 / DEPTH_RATE_PER_MIN)
 _depth_fetch_lock = threading.Lock()
 _depth_bucket = None
@@ -2348,7 +2369,8 @@ def _depth_token_bucket():
     if _depth_bucket is None:
         with _depth_bucket_lock:
             if _depth_bucket is None:
-                _depth_bucket = PacedBudget(int(DEPTH_RATE_PER_MIN))
+                _depth_bucket = PacedBudget(int(DEPTH_RATE_PER_MIN), shared=af_limits.shared_endpoint_budget(
+                    "depth_symbol", allocation="web", rate=int(DEPTH_RATE_PER_MIN)))
     return _depth_bucket
 
 
@@ -2601,6 +2623,8 @@ def _fetch_universe_rows(universe, market_tag, default_type):
     global _hkus_universe_perm_denied
     if _hkus_universe_perm_denied:
         return []  # 套餐无 universe 权限 (403 永久性), 本进程内不再尝试
+    if not af_limits.shared_endpoint_budget("quotes_universe").try_acquire():
+        return []
     af = get_af()
     try:
         df = af.quotes.get(universes=[universe], to_dataframe=True)
@@ -2644,7 +2668,6 @@ def _load_universe(attr, nonblocking=False):
 
 
 SEARCH_MAX_RESULTS = 50           # 下拉返回上限 (前端一屏约 18 条, 可滚动)
-SEARCH_CANDIDATES = 500           # FTS 候选上限: 短词否则会把几千行拉进 Python 打分
 SEARCH_INDEX_FILE = SCRIPT_DIR / ".cache" / "search_catalog.sqlite3"
 
 
@@ -2788,11 +2811,18 @@ def _search_stocks(query):
     排序为 股票(含港/美) > ETF > 指数, 组内按匹配分, 同分 A股 > 港 > 美。
     """
     keys = _search_query_keys(query)
-    indexed = search_index.search(SEARCH_INDEX_FILE, query, limit=SEARCH_CANDIDATES)
-    # 前缀式输入 (sz000070) 借归一键再查一次: FTS 把 '.' 当普通字符拆开分词,
-    # 只有按完整 symbol 的精确/前缀查询才稳。
-    if not indexed and keys[0] != str(query or "").strip().lower():
-        indexed = search_index.search(SEARCH_INDEX_FILE, keys[0], limit=SEARCH_CANDIDATES)
+
+    def rank(row):
+        fields = [_search_norm(row[field]) for field in ("name", "code", "symbol")]
+        score = max(_search_score(*fields, key) for key in keys)
+        return (_SEARCH_TYPE_RANK.get(row.get("type"), 0), -score,
+                _SEARCH_MARKET_RANK.get(_symbol_market(row["symbol"]), 0), row["symbol"])
+
+    indexed_by_symbol = {}
+    for key in keys:
+        for row in search_index.search(SEARCH_INDEX_FILE, key, limit=SEARCH_MAX_RESULTS, rank=rank):
+            indexed_by_symbol.setdefault(row["symbol"], row)
+    indexed = list(indexed_by_symbol.values())
     stocks = indexed if indexed else _load_stock_list(nonblocking=True)
     universe = [{"symbol": s["symbol"], "name": s["name"], "code": s["code"],
                  "type": s.get("type") if indexed and s.get("type") else
@@ -2808,19 +2838,15 @@ def _search_stocks(query):
     universe.extend(hk_rows)
     universe.extend(us_rows)
 
-    results = []
-    for s in universe:
-        name = _search_norm(s.get("name"))
-        code = _search_norm(s.get("code"))
-        symbol = _search_norm(s.get("symbol"))
-        score = max((_search_score(name, code, symbol, q) for q in keys), default=0)
-        if score > 0:
-            results.append({**s, "score": score})
-    results.sort(key=lambda x: (_SEARCH_TYPE_RANK.get(x.get("type"), 0),
-                                -x["score"],
-                                _SEARCH_MARKET_RANK.get(_symbol_market(x["symbol"]), 0)))
+    scored = []
+    for row in universe:
+        key = rank(row)
+        if key[1] < 0:
+            scored.append((key, row))
+    scored.sort(key=lambda item: item[0])
+    results = [row for _, row in scored[:SEARCH_MAX_RESULTS]]
     return [{"symbol": r["symbol"], "name": r["name"], "code": r["code"], "type": r.get("type", "stock")}
-            for r in results[:SEARCH_MAX_RESULTS]]
+            for r in results]
 
 
 # ── JSON 编码 ──
@@ -3464,17 +3490,63 @@ def _write_daily_none_cache(symbol, count, df):
         pass
 
 
-def _wait_daily_kline_token():
-    """盯市必须等到日K批量令牌, 取不到不能跳过 (否则整段曲线缺价)。"""
+MTM_QUOTE_WAIT_SEC = 2.0
+_mtm_upstream_slots = threading.BoundedSemaphore(2)
+
+
+def _mtm_read_before(deadline, fn, *args, **kwargs):
+    """Bound each provider call by the same request deadline and cap detached work."""
+    if time.monotonic() >= deadline or not _mtm_upstream_slots.acquire(blocking=False):
+        raise TimeoutError("盯市行情繁忙或等待已截止")
+    result = Future()
+
+    def read():
+        try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("盯市行情等待已截止")
+            result.set_result(fn(*args, **kwargs))
+        except Exception as exc:
+            result.set_exception(exc)
+        finally:
+            _mtm_upstream_slots.release()
+
+    try:
+        threading.Thread(target=read, daemon=True, name="mtm-price").start()
+    except BaseException:
+        _mtm_upstream_slots.release()
+        raise
+    return result.result(timeout=max(0.0, deadline - time.monotonic()))
+
+
+def _wait_daily_kline_token(deadline):
+    """Multiple batches share one request deadline, including SQLite lock waits."""
     import factors
     bucket = factors.daily_kline_bucket()
-    while not bucket.try_acquire():
+    while (remaining := deadline - time.monotonic()) > 0:
+        if bucket.try_acquire(lock_wait_s=min(remaining, FOREGROUND_LOCK_WAIT_S)):
+            return True
         rate = getattr(bucket, "rate", None)
         wait = 1.0 / rate if isinstance(rate, (int, float)) and rate > 0 else 1.0
-        time.sleep(min(wait, 5.0))
+        time.sleep(max(0.0, min(wait, deadline - time.monotonic())))
+    return False
 
 
-def get_daily_bars_many(symbol_dates):
+def _mtm_daily_batch(chunk, count, deadline):
+    if not _wait_daily_kline_token(deadline):
+        raise TimeoutError("盯市日K额度等待已截止")
+    symbols = [symbol for _, symbol, _ in chunk]
+    frames = get_af().klines.batch(symbols, period="1d", count=count,
+                                  adjust=_af_adjust("none"), to_dataframe=True) or {}
+    result = {}
+    for own_count, symbol, _ in chunk:
+        df = _normalize(frames.get(symbol), prefer_time=False)
+        if df is not None:
+            _write_daily_none_cache(symbol, own_count, df)
+            result[symbol] = df
+    return result
+
+
+def get_daily_bars_many(symbol_dates, *, deadline=None):
     """一次取多标的未复权日K。``symbol_dates`` 为 ``{symbol: [YYYY-MM-DD, ...]}``。
 
     返回 ``{symbol: {date: bar 或 None}}``。历史日K按最多 100 只一批走
@@ -3483,6 +3555,8 @@ def get_daily_bars_many(symbol_dates):
     """
     from datetime import date as _date
 
+    if deadline is None:
+        deadline = time.monotonic() + MTM_QUOTE_WAIT_SEC
     wanted = {}
     for raw_symbol, raw_dates in (symbol_dates or {}).items():
         symbol = normalize_symbol(raw_symbol)
@@ -3510,7 +3584,8 @@ def get_daily_bars_many(symbol_dates):
     quotes = {}
     if need_today and market_hours.is_trading_day(today.strftime("%Y-%m-%d")):
         try:
-            quotes = fetch_quotes(need_today, fresh=True, wait_for_lock=5.0, for_trade=True)
+            quotes = _mtm_read_before(deadline, fetch_quotes, need_today, fresh=True,
+                                      wait_for_lock=max(0.0, deadline - time.monotonic()), for_trade=True)
         except Exception as exc:
             log.warning("盯市当日快照失败 n=%s: %s", len(need_today), type(exc).__name__)
     for symbol in need_today:
@@ -3543,27 +3618,28 @@ def get_daily_bars_many(symbol_dates):
         symbols = [item[1] for item in chunk]
         frames = {}
         try:
-            _wait_daily_kline_token()
-            frames = get_af().klines.batch(
-                symbols, period="1d", count=count,
-                adjust=_af_adjust("none"), to_dataframe=True,
-            ) or {}
+            frames = _mtm_read_before(deadline, _mtm_daily_batch, chunk, count, deadline) or {}
+        except TimeoutError:
+            log.warning("盯市日K额度或上游等待结束，保留已取得的价格")
+            break
         except Exception as exc:
             log.warning("批量日K失败 n=%s: %s", len(symbols), type(exc).__name__)
         for own_count, symbol, missing in chunk:
-            df = _normalize(frames.get(symbol), prefer_time=False)
+            df = frames.get(symbol)
             if df is None:
                 fallback.append((symbol, missing))
                 continue
             for iso, bar in _index_daily_bars(df, set(missing)).items():
                 if out[symbol].get(iso) is None:
                     out[symbol][iso] = bar
-            _write_daily_none_cache(symbol, own_count, df)
 
     # 批量没拿到的 (源故障/无权限/数据不足) 退回单只数据源链, 与旧路径一致
     for symbol, missing in fallback:
+        if time.monotonic() >= deadline:
+            break
         try:
-            single = get_daily_bars(symbol, [day.isoformat() for day in missing if day != today])
+            single = _mtm_read_before(deadline, get_daily_bars, symbol,
+                                      [day.isoformat() for day in missing if day != today])
         except Exception as exc:
             log.warning("单只日K回退失败 %s: %s", symbol, type(exc).__name__)
             continue

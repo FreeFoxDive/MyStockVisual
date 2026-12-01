@@ -14,7 +14,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -24,6 +24,10 @@ if str(_VISUAL_DIR) not in sys.path:
 
 import trades  # noqa: E402
 import notify  # noqa: E402
+
+
+def _quote(now, price, **fields):
+    return {"last_price": price, "volume": 1, "timestamp": now.replace(tzinfo=timezone(timedelta(hours=8))).timestamp(), **fields}
 
 
 def _csrf(client):
@@ -166,13 +170,13 @@ class MonitorEvalTest(unittest.TestCase):
     def test_and_combination(self):
         rule = [{"metric": "price", "op": ">=", "value": 100},
                 {"metric": "change_pct", "op": "<=", "value": -2}]
-        now = datetime(2026, 9, 13, 10, 0, 0)
+        now = datetime(2026, 9, 14, 10, 0, 0)
         dt, nt = self._patch_notify()
         with dt as d, nt as n:
             hit = self.monitor._evaluate_price_alerts(
-                [self._alert(rule)], {self.SYM: {"last_price": 101.0, "change_pct": -3.0}}, now)
+                [self._alert(rule)], {self.SYM: _quote(now, 101.0, change_pct=-3.0)}, now)
             miss = self.monitor._evaluate_price_alerts(
-                [self._alert(rule)], {self.SYM: {"last_price": 101.0, "change_pct": -1.0}}, now)
+                [self._alert(rule)], {self.SYM: _quote(now, 101.0, change_pct=-1.0)}, now)
             notify.flush(5.0)
         self.assertEqual(len(hit), 1)
         self.assertEqual(hit[0]["price"], 101.0)
@@ -183,7 +187,7 @@ class MonitorEvalTest(unittest.TestCase):
 
     def test_missing_quote_skipped(self):
         rule = [{"metric": "price", "op": ">=", "value": 1}]
-        now = datetime(2026, 9, 13, 10, 0, 0)
+        now = datetime(2026, 9, 14, 10, 0, 0)
         dt, nt = self._patch_notify()
         with dt as d, nt as n:
             self.assertEqual(self.monitor._evaluate_price_alerts([self._alert(rule)], {}, now), [])
@@ -195,10 +199,26 @@ class MonitorEvalTest(unittest.TestCase):
         d.assert_not_called()
         n.assert_not_called()
 
+    def test_only_current_trades_consume_alert_cooldown(self):
+        now = datetime(2026, 9, 14, 9, 40)
+        rule = [{"metric": "price", "op": ">=", "value": 10}]
+        alert = self._alert(rule)
+        for wall, quote in [
+            (now, _quote(now - timedelta(days=1), 12)),
+            (now, _quote(now + timedelta(seconds=1), 12)),
+            (now, _quote(now, 12, volume=0)),
+            (now, {"last_price": 12, "volume": 1}),
+            (now.replace(hour=12), _quote(now.replace(hour=12), 12)),
+        ]:
+            self.assertFalse(self.monitor._evaluate_price_alerts([alert], {self.SYM: quote}, wall, notify=False))
+        saved = next(a for a in trades.list_price_alerts(self.uid) if a["id"] == alert["id"])
+        self.assertIsNone(saved["last_fired_at"])
+        self.assertTrue(self.monitor._evaluate_price_alerts([alert], {self.SYM: _quote(now, 12)}, now, notify=False))
+
     def test_cooldown_30min(self):
         rule = [{"metric": "price", "op": ">=", "value": 1}]
-        now = datetime(2026, 9, 13, 10, 0, 0)
-        quotes = {self.SYM: {"last_price": 10.0}}
+        now = datetime(2026, 9, 14, 10, 0, 0)
+        quotes = {self.SYM: _quote(now, 10.0)}
         dt, nt = self._patch_notify()
         with dt, nt:
             inside = self._alert(rule, last_fired_at=(now - timedelta(seconds=1799)).isoformat())
@@ -209,11 +229,11 @@ class MonitorEvalTest(unittest.TestCase):
 
     def test_persist_marks_fired_and_records_alert(self):
         rule = [{"metric": "price", "op": ">=", "value": 1}]
-        now = datetime(2026, 9, 13, 10, 0, 0)
+        now = datetime(2026, 9, 14, 10, 0, 0)
         a = self._alert(rule, note="备注")
         dt, nt = self._patch_notify()
         with dt, nt:
-            fired = self.monitor._evaluate_price_alerts([a], {self.SYM: {"last_price": 12.5}}, now)
+            fired = self.monitor._evaluate_price_alerts([a], {self.SYM: _quote(now, 12.5)}, now)
             notify.flush(5.0)
         self.assertEqual(len(fired), 1)
         row = next(r for r in trades.list_price_alerts(self.uid) if r["id"] == a["id"])
@@ -226,13 +246,13 @@ class MonitorEvalTest(unittest.TestCase):
 
     def test_no_persist_no_notify(self):
         rule = [{"metric": "price", "op": ">=", "value": 1}]
-        now = datetime(2026, 9, 13, 10, 0, 0)
+        now = datetime(2026, 9, 14, 10, 0, 0)
         a = self._alert(rule)
         before = len(trades.list_monitor_alerts(self.uid))
         dt, nt = self._patch_notify()
         with dt as d, nt as n:
             fired = self.monitor._evaluate_price_alerts(
-                [a], {self.SYM: {"last_price": 12.5}}, now, persist=False, notify=False)
+                [a], {self.SYM: _quote(now, 12.5)}, now, persist=False, notify=False)
             notify.flush(5.0)
         self.assertEqual(len(fired), 1)
         self.assertEqual(len(trades.list_monitor_alerts(self.uid)), before)

@@ -14,9 +14,11 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import threading
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -353,17 +355,45 @@ def _load_gen(gen_dir: Path, mmap_mode: str | None) -> ChartStore:
     return ChartStore(str(gen_dir), symbols, dates, arrays, manifest, index)
 
 
-def _close_store(store: ChartStore | None) -> None:
-    """关掉 mmap，否则 Windows 上删不掉上一世代目录。"""
-    if store is None:
-        return
-    for values in list(store.arrays.values()) + [store.dates]:
-        mapped = getattr(values, "_mmap", None)
-        if mapped is not None:
-            try:
-                mapped.close()
-            except Exception:
-                pass
+def _leased_gen(gen_dir):
+    # A SQLite read transaction is a shared OS lock on both Windows and Linux.
+    # Keep it until the last Python owner (including a suspended factor iterator) exits.
+    conn = sqlite3.connect(gen_dir / ".readers.sqlite", timeout=1, check_same_thread=False)
+    try:
+        conn.execute("BEGIN")
+        conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        pointer = _read_pointer()
+        if (gen_dir / ".retired").exists() or not pointer or pointer["gen"] != gen_dir.name:
+            raise FileNotFoundError("图表日K世代在读取期间已换代")
+        store = _load_gen(gen_dir, "r")
+    except BaseException:
+        conn.close()
+        raise
+    arrays = [store.dates, *store.arrays.values()]
+    handles = [arr._mmap for arr in arrays]
+    remaining = len(arrays)
+    release_lock = threading.Lock()
+
+    def release_array():
+        nonlocal remaining
+        with release_lock:
+            remaining -= 1
+            if remaining == 0:
+                _finish_read(gen_dir, conn, handles)
+
+    # NumPy views also retain their base array. A caller may keep such a view
+    # beyond the ChartStore object itself.
+    for array in arrays:
+        weakref.finalize(array, release_array)
+    return store
+
+
+def _finish_read(gen_dir, conn, maps):
+    for mapped in maps:
+        mapped.close()
+    conn.close()
+    if (gen_dir / ".retired").is_file():
+        _drop_path(str(gen_dir), None)
 
 
 def _release_reader() -> str | None:
@@ -373,62 +403,61 @@ def _release_reader() -> str | None:
         old = _reader
         _reader = None
         _reader_gen = None
-    path = old.path if old is not None else None
-    _close_store(old)
-    del old
-    import gc
-    gc.collect()
-    return path
+    return old.path if old is not None else None
 
 
 def _drop_path(path: str | None, keep: str | None) -> None:
     if not path or (keep and Path(path).name == keep):
         return
-    shutil.rmtree(path, ignore_errors=True)
+    gen_dir = Path(path)
+    try:
+        (gen_dir / ".retired").touch()
+        # Publication already switched the pointer. New requests will open its successor.
+        # Keep patch files as well as the mappings while a reader in any process holds it.
+        from contextlib import closing
+        with closing(sqlite3.connect(gen_dir / ".readers.sqlite", timeout=0)) as conn:
+            conn.execute("BEGIN EXCLUSIVE")
+        shutil.rmtree(gen_dir, ignore_errors=True)
+    except (OSError, sqlite3.Error):
+        pass
 
 
 def open_store() -> ChartStore | None:
     """进程内单例。``current.json`` 的 gen 变了才重新映射。"""
     global _reader, _reader_gen
-    pointer = _read_pointer()
-    gen = str(pointer["gen"]) if pointer else None
     with _reader_lock:
-        if gen == _reader_gen:
-            return _reader
         old = _reader
-        _reader = None
-        _reader_gen = None
-    old_path = old.path if old is not None else None
-    _close_store(old)
-    del old
-    store = None
-    if gen:
-        gen_dir = ROOT / gen
-        try:
-            store = _load_gen(gen_dir, "r")
-        except (OSError, ValueError) as exc:
-            log.warning("图表日K仓打开失败 %s: %s", gen, exc)
-            store = None
-            gen = None
-    with _reader_lock:
+        for attempt in range(2):
+            pointer = _read_pointer()
+            gen = str(pointer["gen"]) if pointer else None
+            if gen == _reader_gen:
+                return _reader
+            if not gen:
+                return None
+            try:
+                store = _leased_gen(ROOT / gen)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                if attempt == 0 and _read_pointer() != pointer:
+                    continue
+                log.warning("图表日K仓打开失败 %s: %s", gen, exc)
+                return None
+            if _read_pointer() == pointer:
+                break
+        else:
+            return None
         _reader = store
         _reader_gen = gen
-    _drop_path(old_path, gen)
+    if old and gen:
+        _drop_path(old.path, gen)
     return store
 
 
 def final_closes(day: str) -> dict:
     """Read the last two rows of a published end-of-day generation."""
-    pointer = _read_pointer()
-    if not pointer or pointer.get("as_of") != day:
+    store = open_store()
+    if not store or store.manifest.get("as_of") != day:
         return {}
-    path = ROOT / pointer["gen"]
-    try:
-        symbols = np.load(path / "symbols.npy", allow_pickle=False)
-        dates = np.load(path / "dates.npy", mmap_mode="r", allow_pickle=False)
-        closes = np.load(path / "close.npy", mmap_mode="r", allow_pickle=False)
-    except (OSError, ValueError):
-        return {}
+    symbols, dates, closes = store.symbols, store.dates, store.arrays["close"]
     if len(dates) < 2:
         return {}
     target = (pd.Timestamp(day) - pd.Timestamp("1970-01-01")).days
@@ -758,9 +787,14 @@ def _publish_pointer(gen: str, manifest: dict) -> None:
     with _reader_lock:
         held = _reader_gen
     if held and held != gen:
-        _drop_path(_release_reader(), gen)
+        open_store()
     previous_path = str(ROOT / previous["gen"]) if previous and previous.get("gen") else None
     _drop_path(previous_path, gen)
+    # A reader process that was killed could not remove its retired generation.
+    # Its OS lock has been released; only revisit generations explicitly retired.
+    for marker in ROOT.glob("*/.retired"):
+        if str(marker.parent) != previous_path:
+            _drop_path(str(marker.parent), gen)
 
 
 def publish_frames(frames: dict[str, pd.DataFrame], *, count: int, as_of: str,
@@ -860,6 +894,8 @@ def factor_batches(symbols: list[str], count: int, required_as_of: str, progress
     as_of = str(store.manifest.get("as_of") or "")
     if as_of < str(required_as_of):
         return None
+    cutoff = pd.Timestamp(required_as_of)
+    capacity = int(store.manifest["count"])
 
     def _iter():
         chunks = [symbols[i:i + batch_size] for i in range(0, len(symbols), batch_size)] or [[]]
@@ -870,7 +906,11 @@ def factor_batches(symbols: list[str], count: int, required_as_of: str, progress
                 frame = store.frame(symbol)
                 if frame is None:
                     continue
-                batch[symbol] = frame.tail(count)
+                window = frame.loc[:cutoff]
+                if window.empty or (len(window) < count and len(window) < len(frame) and len(frame) >= capacity):
+                    # Older bars may have rolled out of a full generation.
+                    continue
+                batch[symbol] = window.tail(count)
             if progress_cb:
                 try:
                     progress_cb(done, total)

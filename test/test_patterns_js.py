@@ -17,8 +17,6 @@ PATTERNS_JS = os.path.join(VISUAL_DIR, "static", "js", "patterns.js").replace("\
 
 def run_expr(expr: str) -> dict:
     require_node()
-    if not (os.path.isfile(PATTERNS_JS) or os.path.isfile(PATTERNS_JS.replace("/", os.sep))):
-        raise unittest.SkipTest("patterns.js missing")
     script = f"""
 const PS = require({json.dumps(PATTERNS_JS)});
 process.stdout.write(JSON.stringify({expr}));

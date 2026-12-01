@@ -63,12 +63,14 @@ const el = (id) => (els[id] || (els[id] = {
   getBoundingClientRect: () => ({ left: 10, top: 10, bottom: 50, right: 130, width: 120, height: 40 }),
 }));
 const els = {};
+const drawingWrites = new Map();
+const drawingDrafts = new Map();
 globalThis.document = {
   getElementById: (id) => el(id),
   querySelectorAll: () => [],
 };
 globalThis.confirm = () => true;
-globalThis.fetch = async () => ({ ok: fetchOk, json: async () => ({ drawings: reloaded }) });
+globalThis.fetch = async () => ({ ok: fetchOk, json: async () => ({ user_id: 8, drawings: reloaded }) });
 let fetchOk = true, reloaded = [];
 const Drawings = {
   normalize: (d) => d,

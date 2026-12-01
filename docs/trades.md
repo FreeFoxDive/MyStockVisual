@@ -24,7 +24,7 @@
 | `password_hash` | TEXT | NOT NULL | PBKDF2-SHA256 哈希（hex） |
 | `salt` | TEXT | NOT NULL | 随机盐（hex，16 字节） |
 | `is_admin` | INTEGER | NOT NULL DEFAULT 0 | 是否管理员（仅单一管理员为 1） |
-| `monitor_enabled` | INTEGER | NOT NULL DEFAULT 0 | 是否授权持仓监控（管理员恒开，不看此字段） |
+| `monitor_enabled` | INTEGER | NOT NULL DEFAULT 0 | 是否参与持仓监控（管理员恒开，不看此字段） |
 | `created_at` | TEXT | NOT NULL | 创建时间 ISO8601 |
 
 ### 表 `sessions` — 会话令牌
@@ -180,8 +180,8 @@
 - **关闭公开注册**：不存在自助注册接口，新用户只能由管理员添加。
 - **首个管理员引导**：服务启动时读取环境变量 `ADMIN_USERNAME` / `ADMIN_PASSWORD`，若库里没有任何管理员（`is_admin=1`）则自动创建；已有同名管理员则同步口令（`.env` 为权威来源，改 `.env` 后重启即生效，旧口令及会话立即失效）。
 - **仅单一管理员**：引导出的账号是唯一管理员；管理员通过 `POST /api/admin/users` 添加的用户一律为普通用户，无「设为管理员」入口。
-- 管理员可**添加 / 列表 / 删除 / 重置密码 / 授权持仓监控**；删除管理员本身会被拒绝（400）。
-- **持仓监控授权**：管理员恒开。普通用户需在管理后台打开「监控」开关（`users.monitor_enabled=1`）后，其填了止盈/止损/保本的持仓才会进入盘中监控。
+- 管理员可添加用户、查看列表、删除普通用户、重置密码和设置持仓监控。
+- **参与持仓监控**。管理员恒开。普通用户可在监控中心自行开启，管理员也可代为设置。开启后，该用户配置了风控规则的持仓参与盘中监控，查看其他用户持仓仍要求管理员身份。
 
 ---
 
@@ -198,7 +198,7 @@
 | POST | `/api/admin/users` | 管理员 | 添加用户 `{username,password}` → 普通用户，重名 409 |
 | DELETE | `/api/admin/users/{id}` | 管理员 | 删除用户（管理员拒绝 400，不存在 404） |
 | POST | `/api/admin/users/{id}/reset-password` | 管理员 | 重置密码 `{password}`（至少 6 位） |
-| POST | `/api/admin/users/{id}/monitor` | 管理员 | `{enabled: bool}` 授权/取消持仓监控 |
+| POST | `/api/admin/users/{id}/monitor` | 管理员 | `{enabled: bool}` 开启/关闭该用户的持仓监控 |
 | GET | `/api/monitor/status` | 是 | 监控线程状态 + 当前用户最近 20 条告警 |
 | GET | `/api/models` | 是 | 模型列表 `[{id,name,description,hold_days,active,created_at,deleted_at}]`（含停用项，前端过滤） |
 | POST | `/api/models` | 管理员 | 新增模型 `{name,description,hold_days}`，重名 409 |
@@ -326,7 +326,7 @@
 |------|------|
 | `entry_price` | 当前加权均价（`cost_total / held`；已平仓时为 `0.0`） |
 | `quantity` | 净持仓股数（已平仓时为 `0`） |
-| `entry_date` | 首条买入腿日期 |
+| `entry_date` | 全部买入腿中最早的成交日期，包括后补录的买入 |
 | `exit_date` | 末条卖出腿日期（仅平仓时） |
 | `entry_reason` | 该侧笔数最前一笔买入理由（列表按笔数第1→第N 合并非空理由） |
 | `exit_reason` | 该侧笔数最前一笔卖出理由（有卖出时；列表同上） |
@@ -357,7 +357,7 @@
 
 ## 5. 持仓监控
 
-交易记录可填可选的止盈 / 保本 / 止损价（弹窗「风控价格」）。**单笔与批次均可填**（规则相同，批次写在父行、相对净持仓加权均价）；逆回购无此面板。**须三个都填或都空**，且 **止盈 > 保本 > 止损**；空串表示清空。旧记录不完整或顺序不对时仍可读，列表该列文字标黄；改风控字段时须符合新规则。填齐三个价的 **open 持仓**，在用户被授权监控后，由 `visual/monitor.py` 在交易时段后台跟踪。持仓行在现价刷新时展示「止盈/保本/止损 + 相对现价的差百分比」（正红负绿）。
+交易记录可填可选的止盈 / 保本 / 止损价（弹窗「风控价格」）。**单笔与批次均可填**（规则相同，批次写在父行、相对净持仓加权均价）；逆回购无此面板。**须三个都填或都空**，且 **止盈 > 保本 > 止损**；空串表示清空。旧记录不完整或顺序不对时仍可读，列表该列文字标黄；改风控字段时须符合新规则。填齐三个价的 **open 持仓**，在用户开启持仓监控后，由 `visual/monitor.py` 在交易时段后台跟踪。持仓行在现价刷新时展示「止盈/保本/止损 + 相对现价的差百分比」（正红负绿）。
 
 - **谁会被监控**：管理员恒开；普通用户需 `monitor_enabled=1`。未填风控价的持仓（含批次）不进监控列表；`reverse_repo` 不参与价位监控。
 - **数据源**：监控按代码批量取实时行情，沿用每分钟 6 次的监控额度。涨跌停价取自 `instruments.batch`，五档盘口按需获取。吊灯使用前复权与未复权日 K 换算价位，最终收盘确认使用未复权日 K。日 K 请求与图表、因子库共用限额。
@@ -365,10 +365,10 @@
 - **除权除息**：吊灯按买入日和监控日的前复权、未复权价格换算 N 与保护线，再与实际成交价比较。普通模型的手填风控价仍须人工调整。见 [known-issues.md §10](known-issues.md)。
 - **加速度**：进程为每只标的维护 30 分钟价格序列（交易所 `timestamp` 为轴，未前进则不采样）。窗口按秒定义（60s / 180s），用 z-score、加速度、量比、盘口压力判定「加速接近止损 / 加速接近止盈或涨停」。开盘 09:30–09:35 走绝对门槛（相对开盘跌/涨 ≥2% 且连续 3 个采样点同向）。
 - **告警类型与节流**：
-  - 每日一次：到达保本价（上穿 `breakeven_hit` / 从上方跌破或跌回 `be_broken`）、止损击穿、止盈达成、涨停封板（卖1量为 0）、推荐持仓到期上午（`hold_exit_am`）、到期下午（`hold_exit_pm`）
+  - 每日一次：到达保本价（上穿 `breakeven_hit` / 从上方跌破或跌回 `be_broken`）、止损击穿、止盈达成、涨停封板、推荐持仓到期上午（`hold_exit_am`）、到期下午（`hold_exit_pm`）。封板要求现价等于官方涨停价、卖一量明确为零且买一有量。盘口提供买一报价时也须核对到同一板价。
   - 同股同类型 30 分钟一次：加速下跌、加速上涨
   - **每个数据源每天一次**：麦蕊 429 退避告警（见 `visual/source_alert.py`），带退避时长与脱敏后的最后一次请求信息，`SOURCE_ALERT_DISABLED=1` 可关。
-- **到期平仓提醒**：授权用户的 open 持仓若关联了填了 `hold_days` 的模型，在推荐周期**最后一个交易日**的 10:00–11:30 与 14:00–15:00 各推一次钉钉（不拉行情、不要求风控价）。单笔从买入日起算第 N 个交易日（含买入日）；批次从**最晚一笔买入腿**起算。同用户同标的按 `trade_id` 分别去重。
+- **到期平仓提醒**：参与监控用户的 open 持仓若关联了填了 `hold_days` 的模型，在推荐周期**最后一个交易日**的 10:00–11:30 与 14:00–15:00 各推一次钉钉（不拉行情、不要求风控价）。单笔从买入日起算第 N 个交易日（含买入日）；批次从**最晚一笔买入腿**起算。同用户同标的按 `trade_id` 分别去重。
 - **钉钉 / ntfy**：`visual/dingtalk.py` / `visual/ntfy.py` 为 `myappnotify` 薄包装；读 `DINGDING_WEB_HOOK_TOKEN` / `DINGDING_BOT_SIGN` 与 `NTFY_URL`（可加 `NTFY_TOPIC`）/ `NTFY_USER` / `NTFY_PASSWORD`。同一轮多条合并成一条 markdown 双发，按用户名分组（群消息会带账户名与代码，不含口令）。到期提醒标题为「持仓到期提醒」。未配置的通道跳过并打错误日志。
 - **运行**：`visual/server.py`（Waitress）启动时由 `app.start_background_jobs` 起 daemon 线程；新增记录不会立刻盯盘，下一轮轮询（约 20s）才会纳入。也可 `python -u visual/monitor.py` 单跑，`--replay 603698.SH:2026-08-19` 做离线校准。探测脚本 `python -u visual/probe_feed.py`。
 - **测试**：`python -m unittest discover -s visual/test`（含 monitor 离线 mock，不发真实通知）。可选 `DINGTALK_LIVE=1` / `NTFY_LIVE=1` 做真连通。
@@ -448,6 +448,6 @@
 | `visual/static/js/api.js` | 同源 fetch + CSRF 头 |
 | `visual/static/css/theme.css` / `js/theme.js` | 共享亮暗主题（`visual-theme`） |
 | `visual/static/trades.html` | 交易记录前端：概览、盈亏图表、记录表、录入弹窗 |
-| `visual/static/admin.html` | 管理后台：用户（含监控授权）+ 量化模型（仅 admin） |
+| `visual/static/admin.html` | 管理后台：用户（含参与持仓监控设置）+ 量化模型（仅 admin） |
 | `visual/static/login.html` / `index.html` | 登录页；主页含「📒 交易记录」入口 |
 | `visual/data/trades.db` | SQLite 数据库文件（运行时自动创建，不入库） |

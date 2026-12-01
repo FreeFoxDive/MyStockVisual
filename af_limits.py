@@ -26,6 +26,12 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+if __package__:
+    from .shared_budget import SharedTokenBucket
+else:
+    from shared_budget import SharedTokenBucket
+
 # 各接口的 Pro 限额 (次/分钟)
 AF_PRO_LIMITS = {
     "quotes_symbol": 120,       # 实时快照·按标的
@@ -42,9 +48,18 @@ AF_PRO_LIMITS = {
 
 # 单次请求的标的数上限 (批量接口)
 BATCH_SIZE = 100
+BUDGET_DIR = Path(__file__).resolve().parent / ".cache"
 
 # 新增取数路径默认只吃 90% 额度, 留 10% 给网页/监控/告警链路
 RESERVE_RATIO = 0.9
+
+
+def shared_endpoint_budget(name: str, *, allocation="", rate=None):
+    """All allocations for this SDK endpoint share one rolling window across workers."""
+    cap = bucket_rate(name)
+    ledger = "af_daily_budget.sqlite3" if name == "kline_daily_batch" else f"af_{name}_budget.sqlite3"
+    return SharedTokenBucket(BUDGET_DIR / ledger, cap,
+                             allocation=allocation, allocation_rate=rate)
 
 
 def limit(name: str) -> int:

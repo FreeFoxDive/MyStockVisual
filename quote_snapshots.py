@@ -57,7 +57,8 @@ class SnapshotWorker:
     def __init__(self, client, archive=ARCHIVE):
         self.client = client
         self.archive = archive
-        self.budget = PacedBudget(af_limits.bucket_rate("quotes_universe"))
+        self.budget = PacedBudget(af_limits.bucket_rate("quotes_universe"),
+                                  shared=af_limits.shared_endpoint_budget("quotes_universe"))
         self.pools = {pool: {} for pool in POOLS}
         self.revision = 0
         self.condition = threading.Condition()

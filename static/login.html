@@ -75,11 +75,9 @@ function setAuthErr(msg) { document.getElementById('auth-err').textContent = msg
 // next 回跳参数: 仅允许已知站内页面 (授权列表), 防开放重定向
 function resolveNext() {
   const next = new URLSearchParams(location.search).get('next');
-  if (next === '/trades.html') return '/trades.html';
-  if (next === '/admin.html') return '/admin.html';
-  if (next === '/quant.html') return '/quant.html';
-  if (next === '/analysis.html') return '/analysis.html';
-  return '/index.html';
+  const pages = ['/index.html', '/trades.html', '/admin.html', '/quant.html', '/analysis.html',
+    '/monitor.html', '/screener.html'];
+  return pages.includes(next) ? next : '/index.html';
 }
 
 async function doLogin() {

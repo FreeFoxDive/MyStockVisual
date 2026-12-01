@@ -176,7 +176,8 @@ class ShowCnTabRaceTest(unittest.TestCase):
 const mode = process.argv[1];
 const tick = () => new Promise(r => setTimeout(r, 0));
 const pending = [];
-const bodyEl = { innerHTML: "" };
+const bodyEl = { innerHTML: "", append(table) { this.innerHTML += table.textContent; } };
+globalThis.cnDataTable = rows => ({textContent: JSON.stringify(rows)});
 let fits = 0;
 let disposed = 0;
 globalThis.STATE = { symbol: "AAA.SZ" };

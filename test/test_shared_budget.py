@@ -9,6 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 VISUAL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(VISUAL))
@@ -16,6 +17,23 @@ from shared_budget import FOREGROUND_LOCK_WAIT_S, SharedTokenBucket
 
 
 class SharedBudgetTest(unittest.TestCase):
+    def test_no_refill_inside_a_rolling_window_and_shared_allocations(self):
+        with tempfile.TemporaryDirectory() as root, patch("shared_budget.time.time") as clock:
+            path = Path(root) / "budget.sqlite3"
+            first = SharedTokenBucket(path, 54, allocation="monitor", allocation_rate=30)
+            second = SharedTokenBucket(path, 54, allocation="web", allocation_rate=24)
+            clock.return_value = 1000
+            self.assertTrue(first.try_acquire(30))
+            self.assertFalse(first.try_acquire())
+            clock.return_value = 1001
+            self.assertTrue(second.try_acquire(24))
+            clock.return_value = 1059.9
+            self.assertFalse(first.try_acquire())
+            self.assertFalse(second.try_acquire())
+            clock.return_value = 1060
+            self.assertTrue(first.try_acquire(30))
+            self.assertFalse(second.try_acquire())
+
     def test_child_cannot_refill_parent_allowance(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "budget.sqlite3"

@@ -5,12 +5,13 @@ from collections import deque
 
 
 class PacedBudget:
-    def __init__(self, per_minute):
+    def __init__(self, per_minute, *, shared=None):
         self.limit = max(1, int(per_minute))
         self.interval = 60.0 / self.limit
         self.starts = deque()
         self.next_at = 0.0
         self.lock = threading.Lock()
+        self.shared = shared
 
     def try_acquire(self, n=1):
         if n != 1:
@@ -23,6 +24,8 @@ class PacedBudget:
         while self.starts and now - self.starts[0] >= 60:
             self.starts.popleft()
         if now < self.next_at or len(self.starts) >= self.limit:
+            return False
+        if self.shared is not None and not self.shared.try_acquire(lock_wait_s=0.01):
             return False
         self.starts.append(now)
         self.next_at = now + self.interval
@@ -47,5 +50,5 @@ class PacedBudget:
                 ready_at = self.next_at
                 if len(self.starts) >= self.limit:
                     ready_at = max(ready_at, self.starts[0] + 60.0)
-                delay = max(ready_at - now, 0.001)
+                delay = max(ready_at - now, 0.05)
             time.sleep(min(delay, remaining))

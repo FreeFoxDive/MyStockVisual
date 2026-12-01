@@ -163,6 +163,22 @@ class FakeIntradaySource:
 
 
 class IntradayRouteTest(unittest.TestCase):
+    def test_real_source_chain_rejects_old_and_future_bars(self):
+        frame = _minute_df()
+        stamp = frame.index[-1]
+        af = mock.Mock()
+        with mock.patch.object(market, "get_af", return_value=af), \
+             mock.patch.object(market, "_intraday_budget", mock.Mock()), \
+             mock.patch.object(market.af_intraday, "available", return_value=True), \
+             mock.patch.object(market.market_hours, "now", return_value=stamp.to_pydatetime()), \
+             mock.patch.dict("os.environ", {"KLINE_SOURCE_INTRADAY": "alphafeed_intraday"}):
+            for offset, status in ((-29, 404), (365, 404), (0, 200)):
+                candidate = frame.copy()
+                candidate.index += pd.Timedelta(days=offset)
+                af.klines.intraday.return_value = candidate
+                response = self.client.get(f"/api/intraday?symbol={SYM}&period=1m")
+                self.assertEqual(response.status_code, status, response.data)
+
     @classmethod
     def setUpClass(cls):
         cls._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)

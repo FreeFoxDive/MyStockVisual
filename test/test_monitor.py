@@ -306,6 +306,56 @@ class TestMetricsAndAlerts(unittest.TestCase):
         )
         self.assertIn("limit_up_sealed", [a["alert_type"] for a in alerts])
 
+    def test_seal_needs_matching_official_price_and_real_best_bid(self):
+        # 同时报到厘的 ETF：末位浮点尾差可容许，相差一个报价档位必须拒绝。
+        now = datetime(2026, 8, 21, 10)
+        book = {"ask_volumes": [0], "bid_volumes": [100]}
+        for label, last, limit, depth, expected in [
+            ("完整盘口", 1.237, 1.237, {**book, "bid_prices": [1.237]}, True),
+            ("买价字段省略", 1.237, 1.237, book, True),
+            ("浮点末位", 0.1 + 0.2, 0.3, {**book, "bid_prices": [0.1 + 0.2]}, True),
+            ("差一厘", 1.236, 1.237, book, False),
+            ("高于板价", 1.238, 1.237, book, False),
+            ("临近止损", 10, 11, book, False),
+            ("无官方涨停价", 1.237, None, book, False),
+            ("无效官方涨停价", 1.237, float("nan"), book, False),
+            ("全零盘口", 1.237, 1.237, {**book, "bid_volumes": [0]}, False),
+            ("买一价格不一致", 1.237, 1.237, {**book, "bid_prices": [1.236]}, False),
+            ("买一价格无效", 1.237, 1.237, {**book, "bid_prices": [None]}, False),
+            ("无卖量", 1.237, 1.237, {"bid_volumes": [100]}, False),
+            ("卖量未知", 1.237, 1.237, {**book, "ask_volumes": [None]}, False),
+            ("卖一有量", 1.237, 1.237, {**book, "ask_volumes": [1]}, False),
+        ]:
+            with self.subTest(label=label):
+                alerts = monitor.evaluate_alerts({}, {"price": last}, {"limit_up": limit}, depth, now)
+                sealed = [a for a in alerts if a["alert_type"] == "limit_up_sealed"]
+                self.assertEqual(bool(sealed), expected)
+                if expected:
+                    self.assertIn(f"现价{limit} |", sealed[0]["detail"])
+                    self.assertIn(f"板价{limit}", sealed[0]["detail"])
+
+    def test_depth_gaps_do_not_change_price_stops_or_block_acceleration(self):
+        now = datetime(2026, 8, 21, 10)
+        pos = {"entry_price": 11, "stop_loss": 9.95}
+        metrics = {"price": 10, "z": -3, "a": -0.001, "v60_pm": -0.01, "vol_ratio": 2}
+        incomplete = [None, "missing", {"ask_volumes": [0]}, {"bid_volumes": [1] * 5},
+                      {"ask_volumes": [0] * 4, "bid_volumes": [1] * 5}]
+        for bad in (None, "bad", False, -1, float("nan"), float("inf")):
+            incomplete.append({"ask_volumes": [0, 0, 0, 0, bad], "bid_volumes": [1] * 5})
+        for depth in incomplete:
+            with self.subTest(depth=depth):
+                for price, expected in ((10, "accel_down"), (9, "sl_breached")):
+                    alerts = monitor.evaluate_alerts(pos, {**metrics, "price": price}, depth=depth, now_dt=now)
+                    self.assertEqual([a["alert_type"] for a in alerts], [expected])
+                    self.assertNotIn("卖/买压", alerts[0]["detail"])
+        # 两边的五个显式零/非零档是有效数据，仍照常判断卖压。
+        bids = [1] * 5
+        for asks, sell_pressure_allows_alert in (([0] * 5, False), ([2] * 5, True)):
+            alerts = monitor.evaluate_alerts(pos, metrics, depth={"ask_volumes": asks, "bid_volumes": bids}, now_dt=now)
+            self.assertEqual(any(a["alert_type"] == "accel_down" for a in alerts), sell_pressure_allows_alert)
+        self.assertEqual(monitor._ask_pressure({"ask_volumes": [1] * 5, "bid_volumes": [0] * 5}), 99)
+        self.assertIsNone(monitor._ask_pressure({"ask_volumes": [0] * 5, "bid_volumes": [0] * 5}))
+
     def test_calm_afternoon_no_accel(self):
         data = _load_fixture("603698_SH_2026-08-19.json")
         bars = data["bars"]
@@ -661,6 +711,7 @@ class PollPipelineTestCase(unittest.TestCase):
         trades.init_db(os.path.join(self._tmp.name, "test_monitor.db"))
         monitor.clear_buffers()
         self.now = datetime(2026, 8, 21, 10, 0)
+        self.now_ts = self.now.replace(tzinfo=monitor._CST).timestamp()
         # create_trade 会校验日K; 离线单测用宽松 mock
         self._bar_patch = mock.patch(
             "market.get_daily_bar",
@@ -743,7 +794,7 @@ class TestPollPipeline(PollPipelineTestCase):
     def test_sl_breach_persists_and_notifies(self):
         uid = trades.create_user("admin", "secret123", is_admin=True)
         t = self._open(uid, "600000.SH", "浦发", take_profit=12.0, breakeven=10.5, stop_loss=9.5)
-        feed = FakeFeed(quotes={"600000.SH": self._quote(9.0, 1_000_060)})
+        feed = FakeFeed(quotes={"600000.SH": self._quote(9.0, self.now_ts)})
         with _notify_mocks() as (send, got):
             fired = monitor._poll_once(feed, now_dt=self.now)
         types = [x["alert"]["alert_type"] for x in fired]
@@ -778,7 +829,7 @@ class TestPollPipeline(PollPipelineTestCase):
         self.assertEqual(t["status"], "open")
         pos = trades.list_monitored_positions()
         self.assertEqual([p["id"] for p in pos], [t["id"]])
-        feed = FakeFeed(quotes={"000001.SZ": self._quote(9.0, 1_000_060)})
+        feed = FakeFeed(quotes={"000001.SZ": self._quote(9.0, self.now_ts)})
         with _notify_mocks() as (send, got):
             fired = monitor._poll_once(feed, now_dt=self.now)
         types = [x["alert"]["alert_type"] for x in fired]
@@ -799,7 +850,7 @@ class TestPollPipeline(PollPipelineTestCase):
                 {"side": "buy", "price": 10.0, "quantity": 1000, "date": "2026-08-10"},
             ],
         })
-        feed = FakeFeed(quotes={"000001.SZ": self._quote(9.0, 1_000_060)})
+        feed = FakeFeed(quotes={"000001.SZ": self._quote(9.0, self.now_ts)})
         with _notify_mocks() as (send, got):
             fired = monitor._poll_once(feed, now_dt=self.now)
         self.assertEqual(fired, [])
@@ -811,10 +862,10 @@ class TestPollPipeline(PollPipelineTestCase):
         trades.create_user("admin", "secret123", is_admin=True)
         uid = 1
         self._open(uid, "600000.SH", "浦发", take_profit=12.0, breakeven=10.5, stop_loss=9.5)
-        feed = FakeFeed(quotes={"600000.SH": self._quote(9.0, 1_000_060)})
+        feed = FakeFeed(quotes={"600000.SH": self._quote(9.0, self.now_ts)})
         with _notify_mocks() as (send, got):
             first = monitor._poll_once(feed, now_dt=self.now)
-            feed.quotes_map["600000.SH"] = self._quote(8.8, 1_000_120)
+            feed.quotes_map["600000.SH"] = self._quote(8.8, self.now_ts + 300)
             second = monitor._poll_once(feed, now_dt=self.now + timedelta(minutes=5))
         self.assertTrue(first)
         self.assertEqual(second, [])
@@ -828,8 +879,8 @@ class TestPollPipeline(PollPipelineTestCase):
         self._open(a, "600000.SH", "浦发", take_profit=12.0, breakeven=10.5, stop_loss=9.5)
         self._open(b, "000001.SZ", "平安", take_profit=12.0, breakeven=10.5, stop_loss=9.5)
         feed = FakeFeed(quotes={
-            "600000.SH": self._quote(9.0, 1_000_060),
-            "000001.SZ": self._quote(12.0, 1_000_060),
+            "600000.SH": self._quote(9.0, self.now_ts),
+            "000001.SZ": self._quote(12.0, self.now_ts),
         })
         with _notify_mocks() as (send, got):
             fired = monitor._poll_once(feed, now_dt=self.now)
@@ -850,7 +901,7 @@ class TestPollPipeline(PollPipelineTestCase):
             send.assert_not_called()
             got.assert_not_called()
             self._open(uid, "600000.SH", "浦发", take_profit=12.0, breakeven=10.5, stop_loss=9.5)
-            feed.quotes_map["600000.SH"] = self._quote(9.0, 1_000_060)
+            feed.quotes_map["600000.SH"] = self._quote(9.0, self.now_ts)
             fired = monitor._poll_once(feed, now_dt=self.now)
         self.assertIn("sl_breached", [x["alert"]["alert_type"] for x in fired])
         send.assert_called_once()
@@ -871,18 +922,27 @@ class TestPollPipeline(PollPipelineTestCase):
         trades.create_user("admin", "secret123", is_admin=True)
         self._open(1, "603118.SH", "共进", entry=10.0, take_profit=10.90, breakeven=10.20, stop_loss=9.50)
         seed = [
-            {"ts": 1_000_000, "price": 10.00, "volume": 100},
-            {"ts": 1_000_060, "price": 10.50, "volume": 200},
+            {"ts": self.now_ts - 120, "price": 10.00, "volume": 100},
+            {"ts": self.now_ts - 60, "price": 10.50, "volume": 200},
         ]
         feed = FakeFeed(
-            quotes={"603118.SH": self._quote(11.00, 1_000_120, open_=10.0)},
+            quotes={"603118.SH": self._quote(11.00, self.now_ts, open_=10.0)},
             instruments={"603118.SH": {"limit_up": 11.00, "limit_down": 9.00}},
             depths={"603118.SH": {
+                "timestamp": self.now_ts * 1000,
                 "ask_volumes": [0, 0, 0, 0, 0],
                 "bid_volumes": [1000, 800, 600, 400, 200],
             }},
             seeds={"603118.SH": seed},
         )
+        book = feed.depths_map["603118.SH"]
+        book["timestamp"] = (self.now_ts - 3600) * 1000
+        stale = monitor._poll_once(feed, now_dt=self.now, persist=False, notify=False)
+        stale_types = {x["alert"]["alert_type"] for x in stale}
+        self.assertIn("tp_reached", stale_types)
+        self.assertNotIn("limit_up_sealed", stale_types)
+        book["timestamp"] = self.now_ts * 1000
+        feed.depth_calls.clear()
         with _notify_mocks() as (send, got):
             fired = monitor._poll_once(feed, now_dt=self.now)
         self.assertEqual(feed.seed_calls, [["603118.SH"]])
@@ -896,7 +956,7 @@ class TestPollPipeline(PollPipelineTestCase):
     def test_dingtalk_false_still_persists_alert(self):
         trades.create_user("admin", "secret123", is_admin=True)
         self._open(1, "600000.SH", "浦发", take_profit=12.0, breakeven=10.5, stop_loss=9.5)
-        feed = FakeFeed(quotes={"600000.SH": self._quote(9.0, 1_000_060)})
+        feed = FakeFeed(quotes={"600000.SH": self._quote(9.0, self.now_ts)})
         with _notify_mocks(dingtalk_return=False) as (send, got):
             fired = monitor._poll_once(feed, now_dt=self.now)
         self.assertTrue(fired)
@@ -1091,6 +1151,27 @@ class TestRiskReminderScheduler(unittest.TestCase):
 
 
 class TestRestFeedMock(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(feed_mod.af_limits, "BUDGET_DIR", Path(directory)))
+
+    def test_large_monitor_set_rotates_under_existing_six_request_allowance(self):
+        symbols = [f"{600000 + i}.SH" for i in range(301)]
+        af = mock.Mock()
+        af.quotes.get.return_value = None
+        backend = feed_mod.RestFeed(lambda: af)
+        with mock.patch("shared_budget.time.time", return_value=1000) as clock:
+            backend.quotes(symbols)
+            self.assertEqual(af.quotes.get.call_count, 6)
+            backend.quotes(symbols)
+            self.assertEqual(af.quotes.get.call_count, 6)
+            clock.return_value += 60
+            backend.quotes(symbols)
+        sent = [call.kwargs["symbols"] for call in af.quotes.get.call_args_list]
+        self.assertEqual(sent[6][0], symbols[-1])
+        self.assertEqual(set().union(*sent), set(symbols))
+        self.assertTrue(all(len(batch) <= 50 for batch in sent))
+
     def test_poll_interval(self):
         f = feed_mod.RestFeed(lambda: None)
         self.assertEqual(f.poll_interval(10), 20.0)
@@ -1165,30 +1246,6 @@ class TestRestFeedMock(unittest.TestCase):
         # 单位契约: AF 官方小数 0.05 → 百分数 5.0 (monitor 涨跌幅预警依赖此口径)
         self.assertAlmostEqual(q["change_pct"], 5.0)
 
-    def test_depth_uses_get_not_batch(self):
-        af = mock.Mock()
-        af.depth.get.return_value = {
-            "symbol": "A.SH",
-            "ask_volumes": [1, 2, 3, 4, 5],
-            "bid_volumes": [10, 9, 8, 7, 6],
-        }
-        f = feed_mod.RestFeed(lambda: af)
-        out = f.depth(["A.SH"])
-        af.depth.get.assert_called_once_with("A.SH")
-        af.depth.batch.assert_not_called()
-        self.assertIn("A.SH", out)
-
-    def test_depth_get_batch_rate_limit_raises(self):
-        af = mock.Mock()
-
-        class E(Exception):
-            retry_after_ms = 3000
-
-        af.depth.get.side_effect = E("HTTP 429")
-        f = feed_mod.RestFeed(lambda: af)
-        with self.assertRaises(feed_mod.RateLimited):
-            f.depth(["A.SH"])
-
     def test_depth_batch_native_permission(self):
         af = mock.Mock()
         af.depth.batch.side_effect = PermissionError("batch not available")
@@ -1196,15 +1253,210 @@ class TestRestFeedMock(unittest.TestCase):
             feed_mod.depth_batch_native(af, ["A.SH"])
 
 
+class TestRestFeedDepth(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(feed_mod.af_limits, "BUDGET_DIR", Path(directory)))
+        self.clock = self.enterContext(mock.patch.object(
+            market_hours, "now", return_value=datetime(2026, 12, 1, 14, 53)))
+        self.af = mock.Mock()
+        self.backend = feed_mod.RestFeed(lambda: self.af)
+        self.af.depth.get.side_effect = self.book
+
+    @staticmethod
+    def book(symbol):
+        return {"symbol": symbol, "ask_volumes": [0] * 5, "bid_volumes": [100] * 5}
+
+    @staticmethod
+    def denied():
+        from alphafeed import PermissionError as AFPermissionError
+        return AFPermissionError("not available on your current plan",
+                                 code="PLAN_REQUIRED", status_code=403)
+
+    def test_native_splits_at_100_within_market_and_deduplicates(self):
+        from alphafeed.resources.depth import Depth
+
+        mainland = [f"{600000 + i}.SH" for i in range(100)] + ["000001.SZ"]
+        hk, us = "00700.HK", "AAPL.US"
+        batches = []
+
+        def respond(endpoint, *, params):
+            self.assertEqual(endpoint, "/v1/depth/batch")
+            symbols = params["symbols"].split(",")
+            batches.append(tuple(symbols))
+            return {"data": {s: self.book(s) for s in symbols}}
+
+        transport = mock.Mock()
+        transport.get.side_effect = respond
+        self.af.depth = Depth(transport)
+        symbols = [mainland[0], hk, us, *mainland, hk]
+        self.assertEqual(self.backend.depth(symbols), {s: self.book(s) for s in symbols})
+        self.assertCountEqual(batches, [tuple(mainland[:100]), (mainland[100],), (hk,), (us,)])
+        self.assertEqual(transport.get.call_count, 4)
+
+    def test_explicit_denial_only_falls_back_for_that_market_until_next_day(self):
+        cn, hk1, hk2 = "600000.SH", "00700.HK", "00941.HK"
+        asked = []
+
+        def native(symbols, **kwargs):
+            asked.append(tuple(symbols))
+            if hk1 in symbols and self.clock.return_value.day == 1:
+                raise self.denied()
+            return {s: self.book(s) for s in symbols}
+
+        self.af.depth.batch.side_effect = native
+        for _ in range(2):
+            self.assertEqual(self.backend.depth([hk1, cn, hk2, hk1]),
+                             {s: self.book(s) for s in (cn, hk1, hk2)})
+        self.assertCountEqual(asked, [(hk1, hk2), (cn,), (cn,)])
+        self.assertEqual(self.af.depth.get.call_args_list,
+                         [mock.call(hk1), mock.call(hk2)] * 2)
+        self.clock.return_value += timedelta(days=1)
+        self.assertEqual(self.backend.depth([hk1]), {hk1: self.book(hk1)})
+        self.assertEqual(asked[-1], (hk1,))
+        self.assertEqual(self.af.depth.get.call_count, 4)
+
+    def test_sdk_entitlement_messages_confirm_denial_even_with_generic_code(self):
+        from alphafeed import PermissionError as AFPermissionError
+
+        cases = [
+            ("600000.SH", "FORBIDDEN", "Access mode 'batch' not available for 盘口数据查询"),
+            ("600000.SH", 403, "Feature not enabled: depth_batch"),
+            ("00700.HK", 403, "No permission for 盘口数据查询 (markets: HK)"),
+        ]
+        for symbol, code, message in cases:
+            with self.subTest(message=message):
+                self.af.depth.reset_mock()
+                self.af.depth.batch.side_effect = AFPermissionError(message, code=code, status_code=403)
+                backend = feed_mod.RestFeed(lambda: self.af)
+                for _ in range(2):
+                    self.assertEqual(backend.depth([symbol]), {symbol: self.book(symbol)})
+                self.assertEqual(self.af.depth.batch.call_count, 1)
+                self.assertEqual(self.af.depth.get.call_count, 2)
+
+    def test_transient_or_credential_errors_do_not_switch_to_single_symbol(self):
+        from alphafeed import APIError, AuthenticationError, PermissionError as AFPermissionError
+        from alphafeed import TimeoutError as AFTimeoutError
+
+        symbol = "600000.SH"
+        errors = [
+            AFPermissionError("Forbidden", code="FORBIDDEN", status_code=403),
+            AFPermissionError("No permission", code=403, status_code=403),
+            AFPermissionError("IP address is not allowed", code="IP_DENIED", status_code=403),
+            AFPermissionError("Plan quota exhausted", code="QUOTA_EXCEEDED", status_code=403),
+            APIError("Plan quota exhausted", code="QUOTA_EXCEEDED", status_code=402),
+            AuthenticationError("Invalid API key", code="UNAUTHORIZED", status_code=401),
+            AFTimeoutError("Request timed out"),
+        ]
+        for error in errors:
+            with self.subTest(error=repr(error)):
+                self.af.depth.batch.side_effect = [error, {symbol: self.book(symbol)}]
+                self.assertEqual(self.backend.depth([symbol]), {})
+                self.assertEqual(self.backend.depth([symbol]), {symbol: self.book(symbol)})
+                self.af.depth.get.assert_not_called()
+
+    def test_empty_and_partial_native_results_do_not_request_missing_symbols(self):
+        a, b = "600000.SH", "000001.SZ"
+        self.af.depth.batch.side_effect = [{}, {a: self.book(a)}, {b: self.book(b)}]
+        self.assertEqual(self.backend.depth([a, b]), {})
+        self.assertEqual(self.backend.depth([a, b]), {a: self.book(a)})
+        self.assertEqual(self.backend.depth([b]), {b: self.book(b)})
+        self.af.depth.get.assert_not_called()
+
+    def test_native_budget_exhaustion_returns_completed_batch_until_window_reopens(self):
+        budget = feed_mod.af_limits.shared_endpoint_budget("depth_batch")
+        self.assertEqual(budget.capacity, 27)
+        self.af.depth.batch.side_effect = lambda symbols: {s: self.book(s) for s in symbols}
+        symbols = [f"{600000 + i}.SH" for i in range(101)]
+        with mock.patch("shared_budget.time.time", return_value=1000) as clock:
+            self.assertTrue(budget.try_acquire(26))
+            self.assertEqual(set(self.backend.depth(symbols)), set(symbols[:100]))
+            self.assertEqual(self.backend.depth([symbols[-1]]), {})
+            self.assertEqual(self.af.depth.batch.call_count, 1)
+            clock.return_value += 60
+            self.assertEqual(self.backend.depth([symbols[-1]]), {symbols[-1]: self.book(symbols[-1])})
+        self.af.depth.get.assert_not_called()
+
+    def test_single_symbol_fallback_obeys_existing_30_per_minute_allocation(self):
+        symbols = [f"{600000 + i}.SH" for i in range(32)]
+        self.af.depth.batch.side_effect = self.denied()
+        self.assertEqual(set(self.backend.depth(symbols)), set(symbols[:30]))
+        self.assertEqual(self.backend.depth(symbols[30:]), {})
+        self.assertEqual(self.af.depth.batch.call_count, 1)
+        self.assertEqual(self.af.depth.get.call_count, 30)
+
+    def test_native_429_backs_off_without_single_symbol_calls(self):
+        from alphafeed import RateLimitError
+        import pandas as pd
+
+        self.af.depth.batch.side_effect = RateLimitError(
+            "Too many requests", code="TOO_MANY_REQUESTS", status_code=429)
+        with self.assertRaises(feed_mod.RateLimited):
+            self.backend.depth(["600000.SH"])
+        self.assertFalse(self.backend.in_backoff())
+        self.assertEqual(self.backend.depth(["600000.SH"]), {})
+        self.af.depth.batch.assert_called_once()
+        self.af.quotes.get.return_value = pd.DataFrame([{"symbol": "600000.SH", "last_price": 10}])
+        self.assertIn("600000.SH", self.backend.quotes(["600000.SH"]))
+        self.af.depth.get.assert_not_called()
+
+    def test_later_batch_429_preserves_preceding_batch(self):
+        from alphafeed import RateLimitError
+
+        symbols = [f"{600000 + i}.SH" for i in range(101)]
+        first = {s: self.book(s) for s in symbols[:100]}
+        self.af.depth.batch.side_effect = [
+            first, RateLimitError("Too many requests", code="TOO_MANY_REQUESTS", status_code=429)]
+        self.assertEqual(self.backend.depth(symbols), first)
+        self.assertEqual(self.backend.depth(symbols), {})
+        self.assertEqual(self.af.depth.batch.call_count, 2)
+        self.af.depth.get.assert_not_called()
+
+    def test_single_symbol_fallback_stops_on_429_and_preserves_completed_books(self):
+        from alphafeed import RateLimitError
+
+        a, b, c = "600000.SH", "000001.SZ", "000002.SZ"
+        self.af.depth.batch.side_effect = self.denied()
+        self.af.depth.get.side_effect = [
+            self.book(a), RateLimitError("Too many requests", code="TOO_MANY_REQUESTS", status_code=429)]
+        self.assertEqual(self.backend.depth([a, b, c]), {a: self.book(a)})
+        self.assertEqual(self.af.depth.get.call_args_list, [mock.call(a), mock.call(b)])
+        self.assertEqual(self.backend.depth([a, b, c]), {})
+        self.assertEqual(self.af.depth.get.call_count, 2)
+
+    def test_reopens_single_budget_at_the_unserved_symbol(self):
+        symbols = [f"{600000 + i}.SH" for i in range(31)]
+        self.af.depth.batch.side_effect = self.denied()
+        with mock.patch("shared_budget.time.time", return_value=1000) as clock:
+            self.assertNotIn(symbols[-1], self.backend.depth(symbols))
+            clock.return_value += 20
+            self.assertEqual(self.backend.depth(symbols), {})
+            clock.return_value += 40
+            self.assertIn(symbols[-1], self.backend.depth(symbols))
+        self.assertEqual(self.af.depth.get.call_count, 60)
+
+    def test_quote_429_preserves_first_batch_and_resumes_at_failed_batch(self):
+        from alphafeed import RateLimitError
+        import pandas as pd
+
+        symbols = [f"{600000 + i}.SH" for i in range(51)]
+        quotes = pd.DataFrame([{"symbol": sym, "last_price": 10} for sym in symbols[:50]])
+        limited = RateLimitError("Too many requests", code=429, status_code=429)
+        retry = pd.DataFrame([{"symbol": symbols[-1], "last_price": 11}])
+        self.af.quotes.get.side_effect = [quotes, limited, retry, quotes.iloc[:0]]
+        with mock.patch.object(self.backend, "_publish_snapshot") as publish:
+            self.assertEqual(set(self.backend.quotes(symbols)), set(symbols[:50]))
+            self.assertEqual(set(publish.call_args.args[0]), set(symbols[:50]))
+        self.assertTrue(self.backend.in_backoff())
+        self.backend.backoff_until = 0
+        self.assertIn(symbols[-1], self.backend.quotes(symbols))
+        self.assertEqual(self.af.quotes.get.call_args_list[2].kwargs["symbols"][0], symbols[-1])
+
+
 class TestPollTimestampFallback(PollPipelineTestCase):
-    """quote 缺 timestamp 时的兜底必须是 epoch 真钟。
+    """缺交易所时间的快照不能用本地收包时间补成有效成交。"""
 
-    修复前用 now_dt.timestamp(): now_dt 是 naive 北京墙钟, 在 UTC 容器上
-    会产生 +8h 伪 epoch, 毒化序列并冻结后续样本。
-    """
-
-    def test_missing_quote_timestamp_uses_epoch_clock(self):
-        import time as _time
+    def test_missing_timestamp_does_not_seed_live_buffer(self):
         uid = trades.create_user("admin", "secret123", is_admin=True)
         self._open(uid, "600000.SH", "浦发",
                    take_profit=12.0, breakeven=10.5, stop_loss=9.5)
@@ -1215,10 +1467,7 @@ class TestPollTimestampFallback(PollPipelineTestCase):
         self.assertEqual(fired, [])
         send.assert_not_called()
         got.assert_not_called()
-        buf = monitor.get_buffer("600000.SH")
-        self.assertTrue(buf)
-        # now_dt 是固定的 2026-08-21 10:00 (naive); 兜底 ts 应贴近 time.time()
-        self.assertLess(abs(buf[-1]["ts"] - _time.time()), 30)
+        self.assertFalse(monitor.get_buffer("600000.SH"))
 
 
 if __name__ == "__main__":

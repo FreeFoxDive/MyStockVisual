@@ -15,8 +15,10 @@
 
 import os
 import sys
+import tempfile
 import unittest
 from contextlib import contextmanager
+from pathlib import Path
 from unittest import mock
 
 _VISUAL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -54,6 +56,24 @@ def _symbols(rows):
 
 
 class SearchOrderTest(unittest.TestCase):
+    def test_index_and_fallback_return_same_ranked_exact_and_fuzzy_results(self):
+        rows = [_stock("510050.SH", "上证50ETF", "etf"), _stock("000016.SH", "上证50", "index")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "证券 # 目录" / "index.sqlite3"
+            with mock.patch.object(market, "SEARCH_INDEX_FILE", path), \
+                    mock.patch.object(market, "_load_stock_list", return_value=rows[:1]), \
+                    mock.patch.object(market, "_load_index_cache"), \
+                    mock.patch.object(market, "_index_names", {"000016.SH": "上证50"}), \
+                    mock.patch.object(market, "_load_universe", return_value=[]):
+                fallback = market._search_stocks("上证50")
+                market.search_index.build_index(rows, path)
+                try:
+                    indexed = market._search_stocks("上证５０")
+                finally:
+                    market.search_index.close_connection(path)
+            self.assertEqual(_symbols(indexed), ["510050.SH", "000016.SH"])
+            self.assertEqual(indexed, fallback)
+
     def test_stock_then_etf_then_index(self):
         # ETF 名称前缀分 (150) 高于股票名称包含分 (50), 但类型分档仍让股票在前
         with _env(

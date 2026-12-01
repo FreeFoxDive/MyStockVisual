@@ -1,7 +1,7 @@
 """Flask 路由: 因子库状态 (/api/factors/status)。
 
 页面用它显示「因子库: 2026-09-18 已就绪 (7221 只)」/「构建中 45%」/「异常: …」,
-以及最近 5 个交易日的完成情况 (选股扫描读的就是这份快照, 版本即交易日)。
+以及最近 5 个交易日的完成情况。
 """
 from __future__ import annotations
 
@@ -28,8 +28,10 @@ def factors_status():
         return _json({"state": "unknown", "error": "状态读取失败", "last_days": [],
                       "snapshot_day": None})
     # 失败详情只给管理员: 上游异常原文可能含内部地址/响应体, 不对普通用户下发
-    if not user.get("is_admin") and data.get("error"):
-        data["error"] = "构建失败（详情见服务端日志）"
+    if not user.get("is_admin"):
+        def public_row(row):
+            return {**row, "error": "构建失败（详情见服务端日志）"} if row.get("error") else row
+        data = {**public_row(data), "last_days": [public_row(row) for row in data.get("last_days", [])]}
     return _json(data)
 
 

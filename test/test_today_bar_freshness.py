@@ -94,6 +94,7 @@ class _Harness(unittest.TestCase):
 
         for p in (
             mock.patch.object(market_mod, "_fetch_af_quotes", side_effect=_fake_af),
+            mock.patch.object(market_mod, "_is_index_symbol", return_value=False),
             mock.patch.object(market_mod, "get_mr", return_value=None),
             mock.patch.object(market_mod, "_lookup_name", return_value="测试标的"),
             mock.patch.object(market_mod._disk_cache, "get", return_value=None),

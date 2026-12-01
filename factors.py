@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+import errno
 import gzip
 import logging
 import os
@@ -28,7 +29,8 @@ import re
 import sqlite3
 import threading
 import time
-from datetime import date, datetime, timedelta
+import uuid
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -59,40 +61,51 @@ class BuildAlreadyRunning(RuntimeError):
     """同一 Web 进程已有因子构建子进程。"""
 
 
+class LiveScanCancelled(Exception):
+    """任务所有者或管理员已取消盘中扫描。"""
+
+
 class HeavyLock:
-    """跨进程互斥 (构建子进程 / 盘中快照 / 搜索索引)。Windows 上退化为空操作。"""
+    """进程退出时由内核自动释放的独占文件锁。"""
 
     def __init__(self):
         self._local = threading.local()
 
-    def acquire(self, blocking=True):
-        if os.name == "nt":
-            return True
-        import fcntl
-        path = CACHE_DIR / "heavy.lock"
+    def acquire(self, blocking=True, path=None):
+        path = path or CACHE_DIR / "heavy.lock"
         path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(path, "a+", encoding="utf-8")
-        flags = fcntl.LOCK_EX
-        if not blocking:
-            flags |= fcntl.LOCK_NB
+        fh = open(path, "a+b")
         try:
-            fcntl.flock(fh.fileno(), flags)
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                            raise
+                        if not blocking:
+                            fh.close()
+                            return False
+                        time.sleep(0.25)
+            else:
+                import fcntl
+                flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(fh.fileno(), flags)
         except BlockingIOError:
             fh.close()
             return False
+        except BaseException:
+            fh.close()
+            raise
         self._local.fh = fh
         return True
 
     def release(self):
-        if os.name == "nt":
-            return
         fh = getattr(self._local, "fh", None)
-        if fh is None:
-            return
-        import fcntl
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        finally:
+        if fh is not None:
             fh.close()
             self._local.fh = None
 
@@ -436,12 +449,14 @@ def iter_bars(symbols=None):
 
 
 # ── 股本 (周更) ──
-def load_shares():
+def load_shares(*, as_of=None, dated=False):
     """{symbol: (float_shares, total_shares)}; 空表示还没建过。"""
     conn = _conn()
     try:
-        rows = conn.execute("SELECT symbol, float_shares, total_shares FROM meta").fetchall()
-        return {r["symbol"]: (r["float_shares"], r["total_shares"]) for r in rows}
+        sql = "SELECT symbol, float_shares, total_shares, substr(updated_at,1,10) AS observed FROM meta"
+        rows = conn.execute(sql + " WHERE substr(updated_at,1,10) <= ?", (as_of,)) if as_of else conn.execute(sql)
+        return {r["symbol"]: ((r["float_shares"], r["total_shares"], r["observed"]) if dated
+                              else (r["float_shares"], r["total_shares"])) for r in rows}
     finally:
         conn.close()
 
@@ -773,7 +788,7 @@ def kline_rate():
     if not raw:
         return max(1, default)
     try:
-        return max(1, int(raw))
+        return max(1, min(int(raw), default))
     except (TypeError, ValueError):
         log.warning("FACTORS_KLINE_PER_MIN 无效 (%s), 回落 %d", raw, default)
         return max(1, default)
@@ -786,7 +801,9 @@ def live_quote_rate():
     默认 20/min (全市场约 79 批, 4 分钟量级), 且不超过额度的 90%。
     """
     import af_limits
-    cap = af_limits.bucket_rate("quotes_symbol")
+    import market
+    import feed
+    cap = af_limits.bucket_rate("quotes_symbol") - market.QUOTE_RATE_PER_MIN - feed.QUOTES_RATE_PER_MIN
     raw = os.environ.get("FACTORS_LIVE_QUOTES_PER_MIN", "20").strip()
     try:
         rate = int(raw)
@@ -820,10 +837,11 @@ def daily_kline_bucket():
         return _daily_kline_bucket
 
 
-def _fetch_bars_chunk(af, chunk, count):
+def _fetch_bars_chunk(af, chunk, count, *, end_time=None):
     """拉一批日K; 失败返回 None (调用方决定重试)。"""
+    kwargs = {"end_time": end_time} if end_time is not None else {}
     return af.klines.batch(list(chunk), period="1d", count=count,
-                           adjust="forward", to_dataframe=True)
+                           adjust="forward", to_dataframe=True, **kwargs)
 
 
 def _acquire_token(bucket):
@@ -834,7 +852,7 @@ def _acquire_token(bucket):
         time.sleep(min(wait, 5.0))
 
 
-def fetch_bars(symbols, count=BARS_COUNT, progress_cb=None):
+def fetch_bars(symbols, count=BARS_COUNT, progress_cb=None, *, through_day=None):
     """批量拉日K (前复权), 按批 yield ``(batch, stats)``。
 
     调用方处理完一批就丢掉 DataFrame, 不要把约 8000 只同时留在内存里。
@@ -846,6 +864,11 @@ def fetch_bars(symbols, count=BARS_COUNT, progress_cb=None):
     import market
     af = market.get_af()
     bucket = daily_kline_bucket()
+    end = {}
+    if through_day:
+        next_day = datetime.fromisoformat(through_day) + timedelta(days=1)
+        china = timezone(timedelta(hours=8))
+        end["end_time"] = int(next_day.replace(tzinfo=china).timestamp() * 1000) - 1
     chunks = [symbols[i:i + BATCH_SIZE] for i in range(0, len(symbols), BATCH_SIZE)]
     failed = 0
     for i, chunk in enumerate(chunks, 1):
@@ -853,7 +876,7 @@ def fetch_bars(symbols, count=BARS_COUNT, progress_cb=None):
         for attempt in range(FETCH_BARS_RETRIES + 1):
             _acquire_token(bucket)
             try:
-                dfs = _fetch_bars_chunk(af, chunk, count)
+                dfs = _fetch_bars_chunk(af, chunk, count, **end)
                 break
             except Exception as e:
                 log.warning("批量拉K失败 (%d/%d, 第 %d 次): %s",
@@ -943,18 +966,26 @@ def _yjbb_candidates(day):
     return periods
 
 
-def _parse_yjbb(df, period):
+def _parse_yjbb(df, period, *, as_of=None):
     out = {"_period": period, "rows": {}}
     if df is None or len(df) == 0:
         return out
     rows = out["rows"]
-    for _i, r in df.iterrows():
+    if "最新公告日期" in df.columns:
+        dates = pd.to_datetime(df["最新公告日期"].astype(str), format="mixed", errors="coerce")
+        disclosed_days = dates.dt.strftime("%Y-%m-%d").fillna("")
+    else:
+        disclosed_days = [None] * len(df)
+    for (_, r), disclosed in zip(df.iterrows(), disclosed_days):
+        if as_of and (not disclosed or disclosed > as_of):
+            continue
         code = str(r.get("股票代码") or "").zfill(6)
         if code and code not in rows:      # 同一代码多行时取首行 (最新)
             rows[code] = {
                 "roe": _f(r.get("净资产收益率")),
                 "industry": str(r.get("所处行业") or "").strip() or None,
                 "eps": _f(r.get("每股收益")), "bps": _f(r.get("每股净资产")),
+                "financial_as_of": disclosed or None,
             }
     return out
 
@@ -973,7 +1004,7 @@ def _src_yjbb(day):
         except Exception as e:
             last_err = e
             continue
-        parsed = _parse_yjbb(df, period)
+        parsed = _parse_yjbb(df, period, as_of=day if day < _now_dt().date().isoformat() else None)
         n = len(parsed["rows"])
         if n == 0:
             continue
@@ -1038,11 +1069,15 @@ def external_meta(day, symbols):
     sources = {}
     codes = {_code_of(s): s for s in symbols}
     spot, yjbb, flow, lhb, pledge, etf = {}, {}, {}, {}, {}, {}
+    historical = day < _now_dt().date().isoformat()
 
     for name, fn, holder in (("spot", _src_spot, spot), ("yjbb", _src_yjbb, yjbb),
                              ("flow", _src_flow, flow), ("lhb", _src_lhb, lhb),
                              ("pledge", _src_pledge, pledge),
                              ("etf_premium", _src_etf_premium, etf)):
+        if historical and name not in ("yjbb", "lhb"):
+            sources[name] = "unavailable:无目标日历史截面"
+            continue
         t0 = time.time()
         try:
             data = fn(day) if name in ("yjbb", "lhb") else fn()
@@ -1051,7 +1086,7 @@ def external_meta(day, symbols):
                 data = data.get("rows") or {}
                 sources[name] = f"ok:{len(data)}@{yjbb_period}"
             else:
-                sources[name] = f"ok:{len(data)}"
+                sources[name] = f"ok:{len(data)}@{day}"
             holder.update(data)
         except Exception as e:
             sources[name] = f"fail:{type(e).__name__}"
@@ -1070,6 +1105,7 @@ def external_meta(day, symbols):
             row["industry"] = yj.get("industry")
             row["eps"] = yj.get("eps")      # 供无 spot 时反推 PE/PB
             row["bps"] = yj.get("bps")
+            row["financial_as_of"] = yj.get("financial_as_of") or day
         if fl:
             row["main_net_inflow"] = fl.get("main_net_inflow")
             row["main_net_ratio"] = fl.get("main_net_ratio")
@@ -1082,6 +1118,7 @@ def external_meta(day, symbols):
         if pm is not None:
             row["etf_premium"] = pm
         if row:
+            row["external_as_of"] = day
             out[sym] = row
     return out, sources
 
@@ -1306,14 +1343,15 @@ def _build_inner(day):
         _update_build(day, percent=pct, phase="bars")
 
     # 股本先于拉K: 流式处理时不能等全部 DataFrame 到齐再去要股本
-    shares = load_shares()
+    historical = day < _now_dt().date().isoformat()
+    shares = load_shares(as_of=day, dated=True)
     age = shares_age_days()
-    if not shares or age is None or age > 7:
+    if not historical and (not shares or age is None or age > 7):
         try:
             fetched = _fetch_shares(symbols)
             if fetched:
                 save_shares(fetched)
-                shares = load_shares()
+                shares = load_shares(as_of=day, dated=True)
         except Exception as e:
             log.warning("股本刷新失败: %s", e)
 
@@ -1338,8 +1376,9 @@ def _build_inner(day):
     except Exception as e:
         log.warning("图表日K仓不可用, 因子库回退拉K: %s", e)
         bar_source = None
+    fetch_options = {"through_day": day} if historical else {}
     if bar_source is None:
-        bar_source = fetch_bars(symbols, progress_cb=on_bars)
+        bar_source = fetch_bars(symbols, progress_cb=on_bars, **fetch_options)
     seen = set()
 
     def consume(source):
@@ -1352,8 +1391,9 @@ def _build_inner(day):
                 got += 1
                 view = _bars_as_of(df, day)
                 try:
-                    # bars 表存最新拉取的序列 (盘中补 bar 要用); 因子按 day 截断后的 view 算
-                    save_bars(conn, sym, names.get(sym), df)
+                    # 回补日的窗口只供当次构建，盘中因子继续使用最新日线序列。
+                    if not historical:
+                        save_bars(conn, sym, names.get(sym), df)
                 except Exception as e:
                     log.warning("写K线失败 %s: %s", sym, e)
                     continue
@@ -1404,15 +1444,19 @@ def _build_inner(day):
             absent = [sym for sym in symbols if sym not in seen]
             if absent:
                 log.info("图表日K仓缺 %d 只, 回退补拉", len(absent))
-                consume(fetch_bars(absent, progress_cb=on_bars))
+                consume(fetch_bars(absent, progress_cb=on_bars, **fetch_options))
         conn.commit()
     finally:
         conn.close()
     missing += len(symbols) - got
+    if not rows and _snapshot_path(day).is_file():
+        raise RuntimeError("构建未取得有效因子，保留已有快照")
 
     # 外部快照 (基本面/资金/筹码) — 失败只记 sources
     _update_build(day, phase="meta", percent=PHASE_WEIGHTS["meta"][0])
     ext, sources = external_meta(day, [r["symbol"] for r in rows])
+    share_rows = sum(r["symbol"] in shares for r in rows)
+    sources["shares"] = f"ok:{share_rows}/{len(rows)}" if share_rows else "unavailable:无已观测股本"
     # 拉K失败的批次: 写进 sources, 页面能看到丢了多少只 (否则只是 n_missing 变大)
     if bar_stats["failed_batches"]:
         sources["bars"] = (f"fail:{bar_stats['failed_batches']}/"
@@ -1421,8 +1465,11 @@ def _build_inner(day):
     # ETF/个股的市值兜底: 无 spot 时用 股本 × 收盘 估
     for rec in rows:
         e = ext.get(rec["symbol"]) or {}
-        fs, ts = shares.get(rec["symbol"]) or (None, None)
-        close = rec.get("close")
+        fs, ts, shares_day = shares.get(rec["symbol"]) or (None, None, None)
+        if shares_day:
+            rec["shares_as_of"] = shares_day
+        # 当前前复权价格无法用于估算历史时点的市值和估值。
+        close = rec.get("close") if not historical else None
         if e.get("float_value") is None and fs and close:
             e["float_value"] = fs * close
         if e.get("total_value") is None and ts and close:
@@ -1447,10 +1494,16 @@ def _snapshot_path(day):
 
 def _write_snapshot(day, df):
     SNAP_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = _snapshot_path(day).with_suffix(".tmp")
-    with gzip.open(tmp, "wb") as fh:
-        pickle.dump({"day": day, "df": df, "saved_at": time.time()}, fh, protocol=4)
-    os.replace(tmp, _snapshot_path(day))
+    revision = uuid.uuid4().hex
+    target = _snapshot_path(day)
+    tmp = target.with_suffix(f".{revision}.tmp")
+    try:
+        with gzip.open(tmp, "wb") as fh:
+            pickle.dump({"day": day, "df": df, "saved_at": time.time(),
+                         "version": f"{day}@{revision}"}, fh, protocol=4)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
     with _snap_lock:
         _snap_cache.update({"key": None, "df": None, "day": None})
 
@@ -1514,7 +1567,8 @@ def snapshot(day=None):
     day = day or days[0]
     path = _snapshot_path(day)
     try:
-        key = (str(path), path.stat().st_mtime)
+        st = path.stat()
+        key = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
         return None, None
     with _snap_lock:
@@ -1522,20 +1576,33 @@ def snapshot(day=None):
             return _snap_cache["df"], _snap_cache["day"]
     try:
         with gzip.open(path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            key = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
             payload = pickle.load(fh)
         df = payload.get("df")
+        day = payload.get("day") or day
+        # 已发布的旧格式文件也有稳定版本；等下一次重建后自然换成发布 ID。
+        df.attrs["snapshot_version"] = payload.get("version") or f"{day}@legacy-{st.st_mtime_ns}-{st.st_size}"
     except Exception as e:
         log.warning("读取因子快照失败 %s: %s", day, e)
         return None, None
     with _snap_lock:
-        _snap_cache.update({"key": key, "df": df, "day": payload.get("day") or day})
-    return df, _snap_cache["day"]
+        _snap_cache.update({"key": key, "df": df, "day": day})
+    return df, day
+
+
+def latest_snapshot_day():
+    days = available_days()
+    return days[0] if days else None
+
+
+def snapshot_version(df, day):
+    """返回所读快照的发布版本，兼容只有交易日的内存数据。"""
+    return df.attrs.get("snapshot_version", day) if df is not None else None
 
 
 def current_version():
-    """扫描用的数据版本 = 最新快照的交易日 (无快照返回 None)。"""
-    days = available_days()
-    return days[0] if days else None
+    return snapshot_version(*snapshot())
 
 
 # ── 盘中口径 (可选): 批量快照补当日 bar 后重算 ──
@@ -1543,15 +1610,15 @@ _live_lock = threading.Lock()
 _live_cache = {"day": None, "ts": 0.0, "df": None, "version": None}
 
 
-def live_snapshot(max_age_sec=None, progress_cb=None):
+def live_snapshot(max_age_sec=None, progress_cb=None, check_cancelled=None):
     """盘中口径因子表: 用批量快照补当日 bar 后重算; 不可用返回 (None, None)。
 
     只在**连续竞价与午休** (``trading``/``break``) 生效: 集合竞价 (09:15-09:30) 与
     盘前拿到的是上一交易日残留快照, 拼上去会凭空多一根今日 bar (量/振幅/KDJ 全失真);
     收盘后因子库本身已是当日收盘口径, 也不该再拼。
 
-    默认 10 分钟缓存 (FACTORS_LIVE_TTL_SEC), 多用户/多次扫描共享; 返回的版本号带
-    **时段桶** (``<交易日>+live@HHMM``), 让下游的结果去重能按桶刷新而不是整天冻结。
+    默认 10 分钟缓存 (FACTORS_LIVE_TTL_SEC)，多用户/多次扫描共享同一已发布版本。
+    重新取数后分配新版本，包括重启后在同一分钟内再次取数。
     口径提示: 用未复权实时价拼前复权序列, 除权日会有一日偏差 (18:00 重建纠正)。
     """
     import market_hours
@@ -1562,8 +1629,9 @@ def live_snapshot(max_age_sec=None, progress_cb=None):
     base, day = snapshot()
     if base is None or len(base) == 0:
         return None, None
+    cache_key = (now.date().isoformat(), snapshot_version(base, day))
     with _live_lock:
-        if (_live_cache["df"] is not None and _live_cache["day"] == day
+        if (_live_cache["df"] is not None and _live_cache["day"] == cache_key
                 and time.time() - _live_cache["ts"] < ttl):
             return _live_cache["df"], _live_cache["version"]
 
@@ -1576,13 +1644,14 @@ def live_snapshot(max_age_sec=None, progress_cb=None):
     global _live_running
     _live_running = True
     try:
-        return _live_snapshot_compute(base, day, ttl, now, progress_cb)
+        return _live_snapshot_compute(base, day, now, progress_cb, check_cancelled)
     finally:
         _live_running = False
         heavy_lock.release()
 
 
 def _live_apply(rec, usable, bars_by_sym, shares, today, day):
+    rec = {**rec, "close_factors_as_of": day, "price_as_of": day}
     sym = rec.get("symbol")
     q = usable.get(sym)
     if q is None:
@@ -1595,9 +1664,9 @@ def _live_apply(rec, usable, bars_by_sym, shares, today, day):
         return None
     bars = bars_by_sym.get(sym)
     if bars is None or len(bars) == 0:
-        rec = dict(rec)
+        prev = _f(q.get("prev_close")) or _f(rec.get("close" if day < today else "prev_close"))
         rec["close"] = last
-        prev = _f(rec.get("prev_close"))
+        rec["price_as_of"] = today
         if prev:
             rec["change_pct"] = (last / prev - 1) * 100
         return rec
@@ -1607,19 +1676,15 @@ def _live_apply(rec, usable, bars_by_sym, shares, today, day):
     fs = (shares.get(sym) or (None, None))[0]
     feats = compute_factors(patched, sym, rec.get("name"), float_shares=fs)
     if feats:
-        for k in ("chip_profit", "chip_concentration", "chip_avg_cost", "above_chip_cost"):
-            if rec.get(k) is not None:
-                feats[k] = rec.get(k)      # 筹码不重算 (成本高), 沿用收盘口径
-        feats["trade_date"] = day
-        return feats
+        return {**rec, **feats, "trade_date": today, "price_as_of": today}
     # A failed quality check cannot fall back to yesterday's selectable factors.
     return None if patched.attrs.get("ohlc_invalid") else rec
 
 
-def _live_snapshot_compute(base, day, ttl, now, progress_cb):
+def _live_snapshot_compute(base, day, now, progress_cb, check_cancelled=None):
     today = now.date().isoformat()
     _log_rss("盘中因子开始")
-    quotes = _fetch_quotes(list(base["symbol"]), progress_cb=progress_cb)
+    quotes = _fetch_quotes(list(base["symbol"]), progress_cb=progress_cb, check_cancelled=check_cancelled)
     if not quotes:
         return None, None
     # 当日有成交的快照交给 _live_apply 校验 OHLC; 非法 last_price 也必须
@@ -1638,7 +1703,9 @@ def _live_snapshot_compute(base, day, ttl, now, progress_cb):
 
     def _flush():
         bars_by_sym = load_bars_many(chunk_syms) if chunk_syms else {}
-        for rec in chunk:
+        for i, rec in enumerate(chunk):
+            if check_cancelled and i % 20 == 0:
+                check_cancelled()
             result = _live_apply(rec, usable, bars_by_sym, shares, today, day)
             if result is not None:
                 rows.append(result)
@@ -1654,36 +1721,27 @@ def _live_snapshot_compute(base, day, ttl, now, progress_cb):
             _flush()
     if chunk:
         _flush()
+    if check_cancelled:
+        check_cancelled()
     df = pd.DataFrame(rows) if rows else base.iloc[:0].copy()
-    # 版本带时段桶: 结果去重 (screener cache_key) 会随桶滚动, 不会整天复用同一份盘中结果
-    bucket = int(time.time() // max(60.0, ttl))
-    version = f"{day}+live@{bucket}"
+    base_version = snapshot_version(base, day)
+    version = f"{base_version}+live@{today}.{uuid.uuid4().hex}"
     with _live_lock:
-        _live_cache.update({"day": day, "ts": time.time(), "df": df, "version": version})
+        _live_cache.update({"day": (today, base_version), "ts": time.time(), "df": df, "version": version})
     log.info("盘中因子表已刷新: %d 只, %.1fs, 版本 %s", len(df), time.time() - t0, version)
     _log_rss("盘中因子结束")
     return df, version
 
 
 def _quote_is_today(quote, today):
-    """快照能当今日 bar: 成交量 > 0; 带时间戳时日期必须是 today。
-
-    与 market._daily_bar_from_quote 同一口径。停牌/上一交易日残留 (volume=0 或
-    时间戳不是今天) 不能拼上去, 否则量比、振幅、KDJ 会失真。
-    """
-    import datetime as dt_mod
-    ts = (quote or {}).get("timestamp")
-    if ts is not None:
-        try:
-            ts_date = dt_mod.datetime.fromtimestamp(
-                float(ts), dt_mod.timezone(dt_mod.timedelta(hours=8))
-            ).date().isoformat()
-        except (TypeError, ValueError, OSError, OverflowError):
-            ts_date = None
-        if ts_date is not None and ts_date != str(today)[:10]:
-            return False
-    vol = _f((quote or {}).get("volume"))
-    return vol is not None and vol > 0
+    """只将有成交且可确认属于当天的快照拼进当日日 K。"""
+    from market import _safe_epoch
+    quote = quote or {}
+    ts = _safe_epoch(quote.get("timestamp"))
+    volume = _f(quote.get("volume"))
+    if ts is None or volume is None or volume <= 0:
+        return False
+    return datetime.fromtimestamp(ts, timezone(timedelta(hours=8))).date().isoformat() == str(today)[:10]
 
 
 def _patch_last_bar(bars, today, quote, last):
@@ -1714,22 +1772,71 @@ def _patch_last_bar(bars, today, quote, last):
     return df
 
 
-def _fetch_quotes(symbols, progress_cb=None):
+_live_quote_slot = threading.BoundedSemaphore(1)
+
+
+def _live_quote_batch(af, chunk, timeout, check_cancelled):
+    """允许取消等待；SDK 已发出的请求限一条，结束时归还槽位。"""
+    if not _live_quote_slot.acquire(blocking=False):
+        raise TimeoutError("上一批盘中快照仍在返回")
+    done = threading.Event()
+    result = {}
+
+    def fetch():
+        try:
+            result["data"] = af.quotes.get(symbols=list(chunk), to_dataframe=True)
+        except Exception as exc:
+            result["error"] = exc
+        finally:
+            _live_quote_slot.release()
+            done.set()
+
+    try:
+        threading.Thread(target=fetch, name="factor-live-quotes", daemon=True).start()
+    except Exception:
+        _live_quote_slot.release()
+        raise
+    deadline = time.monotonic() + timeout
+    while not done.is_set():
+        if check_cancelled:
+            check_cancelled()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("盘中快照数据源超时")
+        done.wait(min(0.5, left))
+    if "error" in result:
+        raise result["error"]
+    return result["data"]
+
+
+def _fetch_quotes(symbols, progress_cb=None, check_cancelled=None):
     """批量快照 (live_quote_rate 限速, 不占满实时快照额度) → {symbol: quote}。
 
     progress_cb(done, total) 给选股任务写进度: 全市场约 79 批、要几分钟,
     不回报的话页面一直显示「扫描中 0/?」。
     """
-    import feed as feed_mod
+    import af_limits
     import market
     af = market.get_af()
-    bucket = feed_mod.TokenBucket(rate_per_min=live_quote_rate())
+    bucket = af_limits.shared_endpoint_budget("quotes_symbol", allocation="screener", rate=live_quote_rate())
     out = {}
     chunks = [symbols[i:i + BATCH_SIZE] for i in range(0, len(symbols), BATCH_SIZE)]
     for i, chunk in enumerate(chunks, 1):
-        _acquire_token(bucket)
+        # 滚动预算在一分钟内释放；超过一个窗口仍拿不到令牌时回退收盘口径。
+        deadline = time.monotonic() + 65.0
+        while True:
+            if check_cancelled:
+                check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("盘中快照取令牌超时")
+            if bucket.try_acquire(lock_wait_s=min(0.5, remaining)):
+                break
+            time.sleep(min(0.5, max(0, deadline - time.monotonic())))
         try:
-            df = af.quotes.get(symbols=list(chunk), to_dataframe=True)
+            df = _live_quote_batch(af, chunk, market.AF_TIMEOUT_SEC, check_cancelled)
+        except (TimeoutError, LiveScanCancelled):
+            raise
         except Exception as e:
             log.warning("盘中快照拉取失败: %s", e)
             continue
@@ -1828,7 +1935,7 @@ def should_build(now=None):
     # 18:00 前强制构建的当日快照会缺龙虎榜/质押, 到点后必须再覆盖, 不能当 already_done
     if row and row["state"] == "done" and not _provisional_needs_rebuild(row, now):
         return False, "already_done"
-    if (current_version() or "") >= day and not _provisional_needs_rebuild(row, now):
+    if (latest_snapshot_day() or "") >= day and not _provisional_needs_rebuild(row, now):
         # 目标日已有快照 (构建记录被清理/由旧版本产出) → 视为已完成
         return False, "already_done"
     if row and int(row["attempts"] or 0) >= MAX_ATTEMPTS:

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-""" /api/health 测试: loopback 明细 / 非 loopback 最小载荷 / 令牌桶豁免 /
+""" /api/health 测试: 管理员明细 / 公开最小载荷 / 令牌桶豁免 /
 DB 探活短缓存 / DB 失败降级 / last_error 脱敏 / 异常时 503。
 
 运行:
@@ -39,6 +39,7 @@ class HealthApiTest(unittest.TestCase):
         trades.init_db(cls._db)
         from app import create_app
         cls.app = create_app()
+        cls.admin_token, _ = trades.create_session(trades.create_user("health_admin", "secret123", is_admin=True))
         import api.market as api_market
         cls.api_market = api_market
 
@@ -55,12 +56,14 @@ class HealthApiTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def _client(self, remote=None):
-        return self.app.test_client()
+    def _admin_client(self):
+        client = self.app.test_client()
+        client.set_cookie("session", self.admin_token)
+        return client
 
-    def test_loopback_returns_full_checks(self):
+    def test_admin_returns_full_checks(self):
         with mock.patch("monitor.get_status", return_value=_status()):
-            r = self._client().get("/api/health")
+            r = self._admin_client().get("/api/health")
         self.assertEqual(r.status_code, 200)
         body = r.get_json()
         self.assertTrue(body["ok"])
@@ -86,6 +89,7 @@ class HealthApiTest(unittest.TestCase):
         r = self.app.test_client().get("/api/health")
         self.assertIn(r.status_code, (200, 503))
         self.assertIn("ok", r.get_json())
+        self.assertNotIn("checks", r.get_json())
 
     def test_rate_limit_exempt(self):
         with mock.patch.object(security, "_rate_limit_tokens", 0.0), \
@@ -122,10 +126,10 @@ class HealthApiTest(unittest.TestCase):
             r = self.app.test_client().get("/api/health")
         self.assertEqual(r.status_code, 503)
 
-    def test_last_error_is_redacted_in_loopback_details(self):
+    def test_last_error_is_redacted_in_admin_details(self):
         st = _status(last_error="upstream token=abcd1234 failed")
         with mock.patch("monitor.get_status", return_value=st):
-            r = self.app.test_client().get("/api/health")
+            r = self._admin_client().get("/api/health")
         self.assertNotIn("abcd1234", r.get_data(as_text=True))
         self.assertIsNotNone(r.get_json()["checks"]["monitor"]["last_error"])
 
