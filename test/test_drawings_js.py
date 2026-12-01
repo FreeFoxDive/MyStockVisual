@@ -224,6 +224,31 @@ class TestDrawingsGeom(unittest.TestCase):
         self.assertAlmostEqual(g["c"][2], 460.0)
         self.assertAlmostEqual(g["c"][3], 0.0)
 
+    def test_poly_hit_only_visible_segments_and_original_handles(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          const ctx = {n: bars.length, dateMap: D.buildDateIndexMap(bars), bars};
+          const P = {x: i => 20 * i, y: p => p, grid: {left: 43, right: 150, top: 0, bottom: 100}};
+          const point = (i, p) => D.pointFromIdx(i, p, ctx.dateMap, ctx.n);
+          const before = {type: 'poly', points: [point(1, 20), point(2, 60)]};
+          const crosses = {type: 'poly', points: [point(2, 50), point(6, 50), point(9, 50)]};
+          const gap = {type: 'poly', points: [point(3, 30), {t: '2025-12-01', p: 80}, point(7, 30)]};
+          return {
+            offscreen: [8,24].map(r => D.hitTest(before, P, ctx, 44, 60, r)),
+            clipped: D.geom(crosses, P, ctx).segments,
+            body: D.hitTest(crosses, P, ctx, 44, 50, 24),
+            visibleHandle: D.hitTest(crosses, P, ctx, 119, 50),
+            gap: D.geom(gap, P, ctx).segments,
+            gapHit: D.hitTest(gap, P, ctx, 100, 30),
+          };
+        })()""")
+        self.assertEqual(out["offscreen"], [None, None])
+        self.assertEqual(out["clipped"], [[43, 50, 120, 50], [120, 50, 150, 50]])
+        self.assertEqual(out["body"]["part"], "body")
+        self.assertEqual(out["visibleHandle"]["part"], "h1")
+        self.assertEqual(out["gap"], [])
+        self.assertIsNone(out["gapHit"])
+
     def test_hline_vline_geom(self):
         bars = make_klines()
         h = {"id": "h", "type": "hline", "points": [{"t": bars[0]["date"], "p": 15, "off": 0}],
@@ -332,6 +357,89 @@ class TestDrawingsSmart(unittest.TestCase):
         self.assertIsNone(out["unknownType"], "未知类型直接丢弃 (服务器回载数据防御)")
         self.assertTrue(out["ok"]["id"])
         self.assertEqual(out["ok"]["style"]["color"], "#e6a23c")
+
+    def test_poly_segment_area_and_divergence(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          [3,-2,5,-4,1,-1,1,-2,0,0].forEach((h, i) => bars[i].macd_hist = h);
+          const ctx = {bars, n: bars.length, dateMap: D.buildDateIndexMap(bars)};
+          const points = [10,14,11,16,9].map((p,j) => D.pointFromIdx(2*j,p,ctx.dateMap,ctx.n));
+          const at = i => D.polySegmentsAt({points}, i, ctx);
+          const cases = {up: at(5)[0], down: at(7)[0], pivot: at(4).map(s => s.number),
+            outside: at(9), first: at(1)[0]};
+          points.reverse();
+          cases.reverse = at(5)[0];
+          points.reverse();
+          points[3].p = 14;
+          cases.noHigh = at(5)[0];
+          points[3].p = 16;
+          bars[5].macd_hist = 7;
+          cases.stronger = at(5)[0];
+          bars[5].macd_hist = null;
+          cases.missing = at(5)[0];
+          bars[5].macd_hist = 0;
+          bars[0].macd_hist = bars[2].macd_hist = 0;
+          cases.zeroBase = at(5)[0];
+          points[0].t = '2025-12-31';
+          cases.unloaded = at(1)[0];
+          points[4] = {t: null, off: 2, p: 9};
+          cases.future = at(9)[0];
+          return cases;
+        })()""")
+        up = out["up"]
+        self.assertEqual((up["start"]["date"], up["end"]["date"]), ("2026-01-05", "2026-01-07"))
+        self.assertEqual((up["delta"], up["area"], up["reference"], up["divergence"]), (5, 2, 1, .75))
+        down = out["down"]
+        self.assertEqual((down["delta"], down["area"], down["divergence"]), (-7, 2, .5))
+        self.assertEqual(out["pivot"], [2, 3])
+        self.assertEqual(out["outside"], [])
+        self.assertNotIn("reference", out["first"])
+        self.assertEqual(out["reverse"]["divergence"], .75)
+        for key in ("noHigh", "stronger"):
+            self.assertEqual(out[key]["divergence"], 0)
+        for key in ("missing", "unloaded", "future"):
+            self.assertIsNone(out[key]["area"])
+        for key in ("missing", "zeroBase", "future"):
+            self.assertNotIn("divergence", out[key])
+
+    def test_poly_anchor_keeps_date_when_history_window_rolls(self):
+        out = run_expr("""(() => {
+          const all = Array.from({length: 19}, (_, i) => ({
+            date: '2026-01-' + String(i + 1).padStart(2, '0'), macd_hist: 1
+          }));
+          const oldMap = D.buildDateIndexMap(all.slice(0, 10));
+          const first = D.pointFromIdx(6, 10, oldMap, 10);
+          const last = D.pointFromIdx(9, 15, oldMap, 10);
+          const d = {type: 'poly', points: [first, last]};
+          const context = bars => ({bars, n: bars.length, dateMap: D.buildDateIndexMap(bars)});
+          const rolled = context(all.slice(8, 18));
+          const restored = context(all.slice(6, 18));
+          const gap = context(all.slice(5, 10).filter(bar => bar.date !== first.t));
+          const past = context(all.slice(10));
+          const P = {x: i => 1.5 + 3 * i, y: p => p, grid: {left: 0, right: 30, top: 0, bottom: 20}};
+          return {
+            overlap: D.polySegmentsAt(d, 0, rolled)[0],
+            end: D.polySegmentsAt(d, 1, rolled)[0],
+            after: D.polySegmentsAt(d, 4, rolled),
+            entirelyBefore: D.polySegmentsAt(d, 4, past),
+            rolledOutHits: [8,24].map(radius => D.hitTest(d, P, past, 2, 10, radius)),
+            restored: D.polySegmentsAt(d, 2, restored)[0],
+            beforeGap: D.polySegmentsAt(d, 0, gap),
+            insideGap: D.polySegmentsAt(d, 1, gap)[0],
+            geom: D.geom(d, P, rolled).segments,
+          };
+        })()""")
+        for key in ("overlap", "end", "restored", "insideGap"):
+            hit = out[key]
+            self.assertEqual((hit["start"]["date"], hit["end"]["date"]), ("2026-01-07", "2026-01-10"))
+            self.assertEqual((hit["dir"], hit["delta"]), (1, 5))
+        for key in ("after", "entirelyBefore", "beforeGap"):
+            self.assertEqual(out[key], [])
+        self.assertIsNone(out["overlap"]["area"])
+        self.assertIsNone(out["insideGap"]["area"])
+        self.assertEqual(out["restored"]["area"], 4)
+        self.assertEqual(out["geom"], [])
+        self.assertEqual(out["rolledOutHits"], [None, None])
 
     def test_value_at(self):
         # bars: 10 根, close = 10..19; 线锚 (0,10) → (9,19) (即 close 线)

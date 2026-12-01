@@ -1629,7 +1629,8 @@ const STATE = {
 };
 
 const MINUTE_PERIODS = ['1m', '5m', '15m', '30m', '60m'];
-const MINUTE_COUNTS = { '1m': 1200, '5m': 480, '15m': 320, '30m': 320, '60m': 1000 };
+// A 股 30 分钟 K 线每天 8 根，取 70 个交易日以覆盖三个自然月。
+const MINUTE_COUNTS = { '1m': 1200, '5m': 480, '15m': 320, '30m': 560, '60m': 1000 };
 // 日K: 3年可见 (3×252) + RSI 收敛 warmup 250
 const DAILY_COUNT = 3 * 252 + 250; // 1006
 const ALL_PERIODS = ['intraday', '1d', '1w', '1M', ...MINUTE_PERIODS];
@@ -7548,8 +7549,9 @@ function drawCtx() {
   if (!drawSupported()) return null;
   const dateMapKey = STATE.period + ':' + STATE.klineData.klines[STATE.klineData.klines.length - 1].date
     + ':' + STATE.klineData.klines.length;
-  if (!STATE.draw._dateMap || STATE.draw._dateMapKey !== dateMapKey) {
+  if (STATE.draw._dateMapBars !== STATE.klineData.klines || STATE.draw._dateMapKey !== dateMapKey) {
     STATE.draw._dateMap = Drawings.buildDateIndexMap(STATE.klineData.klines, STATE.period);
+    STATE.draw._dateMapBars = STATE.klineData.klines;
     STATE.draw._dateMapKey = dateMapKey;
   }
   return {
@@ -7633,6 +7635,25 @@ const DRAW_SHORT_LABELS = {
   channel: '通道线', regression: '回归中线',
 };
 
+function polySegmentTooltipHtml(s, color) {
+  const direction = s.dir > 0 ? '上升' : s.dir < 0 ? '下降' : s.delta === 0 ? '水平' : '垂直';
+  const endpoint = pt => `${escHtml(pt.date || '预测区')} · ${fmtPrice3(pt.p)}`;
+  const lineColor = /^#[\da-f]{6}$/i.test(color) ? color : 'inherit';
+  let html = `<div style="color:${lineColor}">折线第 ${s.number} 段 · ${direction}</div>`
+    + `<div>起点 ${endpoint(s.start)}<br>终点 ${endpoint(s.end)}</div>`
+    + `<div>高度差 ${s.delta > 0 ? '+' : ''}${fmtPrice3(s.delta)}</div>`;
+  if (s.dir) {
+    html += `<div>MACD ${s.dir > 0 ? '红' : '绿'}柱面积 ${s.area == null ? '数据不足' : s.area.toFixed(3)}</div>`;
+  }
+  if (s.reference != null) {
+    const result = s.divergence == null ? '无法比较'
+      : s.divergence === 0 ? '不背驰'
+      : `${s.dir > 0 ? '顶' : '底'}背驰 · 面积缩小 ${(s.divergence * 100).toFixed(1)}%`;
+    html += `<div>对比第 ${s.reference} 段　${result}</div>`;
+  }
+  return html;
+}
+
 function drawingCrossTooltipHtml(idx, close) {
   const dr = STATE.draw;
   if (!dr || !dr.visible) return '';
@@ -7652,6 +7673,10 @@ function drawingCrossTooltipHtml(idx, close) {
     rows.push(`<div><span style="color:${color}">${escHtml(label)}</span> <b>${fmtPrice3(val)}</b>${pctHtml}</div>`);
   };
   dr.drawings.forEach(d => {
+    if (d.type === 'poly') {
+      Drawings.polySegmentsAt(d, idx, ctx).forEach(s => rows.push(polySegmentTooltipHtml(s, d.style.color)));
+      return;
+    }
     const label = DRAW_SHORT_LABELS[d.type];
     if (!label) return;
     const mon = (d.monitor && d.monitor.enabled && d.name) ? '🔔' + d.name + '·' : '';
@@ -8470,9 +8495,15 @@ function paintDrawing(c2, d, P, ctx, selected, tags) {
       if (tags) tags.push(tag); else paintTag(c2, tag.text, tag.x, tag.y, tag.bg, P.grid);
       break;
     case 'poly': {
-      if (g.pts.length < 2) break;
+      if (!g.segments.length) break;
       c2.beginPath();
-      g.pts.forEach((p, i) => i ? c2.lineTo(p.x, p.y) : c2.moveTo(p.x, p.y));
+      let previous;
+      for (const line of g.segments) {
+        const [x1, y1, x2, y2] = line;
+        if (!previous || x1 !== previous[2] || y1 !== previous[3]) c2.moveTo(x1, y1);
+        c2.lineTo(x2, y2);
+        previous = line;
+      }
       c2.strokeStyle = color; c2.lineWidth = width; c2.setLineDash(dash);
       c2.stroke(); c2.setLineDash([]);
       break;
@@ -8546,7 +8577,7 @@ function paintDrawing(c2, d, P, ctx, selected, tags) {
     if (tags) tags.push(tag); else paintTag(c2, tag.text, tag.x, tag.y, tag.bg, P.grid);
   }
   if (selected) {
-    Drawings.handlesOf(d, P, ctx).forEach(h => paintHandle(c2, h.x, h.y, color));
+    Drawings.handlesOf(d, P, ctx, g).forEach(h => { if (h) paintHandle(c2, h.x, h.y, color); });
   }
 }
 
@@ -8883,6 +8914,17 @@ function onDrawMouseDown(e) {
   } else redrawDrawings();
 }
 
+// 行情滚动和补页都可能发生在两次指针事件之间，包括松手前的最后一帧。
+function cancelHiddenPolyDrag(d, info) {
+  if (d?.type !== 'poly') return false;
+  const ctx = info?.ctx ?? drawCtx();
+  const P = info?.P ?? (ctx && drawMapper());
+  if (P && Drawings.handlesOf(d, P, ctx)[STATE.draw.drag.ptIdx]) return false;
+  cancelDrawGesture();
+  selectDrawing(null);
+  return true;
+}
+
 function onDrawMouseMove(e) {
   if (!STATE.draw.enabled) return;
   const info = drawPointer(e);
@@ -8913,6 +8955,7 @@ function onDrawMouseMove(e) {
   if (dr.drag) {
     const d = dr.drawings.find(x => x.id === dr.drag.id);
     if (d) {
+      if (cancelHiddenPolyDrag(d, info)) return;
       d.points[dr.drag.ptIdx] = Drawings.pointFromIdx(snapped.idx, snapped.price, info.ctx.dateMap, info.ctx.n);
       d.points[dr.drag.ptIdx].p = snapped.price;
       redrawDrawings();
@@ -8932,6 +8975,7 @@ function onDrawMouseUp() {
   const dr = STATE.draw;
   if (!dr.drag) return;
   const d = dr.drawings.find(x => x.id === dr.drag.id);
+  if (cancelHiddenPolyDrag(d)) return;
   if (d && JSON.stringify(d.points) !== JSON.stringify(dr.drag.before)) {
     dr.undo.push({ op: 'move', id: d.id, before: dr.drag.before, after: JSON.parse(JSON.stringify(d.points)) });
     if (dr.undo.length > 50) dr.undo.shift();
@@ -9348,8 +9392,8 @@ function drawAvoidRect(d, P, ctx) {
     return { x: g.x - gap, y: P.grid.top, w: gap * 2, h: Math.max(1, P.grid.bottom - P.grid.top) };
   }
   const pts = [];
-  const hs = (Drawings && Drawings.handlesOf) ? (Drawings.handlesOf(d, P, ctx) || []) : [];
-  hs.forEach(h => _chromePts(pts, h.x, h.y));
+  const hs = (Drawings && Drawings.handlesOf) ? (Drawings.handlesOf(d, P, ctx, g) || []) : [];
+  hs.forEach(h => { if (h) _chromePts(pts, h.x, h.y); });
   if (g) {
     if (g.kind === 'seg') {
       _chromePts(pts, g.x1, g.y1); _chromePts(pts, g.x2, g.y2);
@@ -9373,7 +9417,10 @@ function drawAvoidRect(d, P, ctx) {
       _chromePts(pts, g.a.x, g.a.y); _chromePts(pts, g.b.x, g.b.y);
       _chromePts(pts, g.a.x + g.dx, g.a.y + g.dy); _chromePts(pts, g.b.x + g.dx, g.b.y + g.dy);
     } else if (g.kind === 'poly') {
-      (g.pts || []).forEach(p => _chromePts(pts, p.x, p.y));
+      for (const [x1, y1, x2, y2] of g.segments) {
+        _chromePts(pts, x1, y1);
+        _chromePts(pts, x2, y2);
+      }
     } else if (g.kind === 'text') {
       _chromePts(pts, g.x, g.y);
     }
@@ -9399,7 +9446,13 @@ function positionDrawMenu() {
   const P = drawMapper();
   if (!P) return;
   const avoid = drawAvoidRect(d, P, ctx);
-  if (!avoid) return;
+  if (!avoid) {
+    if (d.type === 'poly') {
+      if (STATE.draw.drag) cancelDrawGesture();
+      selectDrawing(null);
+    }
+    return;
+  }
   const wrap = document.getElementById('chart-wrap');
   const pos = placeDrawChrome(
     { w: menu.offsetWidth, h: menu.offsetHeight }, avoid, drawChromeBounds(wrap));

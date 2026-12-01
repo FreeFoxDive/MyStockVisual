@@ -51,6 +51,7 @@ _EXTRACT = [
     "adoptSuggest", "loadDrawings",
     # selectDrawing 会顺带重算拖拽平移锁 (真身, 别用桩: 见 test_draw_pan_lock_js.py)
     "drawPanLocked", "applyDrawPanLock",
+    "cancelDrawGesture", "cancelHiddenPolyDrag", "onDrawMouseUp",
 ]
 
 # 假 DOM: 每个 id 一个元素, 只带这些控件真正用到的字段。
@@ -132,6 +133,20 @@ const actions = {
   pushUndo: (op) => { STATE.draw.undo.push(op); },
   staleSelect: () => { STATE.draw.selectedId = 'ghost'; },   // 选中 id 指向已不在列表里的对象
   positionOnly: () => positionDrawMenu(),
+  releaseHiddenPoly: () => {
+    // 收到新窗口后还没重绘，旧选区和最后一次 move 的预览都仍在；直接收到 pointerup。
+    const original = [{t: '2026-01-07', p: 10, off: -3}, {t: '2026-01-10', p: 15, off: 0}];
+    const d = {id: 'poly', type: 'poly', points: [{...original[0], p: 11}, original[1]]};
+    STATE.draw.drawings = [d];
+    STATE.draw.selectedId = d.id;
+    STATE.draw.drag = {id: d.id, ptIdx: 0, before: original};
+    el('draw-menu').style.display = 'flex';
+    onDrawMouseUp();
+    const assert = require('node:assert/strict');
+    assert.deepEqual(d.points, original);
+    assert.equal(STATE.draw.drag, null);
+    assert.equal(drawPanLocked(), false);
+  },
   reload: async () => { await loadDrawings(); },
   failFetch: () => { fetchOk = false; },
   okFetch: () => { fetchOk = true; },
@@ -171,6 +186,11 @@ class UiTeardownBehaviorTest(unittest.TestCase):
         self.assertEqual(out[1]["menu"], "flex", "选中后菜单要出来 (前置条件)")
         self.assertEqual(out[2]["ids"], [])
         self._assert_clean(out[2], "删除选中画线后")
+
+    def test_pointerup_before_repaint_rolls_back_offscreen_anchor(self):
+        step, = self._run([["releaseHiddenPoly"]])
+        self._assert_clean(step, "折线在松手前滚出窗口")
+        self.assertEqual(step["undo"], 0)
 
     def test_delete_closes_price_input_session(self):
         out = self._run([["add", "d1"], ["select", "d1"], ["priceEdit", "d1"], ["delete"]])

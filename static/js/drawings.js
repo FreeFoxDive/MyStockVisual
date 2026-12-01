@@ -122,13 +122,15 @@
     return { map: map, dates: dates, bucket: bucket, period: period || null };
   }
 
-  function resolveIdx(pt, dateMap, n) {
+  function datedIdx(pt, dateMap) {
     if (pt.t != null && dateMap.map[pt.t] !== undefined) return dateMap.map[pt.t];
     if (pt.t != null && dateMap.bucket) {
-      var idx = dateMap.bucket[periodBucket(pt.t, dateMap.period)];
-      if (idx !== undefined) return idx;
+      return dateMap.bucket[periodBucket(pt.t, dateMap.period)];
     }
-    return n - 1 + (pt.off || 0);
+  }
+
+  function resolveIdx(pt, dateMap, n) {
+    return datedIdx(pt, dateMap) ?? (n - 1 + (pt.off || 0));
   }
 
   /** 屏幕位置 → 锚点: 过去锚点记日期(优先粘附), 未来锚点记 off。 */
@@ -380,6 +382,75 @@
     return { bars: bars, days: days, pct: pct, dp: p2 - p1 };
   }
 
+  // 柱面积取同色柱的绝对值，含两个端点。窗口只覆盖了部分线段时不能用部分和判背驰。
+  function segmentMacdArea(segment, bars) {
+    if (!segment.dir || !segment.start.loaded || !segment.end.loaded) return null;
+    let area = 0;
+    for (let i = segment.start.i; i <= segment.end.i; i++) {
+      const hist = bars[i].macd_hist;
+      if (!Number.isFinite(hist)) return null;
+      area += Math.max(0, hist * segment.dir);
+    }
+    return area;
+  }
+
+  function polyPoint(pt, ctx) {
+    const { dateMap } = ctx;
+    const dated = datedIdx(pt, dateMap);
+    if (dated !== undefined || pt.t == null) {
+      const i = dated ?? resolveIdx(pt, dateMap, ctx.n);
+      return { i, p: pt.p, date: dateMap.dates[i], loaded: !!ctx.bars[i] };
+    }
+    // 有日期的锚点可能因窗口滚动而缺失。按日期落到两根 bar 之间或窗口之外。
+    const key = periodBucket(pt.t, dateMap.period) ?? pt.t;
+    let lo = 0;
+    let hi = dateMap.dates.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const date = dateMap.dates[mid];
+      const barKey = periodBucket(date, dateMap.period) ?? date;
+      if (barKey < key) lo = mid + 1;
+      else hi = mid;
+    }
+    return { i: lo === 0 ? -1 : lo - 0.5, p: pt.p, date: pt.t, loaded: false };
+  }
+
+  function comparePolyPoints(a, b) {
+    // 同一行情缺口内的锚点共用投影位置，仍按原日期排序。
+    return a.i - b.i || (a.date || '').localeCompare(b.date || '');
+  }
+
+  function polySegmentsAt(d, idx, ctx) {
+    const points = d.points.map(pt => polyPoint(pt, ctx));
+    const segments = points.slice(1).map((point, j) => {
+      const other = points[j];
+      const order = comparePolyPoints(other, point);
+      const [start, end] = order <= 0 ? [other, point] : [point, other];
+      const delta = end.p - start.p;
+      const dir = order === 0 ? 0 : Math.sign(delta);
+      return { number: j + 1, start, end, delta, dir };
+    });
+    const hits = [];
+    segments.forEach((segment, j) => {
+      if (idx < segment.start.i || idx > segment.end.i) return;
+      segment.area = segmentMacdArea(segment, ctx.bars);
+      // 反向画的折线中，时间更早的参照段在数组右侧。
+      const previous = [segments[j - 2], segments[j + 2]].find(s =>
+        s && segment.dir && s.dir === segment.dir && comparePolyPoints(s.end, segment.start) < 0);
+      if (previous) {
+        segment.reference = previous.number;
+        const base = segmentMacdArea(previous, ctx.bars);
+        if (base > 0 && segment.area !== null) {
+          const newExtreme = (segment.end.p - previous.end.p) * segment.dir > 0;
+          const shrink = (base - segment.area) / base;
+          segment.divergence = newExtreme && shrink > 1e-12 ? shrink : 0;
+        }
+      }
+      hits.push(segment);
+    });
+    return hits;
+  }
+
   /** 多空仓位盒盈亏比: |目标-入场| / |入场-止损| */
   function rrOf(entry, target, stop) {
     var risk = Math.abs(entry - stop);
@@ -410,7 +481,33 @@
     };
   }
 
+  function polyGeom(d, P, ctx) {
+    // 日期缺失时只知道锚点的先后，无法确定相隔多少根 bar。等补页取回端点再画这一段。
+    const points = d.points.map(pt => {
+      const i = pt.t == null ? resolveIdx(pt, ctx.dateMap, ctx.n) : datedIdx(pt, ctx.dateMap);
+      if (i === undefined) return null;
+      const x = P.x(i), y = P.y(pt.p);
+      return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+    });
+    const segments = [];
+    const handles = Array(points.length).fill(null);
+    const { left, right, top, bottom } = P.grid;
+    const inside = p => p.x >= left && p.x <= right && p.y >= top && p.y <= bottom;
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1], b = points[i];
+      if (!a || !b) continue;
+      const visible = clipSeg(a.x, a.y, b.x, b.y, P.grid);
+      if (!visible) continue;
+      segments.push(visible);
+      // 手柄保留原锚点序号；裁剪出来的交点不能拖。
+      if (inside(a)) handles[i - 1] = a;
+      if (inside(b)) handles[i] = b;
+    }
+    return { kind: 'poly', segments, handles };
+  }
+
   function geom(d, P, ctx) {
+    if (d.type === 'poly') return polyGeom(d, P, ctx);
     var n = ctx.n;
     var rp = d.points.map(function (pt) {
       return { idx: resolveIdx(pt, ctx.dateMap, n), p: pt.p };
@@ -423,8 +520,6 @@
         return { kind: 'hline', y: P.y(rp[0].p), price: rp[0].p, raw: { x: P.grid.left + (P.grid.right - P.grid.left) * 0.7, y: P.y(rp[0].p) } };
       case 'vline':
         return { kind: 'vline', x: P.x(rp[0].idx), raw: { x: P.x(rp[0].idx), y: P.grid.top + (P.grid.bottom - P.grid.top) * 0.3 } };
-      case 'poly':
-        return { kind: 'poly', pts: rp.map(function (r) { return { x: P.x(r.idx), y: P.y(r.p) }; }) };
       case 'rect': {
         var xa = P.x(rp[0].idx), ya = P.y(rp[0].p);
         var xb = P.x(rp[1].idx), yb = P.y(rp[1].p);
@@ -493,15 +588,14 @@
   }
 
   /** 可编辑锚点手柄 (像素) */
-  function handlesOf(d, P, ctx) {
-    var g = geom(d, P, ctx);
+  function handlesOf(d, P, ctx, g = geom(d, P, ctx)) {
     if (!g) return [];
     switch (d.type) {
       case 'trend': case 'ray': case 'arrow':
         return [g.raw1, g.raw2];
       case 'hline': return [g.raw];
       case 'vline': return [g.raw];
-      case 'poly': return g.pts;
+      case 'poly': return g.handles;
       case 'rect': return [g.raw1, g.raw2];
       case 'channel': return g.raw;
       case 'fib': return [g.raw1, g.raw2];
@@ -515,17 +609,18 @@
   /** 命中测试: 返回 null 或 {part:'h0'|'h1'|...|'body', dist} */
   function hitTest(d, P, ctx, px, py, radius) {
     var hitPx = radius == null ? HIT_PX : radius;
-    var handles = handlesOf(d, P, ctx);
+    var g = geom(d, P, ctx);
+    if (!g) return null;
+    var handles = handlesOf(d, P, ctx, g);
     var bestH = null;
     for (var i = 0; i < handles.length; i++) {
+      if (!handles[i]) continue;
       var dist = Math.hypot(px - handles[i].x, py - handles[i].y);
       if (dist <= hitPx && (bestH === null || dist < bestH.dist)) {
         bestH = { part: 'h' + i, dist: dist };
       }
     }
     if (bestH) return bestH;
-    var g = geom(d, P, ctx);
-    if (!g) return null;
     var bd = null;
     function seg(x1, y1, x2, y2) {
       var v = pointSegDist(px, py, x1, y1, x2, y2);
@@ -542,9 +637,7 @@
         if (px >= P.grid.left && px <= P.grid.right) bd = Math.abs(px - g.x);
         break;
       case 'poly':
-        for (var i = 0; i < g.pts.length - 1; i++) {
-          seg(g.pts[i].x, g.pts[i].y, g.pts[i + 1].x, g.pts[i + 1].y);
-        }
+        g.segments.forEach(line => seg(...line));
         break;
       case 'rect': {
         var inX = px >= g.x && px <= g.x + g.w, inY = py >= g.y && py <= g.y + g.h;
@@ -692,6 +785,7 @@
     fibLevels: fibLevels,
     regressionFit: regressionFit,
     measureStats: measureStats,
+    polySegmentsAt: polySegmentsAt,
     rrOf: rrOf,
     geom: geom,
     handlesOf: handlesOf,

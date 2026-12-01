@@ -18,6 +18,7 @@ const vm = require('node:vm');
 const path = require('node:path');
 const root = process.argv[1];
 const realEcharts = require(path.join(root, 'vendor', 'echarts-5.5.0.min.js'));
+const Drawings = require(path.join(root, 'js', 'drawings.js'));
 const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 for (const name of [
   'loadOlderKlines', 'unpackChartRows', 'renderFetchedKline', 'klineRenderKey', 'sameKlineBars',
@@ -26,6 +27,7 @@ for (const name of [
   'buildOhlcPoint', 'isHaltBar', 'buildVolPoint', 'calcGridLayout', 'fmtVolume',
   'requestBarPatchDraw', 'patchLastBarOnChart', 'patchIndicatorLastPoints', 'buildMacdHistPoint',
   'initChart', 'chartModel', 'switchPeriod', 'resetKlineZoom', 'klineDataZoomOptions', 'scheduleChartZoomSync',
+  'drawCtx', 'drawSupported', 'drawMapper', 'priceYMapper',
 ]) {
   const source = html.match(new RegExp('^(?:async )?function ' + name + '\\([\\s\\S]*?^}', 'm'));
   if (!source) throw new Error('Missing homepage function ' + name);
@@ -33,7 +35,7 @@ for (const name of [
 }
 const noop = () => {};
 Object.assign(globalThis, {
-  STATE: {}, window: { Drawings: { FUTURE_BARS: 8 }, addEventListener: noop }, Drawings: { FUTURE_BARS: 8 },
+  STATE: {}, window: { Drawings, addEventListener: noop }, Drawings,
   document: { createElement: () => null, getElementById: id => ({ checked: id === 'chk-volume' }) },
   C: () => ({ up: '#f00', down: '#090' }), panelGridLeft: () => 60, panelGridRight: () => 20,
   effectiveMaBoll: () => ({ ma: [] }), maLineColors: () => [],
@@ -184,6 +186,25 @@ async function probe(period, position, panels = []) {
       return { duplicate, patched, corrected, restored, repeated: receive(65) };
     }
     renderFetchedKline(data);
+    if (position === 'polyHistory') {
+      // 首屏为 600..899。第 1 页还取不到第 250 根上的起点，第 2 页才取到。
+      const points = [[250, 9.5], [850, 11.5], [870, 10.5]].map(([i, p]) => ({t: date(i), p}));
+      const drawing = Drawings.createDrawing('poly', points);
+      const snapshot = () => {
+        const P = drawMapper(), ctx = drawCtx();
+        const segments = Drawings.geom(drawing, P, ctx).segments;
+        const hit = Drawings.hitTest(drawing, P, ctx, P.x(ctx.dateMap.map[date(850)]), P.y(11.5));
+        return {segments, handle: hit?.part};
+      };
+      const frames = [snapshot()];
+      for (let page = 0; page < 2; page++) {
+        const pending = loadOlderKlines();
+        deliver();
+        await pending;
+        frames.push(snapshot());
+      }
+      return frames;
+    }
     if (position.startsWith('reset')) {
       const initial = viewport();
       const clickHandler = html.match(new RegExp('<button id="btn-' + period + '"[^>]*?onclick="([^"]+)"'))[1];
@@ -308,7 +329,8 @@ async function probe(period, position, panels = []) {
   const gestureReset = await probe('1d', 'resetGesture');
   const indicators = await probe('1d', 'indicatorRefresh', ['kdj', 'rsi', 'wr', 'cci', 'macd', 'obv', 'bias', 'premium']);
   const correction = await probe('1d', 'indicatorCorrection', ['kdj']);
-  console.log(JSON.stringify({ pages: results, roundTrips, resets, nearLeft, gestureReset, indicators, correction }));
+  const polyHistory = await probe('30m', 'polyHistory');
+  console.log(JSON.stringify({ pages: results, roundTrips, resets, nearLeft, gestureReset, indicators, correction, polyHistory }));
 })().catch(error => { console.error(error.stack); process.exit(1); });
 """
 
@@ -346,6 +368,14 @@ class KlineHistoryZoomTest(unittest.TestCase):
                     if case == "drag":
                         self.assertNotEqual(before["first"], page["start"]["first"])
                         self.assertEqual(page["settled"], before)
+
+    def test_polyline_history_reveals_segment_at_real_anchor_without_moving_visible_leg(self):
+        first, partial, restored = self.results["polyHistory"]
+        self.assertEqual([len(frame["segments"]) for frame in (first, partial, restored)], [1, 1, 2])
+        for frame in (partial, restored):
+            self.assertEqual(frame["handle"], "h1")
+            for before, after in zip(first["segments"][-1], frame["segments"][-1]):
+                self.assertAlmostEqual(before, after, places=6)
 
     def test_drag_either_half_of_slider_to_history_and_back(self):
         for period, case in self.results["roundTrips"].items():

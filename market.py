@@ -723,7 +723,8 @@ class TTLCache:
 
 # 分钟 K 线 (AlphaFeed 原生周期; 不做 3m 合成)
 MINUTE_PERIODS = frozenset({"1m", "5m", "15m", "30m", "60m"})
-MINUTE_COUNTS = {"1m": 1200, "5m": 480, "15m": 320, "30m": 320, "60m": 1000}
+# 与主页同步：30 分钟取 70 个 A 股交易日，每天 8 根。
+MINUTE_COUNTS = {"1m": 1200, "5m": 480, "15m": 320, "30m": 560, "60m": 1000}
 
 # 日K 磁盘缓存 TTL (秒, 盘中/盘后)。历史序列盘中不变, 且当日 bar 每次都由实时
 # 快照重新拼 (_strip_today_bar_df → _maybe_append_today_bar), 故可远长于分钟线:
