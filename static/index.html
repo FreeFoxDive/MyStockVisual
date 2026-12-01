@@ -9417,7 +9417,8 @@ function drawAvoidRect(d, P, ctx) {
       _chromePts(pts, g.a.x, g.a.y); _chromePts(pts, g.b.x, g.b.y);
       _chromePts(pts, g.a.x + g.dx, g.a.y + g.dy); _chromePts(pts, g.b.x + g.dx, g.b.y + g.dy);
     } else if (g.kind === 'poly') {
-      for (const [x1, y1, x2, y2] of g.segments) {
+      for (const line of g.segments) {
+        const [x1, y1, x2, y2] = line;
         _chromePts(pts, x1, y1);
         _chromePts(pts, x2, y2);
       }
