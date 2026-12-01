@@ -299,6 +299,49 @@ class HlineWiringStaticTest(unittest.TestCase):
         self.assertIn("e.target.id === 'dpi-value'", self.src,
                       "全局快捷键必须给数值框让路, 否则 Esc 会被画线抢走")
 
+    def test_escape_removes_only_last_poly_point_until_draft_is_empty(self):
+        script = _extract_fn(self.src, "onDrawEscape") + "\n" + _extract_fn(self.src, "cancelDraft")
+        start = self.src.index("document.addEventListener('keydown'", self.src.index("const PERIOD_KEYS"))
+        end = self.src.index("\n  });", start) + len("\n  });")
+        script += r"""
+const assert = require('node:assert/strict');
+let onKey;
+const document = {
+  addEventListener(event, handler) { assert.equal(event, 'keydown'); onKey = handler; },
+  getElementById: () => ({ style: { display:'none' } }),
+};
+let repaints = 0;
+function redrawDrawings() { repaints++; }
+function setDrawTool(tool) { dr.tool = tool; }
+const saved = { id:'saved', type:'poly', points:[1,2,3] };
+const dr = { enabled:true, draft:{ tool:'poly', pts:[1,2,3] }, tool:'poly', drawings:[saved], _pointer:3 };
+const STATE = { draw:dr };
+""" + self.src[start:end] + r"""
+const escape = (repeat = false) => onKey({ key:'Escape', repeat, target:{ tagName:'BODY' } });
+escape();
+assert.deepEqual(dr.draft.pts, [1,2]);
+assert.equal(dr._pointer, null);
+assert.equal(repaints, 1);
+escape(true);
+assert.deepEqual(dr.draft.pts, [1,2]);
+assert.equal(repaints, 1);
+escape();
+assert.deepEqual(dr.draft.pts, [1]);
+escape();
+assert.equal(dr.draft, null);
+escape(true);
+assert.equal(dr.tool, 'poly');
+escape();
+assert.equal(dr.tool, 'select');
+dr.tool = 'channel';
+dr.draft = { tool:'channel', pts:[1,2] };
+escape();
+assert.equal(dr.draft, null);
+assert.deepEqual(dr.drawings, [saved]);
+assert.deepEqual(saved.points, [1,2,3]);
+"""
+        run_node(script)
+
     def test_state_and_listener_declared(self):
         self.assertIn("_hover: null,", self.src[self.src.index("draw: {"):])
         self.assertIn("_priceEdit: null,", self.src[self.src.index("draw: {"):])

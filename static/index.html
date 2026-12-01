@@ -7526,7 +7526,7 @@ const DRAW_TOOLS = [
   { id: 'ray',        icon: '→', title: '射线 (向右无限延伸)' },
   { id: 'hline',      icon: '─', title: '水平线 (单击, 轴上带价格标签)' },
   { id: 'vline',      icon: '│', title: '垂直线 (单击)' },
-  { id: 'poly',       icon: '⋯', title: '折线 (多点, Enter/双击结束)' },
+  { id: 'poly',       icon: '⋯', title: '折线 (Enter/双击结束, Esc撤回上一点)' },
   { id: 'rect',       icon: '▭', title: '矩形' },
   { id: 'channel',    icon: '∥', title: '平行通道 (3 点)' },
   { id: 'fib',        icon: 'ƒ', title: '斐波那契回撤' },
@@ -9722,6 +9722,13 @@ function onDrawEscape() {
   if (STATE.draw._priceEdit) { closePriceInput(true); return true; }
   if (document.getElementById('draw-monitor-input').style.display === 'block') { hideMonitorInput(); return true; }
   const dr = STATE.draw;
+  if (dr.draft?.tool === 'poly' && dr.draft.pts.length > 1) {
+    dr._input?.cancel();
+    dr.draft.pts.pop();
+    dr._pointer = null;
+    redrawDrawings();
+    return true;
+  }
   if (dr.draft) { cancelDraft(); return true; }
   if (dr.selectedId) { selectDrawing(null); return true; }
   if (dr.tool !== 'select') { setDrawTool('select'); return true; }
@@ -10540,6 +10547,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // 文本标注/水平线数值输入中: Esc/Enter 由输入框自身处理, 画线快捷键全部让路
     if (e.target && (e.target.id === 'draw-text-field' || e.target.id === 'dpi-value')) return;
     if (e.key === 'Escape') {
+      if (e.repeat && STATE.draw.enabled && STATE.draw.tool === 'poly') return;
       if (STATE.draw.enabled && onDrawEscape()) return;
       closeDropdown(); return;
     }
