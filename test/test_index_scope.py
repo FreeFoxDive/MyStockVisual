@@ -39,7 +39,7 @@ INDEX_HTML = _VISUAL_DIR / "static" / "index.html"
 # JS 内置 + 浏览器宿主 + 本页依赖的第三方全局 (ECharts/Vue/自研 UMD 模块)
 ALLOWED_GLOBALS = {
     # JS 内置
-    "Array", "Boolean", "Date", "Error", "Function", "Infinity", "JSON", "Map", "Math",
+    "Array", "Boolean", "Date", "Error", "Function", "Infinity", "Intl", "JSON", "Map", "Math",
     "NaN", "Number", "Object", "Promise", "Proxy", "Reflect", "RegExp", "Set", "String",
     "Symbol", "TypeError", "URL", "URLSearchParams", "WeakMap", "WeakSet", "decodeURIComponent",
     "encodeURIComponent", "isFinite", "isNaN", "parseFloat", "parseInt", "undefined", "NaN",
@@ -186,40 +186,45 @@ def _clean(text: str) -> str:
     return "".join(out)
 
 
-def _body_of(src: str, open_brace: int) -> tuple:
-    """从 '{' 开始按花括号配平取出函数体, 返回 (body, end_index); 传 _clean 后的文本。"""
+def _balanced_end(src: str, start: int, opening: str, closing: str) -> int:
+    """返回配对结束符之后的下标；传 _clean 后的文本。"""
     depth = 0
-    for i in range(open_brace, len(src)):
-        if src[i] == "{":
+    for i in range(start, len(src)):
+        if src[i] == opening:
             depth += 1
-        elif src[i] == "}":
+        elif src[i] == closing:
             depth -= 1
             if depth == 0:
-                return src[open_brace:i + 1], i + 1
-    raise AssertionError("花括号不配对")
+                return i + 1
+    raise AssertionError(f"{opening}{closing} 不配对")
 
 
 def _iter_functions(src: str):
     """产出顶层函数 (含箭头函数常量): (名字, 函数体, 形参文本); 传 _clean 后的文本。"""
-    patterns = [
+    patterns = (
         re.compile(r"^(?:async\s+)?function\s*([A-Za-z_$][\w$]*)?\s*\(", re.M),
-        re.compile(r"^const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^()]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{", re.M),
         re.compile(r"^const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?function\s*\(", re.M),
-    ]
-    seen = set()
+    )
+    body_start = re.compile(r"\s*\{")
     for pat in patterns:
         for m in pat.finditer(src):
-            name = m.group(1) or "<anonymous>"
-            brace = src.find("{", m.end() - 1)
-            if brace < 0:
+            # 形参里的解构和默认对象也会出现花括号，先跨过整个形参列表。
+            params_end = _balanced_end(src, m.end() - 1, "(", ")")
+            body = body_start.match(src, params_end)
+            if body is None:
                 continue
-            params = src[m.end():brace]
-            body, _ = _body_of(src, brace)
-            key = (name, brace)
-            if key in seen:
-                continue
-            seen.add(key)
-            yield name, body, params
+            brace = body.end() - 1
+            end = _balanced_end(src, brace, "{", "}")
+            yield m.group(1) or "<anonymous>", src[brace:end], src[m.end():params_end - 1]
+
+    arrows = re.compile(
+        r"^const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(\([^()]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{",
+        re.M,
+    )
+    for m in arrows.finditer(src):
+        brace = m.end() - 1
+        end = _balanced_end(src, brace, "{", "}")
+        yield m.group(1), src[brace:end], m.group(2)
 
 
 def _scan_identifiers(clean: str):
@@ -301,6 +306,20 @@ class InlineScriptScopeTest(unittest.TestCase):
         issues = find_scope_issues(self.src)
         detail = "\n".join(f"  {fn}() 引用未定义 {ident}: {ctx}" for fn, ident, ctx in issues[:20])
         self.assertEqual(issues, [], f"函数体引用了不在作用域内的标识符:\n{detail}")
+
+    def test_checker_reads_body_after_destructured_parameters(self):
+        src = """\
+function format({ data, ownerId, direction }, formatOptions = Object.freeze({})) {
+  return new Intl.NumberFormat(ownerId, formatOptions).format(data * direction);
+}
+const formatArrow = ({ data }) => {
+  return data;
+};
+"""
+        self.assertEqual(find_scope_issues(src), [])
+        broken = src.replace("data * direction", "data * missingDirection").replace("return data;", "return missingData;")
+        self.assertEqual([(name, ident) for name, ident, _ in find_scope_issues(broken)],
+                         [("format", "missingDirection"), ("formatArrow", "missingData")])
 
     def test_checker_catches_moved_declaration(self):
         """自测: 顶层 spanPx 删掉后必须能被报出来 (真实踩过的那个错)。"""
