@@ -1727,25 +1727,27 @@ function titleDateWithLocalClock(rawDate, atLatest, today) {
   return day > rawDate.slice(0, 10) ? day + rawDate.slice(10) : rawDate;
 }
 
-/** 分时横轴的固定槽位表 (东财口径): 全天 240 个 1 分钟槽, 未走到的槽位留空。
+/** 分时横轴保留全天的分钟槽，未走到的槽位留空。
  *
  *  只对 A股/ETF/指数生效 —— 港股 (330 分钟) / 美股 (390 分钟) 的会话长度不同,
  *  且 AlphaFeed 给它们的时间戳口径没实测过, 一律返回 null 走旧的「只画已出现分钟」。
  *
- *  相位 = **能装下全部 bar 的那个槽位表**, 不是"看首根":
+ *  AlphaFeed 由接口标明相位；其他来源选择能装下全部 bar 的槽位表:
  *    * 末相位 09:31-11:30 + 13:01-15:00 (AlphaFeed 实测口径, 优先),
  *    * 起相位 09:30-11:29 + 13:00-14:59 (另一套命名约定)。
- *  两套的槽位互不包含 (只差一分钟的相位), 所以"装得下"就是判据。早先按首根判定,
+ *    * 带集合竞价的末相位另有 09:30 成交柱，共 241 槽。
+ *  "装得下"就是判据。早先按首根判定,
  *  首根不是整点第一分钟 (低流动性开盘无成交、停牌后中途复牌、源不补空分钟) 的标的
  *  会被静默判为"不合口径", 观感又回到柱宽随分钟数变 —— 那些标的现在也能进固定窗口。
  *
  *  护栏: 没有任何相位装得下 (时间戳口径意外/半天市) 或 bar 比槽位还多 → 返回 null
  *  (退回旧行为)。宁可观感照旧, 也不能把 bar 悄悄丢掉。
  */
-function intradaySessionSlots(symbol, bars) {
+function intradaySessionSlots(symbol, bars, timestampPhase) {
   const s = String(symbol || '').toUpperCase();
   if (!/\.(SH|SZ|BJ)$/.test(s)) return null;   // 港/美股等: 不启用固定窗口
-  if (!bars || !bars.length || bars.length > 240) return null;
+  if (!bars || !bars.length || bars.length > 241) return null;
+  if (new Set(bars.map(b => b.time)).size !== bars.length) return null;
   const range = (from, to) => {
     const min = (hm) => Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3, 5));
     const out = [];
@@ -1754,16 +1756,18 @@ function intradaySessionSlots(symbol, bars) {
     }
     return out;
   };
-  const PHASES = [
-    range('09:31', '11:30').concat(range('13:01', '15:00')),   // 末相位 (实测口径, 优先)
-    range('09:30', '11:29').concat(range('13:00', '14:59')),   // 起相位
-  ];
+  const endPhase = range('09:31', '11:30').concat(range('13:01', '15:00'));
+  const auctionPhase = ['09:30', ...endPhase];
+  let phases;
+  if (timestampPhase === 'end_with_auction') phases = [auctionPhase];
+  else if (timestampPhase === 'end') phases = [endPhase];
+  else phases = [endPhase, range('09:30', '11:29').concat(range('13:00', '14:59')), auctionPhase];
   let slots = null;
-  for (const cand of PHASES) {
-    const at = new Map(cand.map((t, i) => [t, i]));
+  for (const cand of phases) {
+    const at = new Set(cand);
     if (bars.every(b => at.has(b.time))) { slots = cand; break; }
   }
-  if (!slots) return null;   // 两套都装不下: 不猜, 退回旧行为
+  if (!slots) return null;
   const at = new Map(slots.map((t, i) => [t, i]));
   const barAt = new Array(slots.length).fill(null);
   for (const b of bars) barAt[at.get(b.time)] = b;
@@ -1790,7 +1794,7 @@ function intradayPad(axis, bars, fn, empty) {
   return axis.slots.map((_, i) => (axis.barAt[i] ? fn(axis.barAt[i], i) : blank));
 }
 
-/** 分时横轴槽位数 (固定窗口 = 240; 未启用固定窗口 = 已出现 bar 数)。 */
+/** 分时横轴槽位数，随会话时间和已返回的成交柱确定。 */
 function intradaySlotCount() {
   const ax = STATE.intradayAxis;
   if (ax) return ax.slots.length;
@@ -5504,8 +5508,8 @@ async function syncPanelConfigWithServer() {
 async function fetchIntraday(opts) {
   if (STATE.period !== 'intraday') return;
   const symbol = STATE.symbol;
-  // 旧缓存可能有类型未确定时计算的错误均价。
-  const _cacheKey = `vi_v4_${symbol}_1m`;
+  // 旧缓存没有来源的分钟时间戳口径。
+  const _cacheKey = `vi_v5_${symbol}_1m`;
 
   // ── 浏览器缓存 ──
   // 从别的周期切回分时 (retainChart): 内存里已有同一只的分时就先画出来再后台刷新,
@@ -5552,7 +5556,7 @@ async function fetchIntraday(opts) {
   try {
     const base = STATE.intradayData?.symbol === symbol ? STATE.intradayData : null;
     const since = base?.version ? '&since=' + encodeURIComponent(base.version) : '';
-    const idResp = await fetch(`/api/intraday?symbol=${encodeURIComponent(symbol)}&period=1m&count=240&format=rows${since}`);
+    const idResp = await fetch(`/api/intraday?symbol=${encodeURIComponent(symbol)}&period=1m&count=241&format=rows${since}`);
     const id = await idResp.json();
     if (!still()) return;
     const packed = unpackChartRows(id);
@@ -5597,10 +5601,10 @@ function renderIntraday(data) {
   const gridLeft = panelGridLeft();
   const gridRight = panelGridRight() || '2%';   // 手机五档栏占右缘时让位
   const bars = data.bars;
-  // 固定窗口 (东财口径): 横轴固定 240 个 1 分钟槽, bar 按时间落到槽上, 未走到的槽留空,
+  // 固定窗口: bar 按时间落到全天对应的分钟槽，未走到的槽留空，
   // 于是槽宽全天不变、右侧空白随开盘推进; 拿不到槽位表 (港美股/时间戳不合口径) 时
   // axis 为 null, 退回「只画已出现分钟」的旧行为。
-  const axis = intradaySessionSlots(data.symbol || STATE.symbol, bars);
+  const axis = intradaySessionSlots(data.symbol || STATE.symbol, bars, data.timestamp_phase);
   STATE.intradayAxis = axis;
   const times = axis ? axis.slots : bars.map(b => b.time);
   // 每个 series 都按槽位对齐 (空槽留空): K线/均价/成交量/各指标必须共用同一份槽位,

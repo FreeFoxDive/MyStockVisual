@@ -151,6 +151,31 @@ process.stdout.write(JSON.stringify(ax.barAt.map(b => (b ? b.time : null))));
         self.assertEqual(out[120], "13:01", "下午第一根要落在第 121 个槽上")
         self.assertEqual(len(out), 240)
 
+    def test_end_phase_with_opening_auction_retains_the_fixed_window(self):
+        out = self._run("""
+const bars = JSON.parse(process.argv[1]);
+const ax = intradaySessionSlots('600900.SH', bars);
+process.stdout.write(JSON.stringify({
+  count: ax.slots.length,
+  times: [0, 1, 120, 121, 240].map(i => ax.barAt[i].time),
+}));
+""", _bars("09:30", "09:31", "11:30", "13:01", "15:00"))
+        self.assertEqual(out, {
+            "count": 241,
+            "times": ["09:30", "09:31", "11:30", "13:01", "15:00"],
+        })
+
+    def test_alphafeed_auction_keeps_same_slots_through_lunch(self):
+        out = self._run("""
+const bars = JSON.parse(process.argv[1]);
+const windows = [bars.slice(0, 1), bars.slice(0, 3), bars, bars.slice(1)];
+process.stdout.write(JSON.stringify(windows.map(sample => {
+  const {slots} = intradaySessionSlots('600900.SH', sample, 'end_with_auction');
+  return [slots.length, slots[0], slots[120], slots[121], slots.at(-1)];
+})));
+""", _bars("09:30", "09:31", "10:15", "11:30", "13:01"))
+        self.assertEqual(out, [[241, "09:30", "11:30", "13:01", "15:00"]] * 4)
+
     def test_hk_us_keep_the_old_axis(self):
         """港/美股会话长度不同 (330/390 分钟) 且时间戳口径未实测 → 不启用固定窗口。"""
         out = self._run("""

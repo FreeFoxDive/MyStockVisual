@@ -323,6 +323,17 @@ def _at(day: datetime | None, hm) -> datetime | None:
     return day.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
 
 
+def current_minute_bar_end(now: datetime, minutes: int) -> datetime | None:
+    """返回北京时间当前分钟柱的结束时间，上午和下午分别从开市时刻对齐。"""
+    if not in_session(now, strict=True):
+        return None
+    morning = now.time() <= wall_time(*_AM_END)
+    start = _at(now, _AM_START if morning else _PM_START)
+    close = _at(now, _AM_END if morning else _PM_END)
+    interval = timedelta(minutes=minutes)
+    return min(close, start + ((now - start) // interval + 1) * interval)
+
+
 def next_session_open(now: datetime | None = None) -> datetime | None:
     """下一个连续竞价开盘时刻: 今日 09:30 / 今日 13:00 / 次交易日 09:30。
 

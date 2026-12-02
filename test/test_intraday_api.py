@@ -167,8 +167,10 @@ class IntradayRouteTest(unittest.TestCase):
         frame = _minute_df()
         stamp = frame.index[-1]
         af = mock.Mock()
+        af.klines.batch.return_value = {}
         with mock.patch.object(market, "get_af", return_value=af), \
              mock.patch.object(market, "_intraday_budget", mock.Mock()), \
+             mock.patch.object(market, "_take_af_minute_kline_token"), \
              mock.patch.object(market.af_intraday, "available", return_value=True), \
              mock.patch.object(market.market_hours, "now", return_value=stamp.to_pydatetime()), \
              mock.patch.dict("os.environ", {"KLINE_SOURCE_INTRADAY": "alphafeed_intraday"}):
@@ -178,6 +180,16 @@ class IntradayRouteTest(unittest.TestCase):
                 af.klines.intraday.return_value = candidate
                 response = self.client.get(f"/api/intraday?symbol={SYM}&period=1m")
                 self.assertEqual(response.status_code, status, response.data)
+                if status == 200:
+                    self.assertEqual(response.get_json()["timestamp_phase"], "end_with_auction")
+                    url = f"/api/intraday?symbol={SYM}&period=1m&count=1&format=rows"
+                    capped = self.client.get(url).get_json()
+                    self.assertEqual(capped["timestamp_phase"], "end_with_auction")
+                    self.assertNotEqual(capped["rows"][0][0], "09:30")
+                    af.klines.intraday.return_value = candidate.iloc[1:]
+                    revised = self.client.get(url + "&since=" + capped["version"]).get_json()
+                    self.assertEqual(revised["timestamp_phase"], "end")
+                    self.assertFalse(revised["delta"])
 
     @classmethod
     def setUpClass(cls):
@@ -335,7 +347,7 @@ class IntradayRouteTest(unittest.TestCase):
         with self._mock_source(df):
             full = self.client.get(url + "&count=240").get_json()["bars"]
             short = self.client.get(url + "&count=30&format=rows").get_json()
-            self.assertEqual([call["count"] for call in self.source.calls], [240, 240])
+            self.assertEqual([call["count"] for call in self.source.calls], [241, 241])
             # 修订窗口外的开盘价，窗口内每个累计均点都应随之更新。
             df.loc[df.index[0], "close"] += 1
             revised = self.client.get(url + f"&count=30&format=rows&since={short['version']}").get_json()
@@ -349,6 +361,21 @@ class IntradayRouteTest(unittest.TestCase):
         self.assertTrue(revised["delta"])
         self.assertEqual(len(revised["rows"]), 30)
         self.assertAlmostEqual(revised["rows"][-1][avg_col], df.close.mean(), places=6)
+
+    def test_session_calculates_average_with_opening_auction_even_at_count_240(self):
+        bars = pd.concat([_minute_df(1), _session_df(240)])
+        bars.loc[bars.index[0], "close"] = 3500.0
+        url = "/api/intraday?symbol=000001.SH&period=1m&format=rows"
+        with self._mock_source(bars):
+            capped = self.client.get(url + "&count=240").get_json()
+            full = self.client.get(url + "&count=241").get_json()
+        self.assertEqual(len(capped["rows"]), 240)
+        self.assertEqual(len(full["rows"]), 241)
+        self.assertEqual(full["rows"][0][0], "09:30")
+        self.assertEqual(capped["rows"][0][0], "09:31")
+        self.assertEqual(capped["rows"], full["rows"][1:])
+        avg = capped["fields"].index("avg_price")
+        self.assertAlmostEqual(capped["rows"][-1][avg], bars.close.mean(), places=6)
 
     def test_short_index_window_uses_latest_day_even_at_open(self):
         previous = _session_df(240, day=PREV_DAY, base=3400.0)

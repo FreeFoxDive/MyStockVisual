@@ -37,11 +37,7 @@ SYM = "002472.SZ"
 
 
 def _sdk_df(n=6, day=DAY):
-    """仿 AlphaFeed `to_dataframe=True` 的分钟 df (trade_time 列 + OHLCV/amount)。
-
-    行数默认 6 —— `market._normalize` 的门槛是 ≥5 根, 少于此按"无数据"处理
-    (开盘头几分钟的 1~4 根就是这条路, 见 test_few_bars_falls_back)。
-    """
+    """仿 AlphaFeed `to_dataframe=True` 的分钟 df (trade_time 列 + OHLCV/amount)。"""
     times = pd.date_range(f"{day} 09:31", periods=n, freq="min")
     close = [10.0 + i * 0.1 for i in range(n)]
     return pd.DataFrame({
@@ -123,9 +119,6 @@ class _Base(unittest.TestCase):
             mock.patch.object(market_mod, "get_af", return_value=self.af),
             mock.patch.object(market_mod, "_intraday_budget", self.budget),
             mock.patch("market_hours.now", return_value=datetime.fromisoformat(f"{DAY}T09:37")),
-            # 港/美股令牌桶是进程级共享的 (容量 8/min): 用例之间会互相把桶抽干, 让港/美股
-            # 用例变成"看跑的顺序决定过不过"。这里换成恒放行, 与本文件要测的熔断无关。
-            mock.patch.object(market_mod, "_hkus_kline_bucket", _Budget()),
         ]
         for p in self._patchers:
             p.start()
@@ -152,12 +145,24 @@ class TestIntrodayPreference(_Base):
         self.assertEqual(len(df), 6)
         self.assertEqual(self.kl.calls[0][2:], ("1m", 240))
 
-    def test_few_bars_falls_back_for_normalize_threshold(self):
-        """开盘头几分钟只有 1~4 根: 退回原接口 (它带前一日尾巴, 能过 _normalize 门槛)。"""
+    def test_few_bars_from_intraday_are_used_without_batch(self):
+        """开盘后的有效短序列直接展示。"""
         self.kl.intraday_result = _sdk_df(n=3)
-        df = self.fetch()
+        with mock.patch("market_hours.now", return_value=datetime.fromisoformat(f"{DAY}T09:32:30")):
+            df, source = kline_source.fetch_kline_df("intraday", SYM, "1m", 240)
+        self.assertEqual(self.kl.names, ["intraday"])
+        self.assertEqual(source, "alphafeed_intraday")
+        self.assertEqual(len(df), 3)
+        self.assertEqual(df.index[-1], pd.Timestamp(f"{DAY} 09:33"))
+
+    def test_few_bars_from_batch_still_draw_when_intraday_empty(self):
+        self.kl.intraday_result = _sdk_df(n=0)
+        self.kl.batch_result = _sdk_df(n=1)
+        with mock.patch("market_hours.now", return_value=datetime.fromisoformat(f"{DAY}T09:30:30")):
+            df, source = kline_source.fetch_kline_df("intraday", SYM, "1m", 240)
         self.assertEqual(self.kl.names, ["intraday", "batch"])
-        self.assertIsNotNone(df)
+        self.assertEqual(source, "alphafeed_intraday")
+        self.assertEqual(list(df.index), [pd.Timestamp(f"{DAY} 09:31")])
 
     def test_empty_intraday_falls_back_without_latch(self):
         """空数据 (开盘前/停牌) 只本次回退: 不熔断, 下一次仍然试日内走势。"""
@@ -482,6 +487,27 @@ class TestSeedIntradaySharesLatch(_Base):
         self.assertEqual(groups, [[SYM], ["AAPL.US"]])
         # 原接口兜底只发还没拿到的那组 (整批混发会被市场权限一起拒掉)
         self.assertEqual(self.af.klines.batch.call_args.args[0], ["AAPL.US"])
+
+    def test_overseas_chart_and_monitor_share_a_rolling_minute(self):
+        self.af.klines.intraday_batch = mock.Mock(return_value={SYM: self.b_df})
+        self.kl.intraday_result = None  # 每次图表请求各用一次日内走势和分钟 K 回退额度。
+        clock = self.enterContext(mock.patch("shared_budget.time.time", return_value=1000.0))
+        self.enterContext(mock.patch.dict("os.environ", {"HKUS_AF_KLINE_PER_MIN": "20"}))
+        for _ in range(4):
+            self.fetch("AAPL.US")
+        self.assertEqual(self.kl.names, ["intraday", "batch"] * 4)
+        with self.assertRaises(kline_source.SourceBusy):
+            self.fetch("00700.HK")
+        monitor = self._feed()
+        for elapsed in (7.5, 15, 22.5, 30, 37.5, 45, 52.5, 59.99):
+            clock.return_value = 1000 + elapsed
+            self.assertEqual(monitor.seed_intraday(["00700.HK"]), {})
+        self.assertEqual(set(monitor.seed_intraday(["00700.HK", SYM])), {SYM})
+        self.af.klines.intraday_batch.assert_called_once_with([SYM], to_dataframe=True)
+        self.assertEqual(self.kl.names, ["intraday", "batch"] * 4)
+        clock.return_value = 1060.0
+        self.fetch("AAPL.US")
+        self.assertEqual(self.kl.names, ["intraday", "batch"] * 5)
 
     def test_seed_skips_intraday_after_denial(self):
         af_intraday.note_denied(_Denied(), SYM)

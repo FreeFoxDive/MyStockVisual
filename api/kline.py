@@ -242,27 +242,28 @@ def serialize_bars(df, period, *, packed=False):
     return out
 
 
-def _intraday_response(symbol, period, count, day, bars, *, is_index):
+def _intraday_response(symbol, period, count, day, bars, *, is_index, timestamp_phase=None):
     fields = list(bars[0])
     rows = [list(bar.values()) for bar in bars]
     _compact_chart_rows(fields, rows)
     encoded = json.dumps(rows, separators=(",", ":")).encode()
-    version = hashlib.blake2b(f"{day}:{is_index}:".encode() + encoded, digest_size=12).hexdigest()
+    context = (day, is_index, timestamp_phase)
+    version = hashlib.blake2b(json.dumps(context).encode() + encoded, digest_size=12).hexdigest()
     key = (symbol, period, count, version)
     previous = request.args.get("since")
     with _intraday_lock:
         old = _intraday_versions.get((symbol, period, count, previous))
-        _intraday_versions[key] = (day, is_index, rows)
+        _intraday_versions[key] = (context, rows)
         _intraday_versions.move_to_end(key)
         if len(_intraday_versions) > 32:
             _intraday_versions.popitem(last=False)
     current = {row[0]: row for row in rows}
-    delta = bool(old and old[:2] == (day, is_index) and all(row[0] in current for row in old[2]))
+    delta = bool(old and old[0] == context and all(row[0] in current for row in old[1]))
     if delta:
-        previous_rows = {row[0]: row for row in old[2]}
+        previous_rows = {row[0]: row for row in old[1]}
         rows = [row for row in rows if previous_rows.get(row[0]) != row]
     return _json({"symbol": symbol, "period": period, "date": day, "is_index": is_index, "version": version,
-                  "delta": delta, "fields": fields, "rows": rows}, compact=True)
+                  "timestamp_phase": timestamp_phase, "delta": delta, "fields": fields, "rows": rows}, compact=True)
 
 
 def _session_meta(now=None):
@@ -833,9 +834,12 @@ def intraday():
         fetch_count = count
         if period in MINUTE_PERIODS:
             minutes = int(period[:-1])
-            # 标准化至少需要五根；60m 的 A 股取数可能需要补上一交易日。
-            fetch_count = max(count, 5, (session_minutes + minutes - 1) // minutes)
-        df, _src = kline_source.fetch_kline_df(
+            # 均价和指标从该交易日第一根开始计算，再按 count 截取响应。
+            session_bars = (session_minutes + minutes - 1) // minutes
+            if market == "cn" and period == "1m":
+                session_bars += 1  # AlphaFeed 还可能带 09:30 集合竞价成交柱。
+            fetch_count = max(count, session_bars)
+        df, source = kline_source.fetch_kline_df(
             "intraday", symbol, period, fetch_count, adjust="forward"
         )
         if df is None or len(df) == 0:
@@ -845,6 +849,11 @@ def intraday():
         df = df[mask]
         if len(df) == 0:
             return _error("无分时数据", 404)
+        timestamp_phase = None
+        if market == "cn" and period == "1m" and source == "alphafeed_intraday":
+            # 先看当日全量数据，即使 count 把竞价柱裁掉，横轴仍保留它的位置。
+            auction_time = last_day + pd.Timedelta(hours=9, minutes=30)
+            timestamp_phase = "end_with_auction" if auction_time in df.index else "end"
         df, indicators = compute_all_indicators(df, period="1d", with_atr_val=True)
         # 指数的量额汇总自成分股，两者相除得不到指数点位。
         is_index = _intraday_is_index(symbol, market)
@@ -886,10 +895,11 @@ def intraday():
             })
         if request.args.get("format") == "rows":
             return _intraday_response(symbol, period, count, last_day.strftime("%Y-%m-%d"), bars,
-                                      is_index=is_index is True)
+                                      is_index=is_index is True, timestamp_phase=timestamp_phase)
         return _json({
             "symbol": symbol,
             "is_index": is_index is True,
+            "timestamp_phase": timestamp_phase,
             "period": period,
             # 当日日期: bar 只有 HH:MM, 而图表左上角标题要「分时 · 2026-09-18」这种口径;
             # 不能让客户端用本地时钟推"今天" —— 周末/节假日打开时会说错日子。

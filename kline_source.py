@@ -470,7 +470,9 @@ def _minute_fresh(df, *, symbol="", period="1m", intraday=False):
         stamp = df.index[-1]
         stamp = stamp.replace(tzinfo=zone) if stamp.tzinfo is None else stamp.astimezone(zone)
         if stamp > now:
-            return False
+            # AlphaFeed 的分时和跨天分钟 K 都按未完成柱的区间结束时间标记。
+            return (market == "cn"
+                    and stamp == market_hours.current_minute_bar_end(now, int(period[:-1])))
         if market == "cn":
             day = now.date() - timedelta(days=(now.hour, now.minute) < (9, 30))
             session = market_hours.last_trading_day(day)

@@ -15,7 +15,7 @@
 | 盘口数据 | 按标的 | 60/min | 1 标的/次 |
 | 复权因子 | 按标的 | 60/min | 100 标的/次 |
 
-关键口径: visual 的单只日K也走 ``af.klines.batch([symbol])`` (见 ``market._fetch_af_kline``),
+关键口径: visual 的 A 股单只日K也走 ``af.klines.batch([symbol])`` (见 ``market._fetch_af_kline``),
 即**单只与全市场共用「日K批量查询 60/min」这一份额度**。选股全市场拉K (第二批起按
 100 只/批) 因此统一按 ``bucket_rate("kline_daily_batch")`` = 90% × 60 = 54/min 取令牌,
 留 10% 给图表/监控链路; 实测见 ``docs/alphafeed-limits.md``。
@@ -26,6 +26,7 @@
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 if __package__:
     from .shared_budget import SharedTokenBucket
@@ -52,6 +53,12 @@ BUDGET_DIR = Path(__file__).resolve().parent / ".cache"
 
 # 新增取数路径默认只吃 90% 额度, 留 10% 给网页/监控/告警链路
 RESERVE_RATIO = 0.9
+
+
+def try_hkus_kline_token():
+    """港美股各 K 线接口共用连续 60 秒预算，环境变量可调低上限。"""
+    cap = min(8, max(0, int(os.environ.get("HKUS_AF_KLINE_PER_MIN", "8"))))
+    return SharedTokenBucket(BUDGET_DIR / "af_hkus_kline_budget.sqlite3", cap).try_acquire()
 
 
 def shared_endpoint_budget(name: str, *, allocation="", rate=None):

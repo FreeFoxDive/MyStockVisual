@@ -163,7 +163,7 @@ def _depth_native_chunk(af, batch, bucket):
     return {s: books[s] for s in batch if isinstance(books.get(s), dict) and books[s]}
 
 
-def _depth_chunks(symbols):
+def market_batches(symbols):
     for market, group in _by_market(dict.fromkeys(s for s in symbols if s)).items():
         for batch in _chunks(group, af_limits.BATCH_SIZE):
             yield market, batch
@@ -173,7 +173,7 @@ def depth_batch_native(af, symbols):
     """只走原生接口，每批独立记账，权限及限流错误原样传给调用者。"""
     bucket = af_limits.shared_endpoint_budget("depth_batch")
     out = {}
-    for _, batch in _depth_chunks(symbols):
+    for _, batch in market_batches(symbols):
         out.update(_depth_native_chunk(af, batch, bucket))
     return out
 
@@ -378,7 +378,7 @@ class RestFeed:
         out = {}
         singles = []
         rate_error = None
-        for market, batch in _depth_chunks(symbols):
+        for market, batch in market_batches(symbols):
             if self._depth_denied_day.get(market) == today:
                 singles.extend(batch)
                 continue
@@ -434,13 +434,13 @@ class RestFeed:
             return {}
         out = {}
         missing = []
-        groups = [batch for group in _by_market(symbols).values()
-                  for batch in _chunks(group, af_limits.BATCH_SIZE)]
-        for group in groups:
+        for market, group in market_batches(symbols):
             if not af_intraday.available(group[0]):
                 missing.extend(group)
                 continue
             try:
+                if market != "cn" and not af_limits.try_hkus_kline_token():
+                    continue
                 if not af_limits.shared_endpoint_budget("intraday_symbol").try_acquire():
                     missing.extend(group)
                     continue
@@ -458,9 +458,10 @@ class RestFeed:
                 if samples:
                     out[sym] = samples
             missing.extend(s for s in group if s not in out)
-        for group in (batch for symbols_in_market in _by_market(missing).values()
-                      for batch in _chunks(symbols_in_market, af_limits.BATCH_SIZE)):
+        for market, group in market_batches(missing):
             try:
+                if market != "cn" and not af_limits.try_hkus_kline_token():
+                    continue
                 if not af_limits.shared_endpoint_budget("kline_minute_batch").try_acquire():
                     break
                 more = af.klines.batch(

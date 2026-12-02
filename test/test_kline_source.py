@@ -4,7 +4,7 @@
 - 默认链 = 券商/付费源优先 (分钟→alphafeed, 股票/指数→mairui, 基金→alphafeed)
 - 图表默认前复权 (forward); get_daily_bar 等传 none
 - KLINE_SOURCE_{MINUTE,STOCK,INDEX,FUND} 逗号分隔链, 主源失败自动回退
-- 分钟末根 bar 距今 > MINUTE_STALE_DAYS 天视为该源失败
+- 分钟线按交易时段检查新鲜度，跨天分钟图允许当前未收盘的柱
 - akshare 兜底: 中文列名映射; 基金日K volume 与 AF/快照同为「手」
 - market.fetch_kline_ex 返回 (df, name, source), 磁盘缓存记录 source
   (key 含 qfq/raw 与数据源链 chain_tag, 改 KLINE_SOURCE_* 即失效)
@@ -540,6 +540,27 @@ class TestSingleFlight(KlineSourceTestBase):
 
 
 class TestMinuteStalenessGuard(KlineSourceTestBase):
+    def test_future_stamp_allowed_only_at_current_cn_minute_bar_end(self):
+        cases = (
+            ("2026-12-02 09:35", "2026-12-02 10:00", "30m", False, True),
+            ("2026-12-02 09:35", "2026-12-02 10:00", "60m", False, False),
+            ("2026-12-02 09:35", "2026-12-02 10:01", "30m", False, False),
+            ("2026-12-02 09:35", "2026-12-02 10:30", "30m", False, False),
+            ("2026-12-02 09:35", "2026-12-02 10:00", "30m", True, True),
+            ("2026-12-02 09:35", "2026-12-02 10:30", "30m", True, False),
+            ("2026-12-02 09:25", "2026-12-02 10:00", "30m", False, False),
+            ("2026-12-02 11:30", "2026-12-02 12:00", "30m", False, False),
+            ("2026-12-02 12:55", "2026-12-02 13:30", "30m", False, False),
+            ("2026-12-02 13:15", "2026-12-02 14:00", "60m", False, True),
+            ("2026-12-05 09:35", "2026-12-05 10:00", "30m", False, False),
+        )
+        for now, stamp, period, intraday, expected in cases:
+            with self.subTest(now=now, stamp=stamp, period=period, intraday=intraday), \
+                 mock.patch.object(market.market_hours, "now", return_value=pd.Timestamp(now)):
+                self.assertEqual(kline_source._minute_fresh(
+                    _minute_df(end=stamp), symbol="512980.SH", period=period, intraday=intraday),
+                    expected)
+
     def test_last_close_valid_across_holiday_but_not_after_next_open(self):
         from datetime import datetime
         df = _minute_df(end="2026-09-30 15:00")
@@ -685,6 +706,51 @@ class TestFetchKlineEx(KlineSourceTestBase):
         self.assertEqual(src, "akshare")
         self.assertEqual(len(df), 10)
         mr.assert_not_called()  # 缓存命中不发起请求
+
+    def test_open_30m_bar_survives_source_and_disk_cache(self):
+        symbol, period = "512980.SH", "30m"
+        count = market.MINUTE_COUNTS[period]
+        now = pd.Timestamp("2026-12-02 09:35")
+        last = pd.Timestamp("2026-12-02 10:00")
+        index = pd.date_range("2026-12-01 13:30", periods=4, freq="30min")
+        bars = _norm_df(5).set_axis(index.insert(len(index), last))
+        with _no_kline_env(KLINE_SOURCE_MINUTE="alphafeed"), \
+             mock.patch.object(market.market_hours, "now", return_value=now), \
+             mock.patch.object(market, "_fetch_minute_kline", return_value=bars) as fetch:
+            for _ in range(2):
+                frame, _, source = market.fetch_kline_ex(symbol, period, count)
+                self.assertEqual(source, "alphafeed")
+                self.assertEqual(frame.index[-1], last)
+        fetch.assert_called_once_with(symbol, period, count, adjust="forward")
+
+    def test_overseas_chart_and_history_use_single_symbol_endpoint(self):
+        now = pd.Timestamp("2026-12-02 10:00")
+        sdk = mock.Mock()
+        sdk.klines.get.return_value = _norm_df(5, start="2026-11-28")
+        with mock.patch.object(market, "get_af", return_value=sdk), \
+             mock.patch.object(market.market_hours, "now", return_value=now), \
+             mock.patch.object(market.af_limits, "try_hkus_kline_token") as overseas, \
+             mock.patch.object(market.af_limits, "shared_endpoint_budget") as budget, \
+             mock.patch.object(market, "_take_af_daily_kline_token") as daily_batch, \
+             mock.patch.object(market, "_maybe_append_today_bar") as append_today:
+            frame, _, source = market.fetch_kline_ex("00700.HK", "1d", 5)
+            self.assertEqual(source, "alphafeed")
+            self.assertEqual(frame.index[-1].date(), now.date())
+            sdk.klines.get.assert_called_once_with("00700.HK", period="1d", count=5,
+                                                    adjust="forward", to_dataframe=True)
+            cached, _, _ = market.fetch_kline_ex("00700.HK", "1d", 5)
+            self.assertEqual(cached.index[-1].date(), now.date())
+            self.assertEqual(sdk.klines.get.call_count, 1)
+
+            history = market.fetch_af_history("AAPL", "1w", 200, "hfq", 1234)
+            self.assertEqual(len(history), 5)
+            sdk.klines.get.assert_called_with("AAPL.US", period="1w", count=200,
+                                              adjust="backward", end_time=1234, to_dataframe=True)
+        self.assertEqual(overseas.call_count, 2)
+        self.assertEqual(budget.call_args_list, [mock.call("kline_daily_symbol")] * 2)
+        sdk.klines.batch.assert_not_called()
+        daily_batch.assert_not_called()
+        append_today.assert_not_called()
 
     def test_raw_and_qfq_cache_separated(self):
         with mock.patch.object(market, "_fetch_mr_kline", return_value=_norm_df()) as mr:

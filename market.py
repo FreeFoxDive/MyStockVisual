@@ -1165,16 +1165,9 @@ def _fetch_intraday_kline(symbol, period, count, adjust="forward"):
     # 「上游答了」的两个标记: 只有答了(而不是抛错/超时)才说明"是没这个市场/没这根数据"
     answered = [False, False]
     if not denied:
-        # 港/美股 K线类请求合计仍受 _hkus_kline_bucket (额度 10/min 的 4/5) 约束:
-        # "分时优先" 不是绕开它的理由。桶空则本次直接走原接口 —— 那里还会再判一次。
-        allowed = True
-        if _symbol_market(symbol) in ("hk", "us"):
-            with _hkus_lock:
-                allowed = _hkus_kline_bucket.try_acquire()
-                if not allowed:
-                    log.warning(f"港美股K线限频跳过 {symbol} {period} (日内走势)")
+        _take_af_market_kline_token(_symbol_market(symbol))
         # 新增取数路径按 af_limits 折算取令牌 (90% × 60 = 54/min), 桶空则本次用原接口
-        if allowed and _intraday_budget.try_acquire():
+        if _intraday_budget.try_acquire():
             try:
                 af = get_af()
                 df = af.klines.intraday(symbol, period=period, count=count,
@@ -1188,19 +1181,16 @@ def _fetch_intraday_kline(symbol, period, count, adjust="forward"):
                                 f"{redact_message(e)}")
                 df = None
             if df is not None and len(df) > 0:
-                out = _normalize(df, prefer_time=True)
+                out = _normalize(df, prefer_time=True, min_bars=1)
                 if out is not None and kline_source._minute_fresh(
                         out, symbol=symbol, period=period, intraday=True):
                     return out
-                # 开盘头几分钟只有 1~4 根: _normalize 的「>=5 根」门槛会判无数据,
-                # 而日内走势接口不带前一日尾巴, 永远凑不够。交给原接口 —— 它带回
-                # 前一日的尾部能过门槛, 路由再截当日, 于是 09:31 也能画出一根 bar。
                 log.info("日内走势数据不足或已滞后，回退分钟K批量 %s %s", symbol, period)
             else:
                 log.info(f"日内走势无当日数据 {symbol} {period}, 回退分钟K批量")
         else:
             perf.bump("intraday_budget_skip")
-    out, answered[1] = _fetch_af_minute(symbol, period, count, adjust=adjust)
+    out, answered[1] = _fetch_af_minute(symbol, period, count, adjust=adjust, min_bars=1)
     if out is not None:
         return out
     if denied or all(answered):
@@ -1210,25 +1200,25 @@ def _fetch_intraday_kline(symbol, period, count, adjust="forward"):
     return None
 
 
+def _take_af_market_kline_token(market):
+    if market != "cn" and not af_limits.try_hkus_kline_token():
+        raise kline_source.SourceBusy("港美股 K 线额度暂不可用")
+
+
 def _take_af_minute_kline_token():
     budget = af_limits.shared_endpoint_budget("kline_minute_batch")
     if not budget.try_acquire(lock_wait_s=FOREGROUND_LOCK_WAIT_S):
         raise kline_source.SourceBusy("分钟K共享额度暂不可用")
 
 
-def _fetch_af_minute(symbol, period, count, adjust="forward"):
+def _fetch_af_minute(symbol, period, count, adjust="forward", *, min_bars=5):
     """分钟K批量取数, 返回 (标准 df 或 None, 上游是否答复)。
 
     第二个返回值给分时源用来区分"能力缺口"与"上游故障": 异常/超时 → False (要记故障),
     HTTP 200 但 0 根 → True (这个标的没数据, 不该惩罚源)。分钟K视图只要取到没取到。
     """
     adj = _af_adjust(adjust)
-    # 港/美股 K线限频 (额度 10/min 的 4/5); 桶空返回 None 走缓存/回退
-    if _symbol_market(symbol) in ("hk", "us"):
-        with _hkus_lock:
-            if not _hkus_kline_bucket.try_acquire():
-                log.warning(f"港美股K线限频跳过 {symbol} {period}")
-                return None, False
+    _take_af_market_kline_token(_symbol_market(symbol))
     _take_af_minute_kline_token()
     try:
         af = get_af()
@@ -1242,7 +1232,7 @@ def _fetch_af_minute(symbol, period, count, adjust="forward"):
         return None, False
     if df is None or len(df) == 0:
         return None, True
-    return _normalize(df, prefer_time=True), True
+    return _normalize(df, prefer_time=True, min_bars=min_bars), True
 
 
 def _fetch_minute_kline(symbol, period, count, adjust="forward"):
@@ -1261,17 +1251,31 @@ def _take_af_daily_kline_token(symbol):
         raise kline_source.SourceBusy("日K共享额度暂不可用")
 
 
-def fetch_af_history(symbol, period, count, adjust, end_time):
-    """按历史游标取已结束的 K 线，保留明确的空响应和不足五根的末页。"""
-    if _symbol_market(symbol) in ("hk", "us") and not _hkus_kline_bucket.try_acquire():
-        raise kline_source.SourceBusy("港美股 K 线额度暂不可用")
+def _fetch_af_kline_frame(symbol, period, count, adjust, *, end_time=None):
+    market = _symbol_market(symbol)
+    params = {"period": period, "count": count, "adjust": _af_adjust(adjust),
+              "to_dataframe": True}
+    if end_time is not None:
+        params["end_time"] = end_time
+    _take_af_market_kline_token(market)
+    if market in ("hk", "us") and period not in MINUTE_PERIODS:
+        # 港美股日/周/月 K 只支持按标的查询，美股 API 要求交易所后缀。
+        budget = af_limits.shared_endpoint_budget("kline_daily_symbol")
+        if not budget.try_acquire(lock_wait_s=FOREGROUND_LOCK_WAIT_S):
+            raise kline_source.SourceBusy("按标的 K 线共享额度暂不可用")
+        af_symbol = f"{symbol}.US" if market == "us" and not symbol.endswith(".US") else symbol
+        return get_af().klines.get(af_symbol, **params)
     if period in MINUTE_PERIODS:
         _take_af_minute_kline_token()
     else:
         _take_af_daily_kline_token(symbol)
-    frames = get_af().klines.batch([symbol], period=period, count=count,
-                                   adjust=_af_adjust(adjust), end_time=end_time, to_dataframe=True)
-    frame = frames.get(symbol) if frames is not None else None
+    frames = get_af().klines.batch([symbol], **params)
+    return frames.get(symbol) if frames is not None else None
+
+
+def fetch_af_history(symbol, period, count, adjust, end_time):
+    """按历史游标取已结束的 K 线，保留明确的空响应和不足五根的末页。"""
+    frame = _fetch_af_kline_frame(symbol, period, count, adjust, end_time=end_time)
     if frame is None or frame.empty:
         return frame
     out = _normalize(frame, prefer_time=period in MINUTE_PERIODS, min_bars=1)
@@ -1281,24 +1285,19 @@ def fetch_af_history(symbol, period, count, adjust, end_time):
 
 
 def _fetch_af_kline(symbol, period, count, adjust="forward"):
-    """从 AlphaFeed 拉取日/周/月K (股票/ETF/指数), 返回标准化 DataFrame 或 None。
+    """从 AlphaFeed 拉取日/周/月K，返回标准化 DataFrame 或 None。
 
     AlphaFeed 原生支持 1d/1w/1M (指数如 000001.SH 已实测); 股票/ETF/指数
     周月K可走本源, 不依赖抖动的 akshare。
 
-    日K与因子库构建共用「日K批量 60/min」额度: 构建吃掉 90% 后取不到令牌就
-    按本地忙处理，由 kline_source 走下一数据源，而不是打出 429。
+    A 股日 K 与因子库共用「日K批量 60/min」额度，港美股使用按标的额度。
     """
-    _take_af_daily_kline_token(symbol)
-    adj = _af_adjust(adjust)
     try:
-        af = get_af()
-        dfs = af.klines.batch(
-            [symbol], period=period, count=count, adjust=adj, to_dataframe=True
-        )
-        df = dfs.get(symbol) if dfs else None
+        df = _fetch_af_kline_frame(symbol, period, count, adjust)
+    except kline_source.SourceBusy:
+        raise
     except Exception as e:
-        log.warning(f"AlphaFeed 获取K线失败 {symbol} {period}: {e}")
+        log.warning(f"AlphaFeed 获取K线失败 {symbol} {period}: {redact_message(e)}")
         return None
     if df is None or len(df) == 0:
         return None
@@ -1523,7 +1522,10 @@ def fetch_kline_ex(symbol, period, count, adjust="forward", timing=None,
     category = _kline_category(symbol, period)
     ct = kline_source.chain_tag(category)  # 缓存按数据源链隔离, 改链即失效
     # 未复权快照不能拼入后复权序列；旧版本写过混合价格的缓存也不能继续读。
-    quote_patch = period == "1d" and adj != kline_source.ADJUST_HFQ
+    overseas_daily = period == "1d" and category in ("hk", "us")
+    quote_patch = period == "1d" and not overseas_daily and adj != kline_source.ADJUST_HFQ
+    if overseas_daily:
+        ct += "-market-day"  # 旧缓存可能按北京时间删掉了港美股的末根日 K。
     if adj == kline_source.ADJUST_HFQ:
         ct += "-hfq2"
     # 检查磁盘缓存 (周月K 600s; 分钟 活跃时段 60s/其余 300s; 日K 见 KLINE_DISK_TTL_*)
@@ -1532,6 +1534,8 @@ def fetch_kline_ex(symbol, period, count, adjust="forward", timing=None,
     if period in MINUTE_PERIODS:
         # 分钟 bar 不拼快照, TTL 必须短, 否则图表会滞后于实时行情
         ttl = 60 if live else 300
+    elif overseas_daily:
+        ttl = 60  # 港美股的交易时段与 A 股不同，按短 TTL 刷新源日 K。
     elif period == "1d":
         if quote_patch:
             ttl = KLINE_DISK_TTL_SEC if live else KLINE_DISK_TTL_OFF_SEC
@@ -2942,9 +2946,8 @@ def _intraday_is_index(symbol, market):
     return None
 
 
-# 港/美股 AF 快照与 K线令牌桶: 额度 10/min 的 4/5 = 8/min (env 可调)
+# 港/美股 AF 快照预算 (env 可调)
 _hkus_quote_bucket = feed.TokenBucket(rate_per_min=int(os.environ.get("HKUS_AF_QUOTE_PER_MIN", "8")))
-_hkus_kline_bucket = feed.TokenBucket(rate_per_min=int(os.environ.get("HKUS_AF_KLINE_PER_MIN", "8")))
 _hkus_lock = threading.Lock()
 
 
@@ -3355,13 +3358,12 @@ def get_final_daily_bars(symbols, day):
     close_ts = end.replace(tzinfo=cst).timestamp()
     now_ts = now.replace(tzinfo=cst).timestamp()
     end_ms = int(close_ts * 1000)
-    symbols = list(dict.fromkeys(symbols))
     bars = {}
     published = daily_chart_store.current_as_of()
     store = daily_chart_store.open_store() if published and published >= day else None
-    for i in range(0, len(symbols), _DAILY_BARS_BATCH):
-        batch = symbols[i:i + _DAILY_BARS_BATCH]
+    for market, batch in feed.market_batches(symbols):
         try:
+            _take_af_market_kline_token(market)
             _take_af_daily_kline_token(batch[0])
             frames = get_af().klines.batch(batch, period="1d", count=20, adjust=_af_adjust("none"),
                                          end_time=end_ms, to_dataframe=True) or {}

@@ -1905,7 +1905,10 @@ def _save_fixture(symbol, day, payload):
 
 def fetch_replay_bars(af, symbol, day):
     """拉历史 1m (adjust=none), 只保留 day 当日。"""
-    from af_limits import shared_endpoint_budget
+    from af_intraday import market_of
+    from af_limits import shared_endpoint_budget, try_hkus_kline_token
+    if market_of(symbol) != "cn" and not try_hkus_kline_token():
+        raise feed_mod.RateLimited("港美股 K 线额度已用完，请稍后重试")
     if not shared_endpoint_budget("kline_minute_batch").try_acquire():
         raise feed_mod.RateLimited("回放分钟 K 额度已用完，请稍后重试")
     dfs = af.klines.batch(
