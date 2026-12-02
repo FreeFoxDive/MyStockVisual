@@ -47,6 +47,7 @@ def _extract_fn(src: str, name: str) -> str:
 # 用真实 drawMapper/_renderDrawingsNow/redrawDrawings 源码 + 逐帧可控的假 chart/DOM:
 # flushed=False 模拟 setOption(lazyUpdate) 已提交但坐标轴下一帧才就绪。
 _HARNESS = r"""
+const Drawings = require(process.argv[2]);
 const STATE = {
   chart: null,
   klineData: { klines: [{ low: 9, high: 12.5 }, { low: 9.5, high: 12 }] },
@@ -318,7 +319,7 @@ class DrawRepaintBehaviorTest(unittest.TestCase):
             + _HARNESS
         )
         proc = subprocess.run(
-            ["node", "-e", script, json.dumps(plan)],
+            ["node", "-e", script, json.dumps(plan), str(_VISUAL_DIR / "static/js/drawings.js")],
             capture_output=True, check=True,
         )
         return json.loads(proc.stdout.decode("utf-8"))

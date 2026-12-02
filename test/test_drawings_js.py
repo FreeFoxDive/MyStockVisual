@@ -9,6 +9,7 @@ import shutil
 import unittest
 
 from js_test_util import require_node, run_node
+from test_draw_repaint_js import INDEX_HTML, _extract_fn
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 VISUAL_DIR = os.path.dirname(TEST_DIR)
@@ -413,6 +414,185 @@ class TestDrawingsSmart(unittest.TestCase):
             self.assertIsNone(out[key]["area"])
         for key in ("missing", "zeroBase", "future"):
             self.assertNotIn("divergence", out[key])
+
+    def test_zhongshu_clips_both_axes_and_groups_each_polyline(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          const ctx = {bars, n: bars.length, dateMap: D.buildDateIndexMap(bars)};
+          const make = (type, pairs, extra) => D.createDrawing(type,
+            pairs.map(([i, p]) => D.pointFromIdx(i, p, ctx.dateMap, ctx.n)), extra);
+          const line = make('poly', [[0, 10], [8, 18]]);
+          const second = make('poly', [[1, 11], [5, 15], [9, 19]]);
+          const flat = make('poly', [[1, 14], [9, 14]]);
+          const descending = make('poly', [[8, 10], [0, 18]]);
+          const vertical = make('poly', [[4, 8], [4, 16]]);
+          const rect = (pairs, extra) => make('rect', pairs, extra);
+          const exact = rect([[6, 12], [2, 16]]);
+          const below = rect([[2, 12], [6, 15.999]]);
+          const narrow = rect([[5, 10], [6, 18]]);
+          const normal = rect([[2, 12], [6, 16]], {rectKind: 'normal'});
+          const regions = D.zhongshuRegions([exact, below, narrow, normal], ctx);
+          const members = (region, drawings) => D.zhongshuSegments(drawings, region, ctx)
+            .map(({number, segments}) => [number, segments]);
+          return {kinds: [exact.rectKind, normal.rectKind, D.normalize({type:'rect', points: exact.points}).rectKind],
+            bounds: [regions[0].left, regions[0].right, regions[0].low, regions[0].high],
+            count: regions.length, exact: members(regions[0], [line, flat, second, descending, vertical]),
+            below: members(regions[1], [line, vertical]), narrow: members(regions[2], [line]),
+            vertical: D.polySegmentsAt(vertical, 4, ctx, regions)[0]};
+        })()""")
+        self.assertEqual(out["kinds"], ["zhongshu", "normal", "zhongshu"])
+        self.assertEqual(out["bounds"], [2, 6, 12, 16])
+        self.assertEqual(out["count"], 3)
+        self.assertEqual(out["exact"], [[1, [1]], [3, [1]], [4, [1]], [5, [1]]])
+        self.assertEqual(out["below"], [])
+        self.assertEqual(out["narrow"], [])
+        self.assertEqual(out["vertical"]["dir"], 0)
+        self.assertNotIn("reference", out["vertical"])
+
+    def test_zhongshu_keeps_its_loaded_range_when_history_is_missing(self):
+        out = run_expr("""(() => {
+          const all = Array.from({length:18}, (_, i) => ({
+            date:'2026-01-' + String(i+1).padStart(2, '0'),
+            macd_hist: ({4:5,10:3,14:1})[i] ?? 0,
+            macd_dif: ({5:0.7,11:0.2,15:0.45})[i] ?? 0,
+          }));
+          const context = bars => ({bars, n:bars.length, dateMap:D.buildDateIndexMap(bars)});
+          const whole = context(all);
+          const point = (i,p) => D.pointFromIdx(i,p,whole.dateMap,whole.n);
+          const rect = (i,j) => D.createDrawing('rect', [point(i,10),point(j,18)]);
+          const center = rect(0,11);
+          const line = D.createDrawing('poly', [2,8,11,16,11,17,10,19].map((p,i) => point(2*i+1,p)));
+          const view = ctx => {
+            const regions = D.zhongshuRegions([center], ctx);
+            const [s] = D.polySegmentsAt(line, ctx.dateMap.map[all[14].date], ctx, regions);
+            return [s.reference, s.divergence, s.referenceDif, s.difDivergence];
+          };
+          const partial = context(all.slice(1,16));
+          const bounds = d => D.zhongshuRegions([d], partial).map(({left,right}) => [left,right]);
+          const pixels = d => {
+            const geom = D.geom(d, {x:i=>10*i, y:p=>100-p}, partial);
+            return [geom.x, geom.x + geom.w];
+          };
+          const gap = D.zhongshuRegions([rect(4,11)], context(all.filter((_,i)=>i!==4)))[0];
+          return {whole:view(whole), partial:view(partial), bounds:bounds(center),
+            spanning:bounds(rect(0,17)), before:D.zhongshuRegions([rect(0,1)], context(all.slice(2,16))),
+            gap:gap.left, drawn:pixels(center), ordinary:pixels({...center, rectKind:'normal'})};
+        })()""")
+        self.assertEqual(out["whole"], [2, .8, .7, True])
+        self.assertEqual(out["partial"], out["whole"])
+        self.assertEqual(out["bounds"], [[-1, 10]])
+        self.assertEqual(out["spanning"], [[-1, 14.5]])
+        self.assertEqual(out["before"], [])
+        self.assertEqual(out["gap"], 3.5)
+        self.assertEqual(out["drawn"], [-10, 100])
+        self.assertEqual(out["ordinary"], out["drawn"])
+
+    def test_poly_endpoint_dif_tooltip_and_area_are_independent(self):
+        source = INDEX_HTML.read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(source, name) for name in (
+            "polySegmentTooltipHtml", "drawingCrossTooltipHtml",
+        )) + r"""
+const bars = makeK();
+[3,-2,5,-4,1,-1,1,-2,0,0].forEach((hist, i) => bars[i].macd_hist = hist);
+bars[2].macd_dif = 0.375;
+bars[4].macd_dif = -0.321;
+bars[6].macd_dif = -0.125;
+bars[8].macd_dif = -0.100;
+const ctx = {bars, n: bars.length, dateMap: D.buildDateIndexMap(bars)};
+const points = [10,14,11,16,9].map((p,i) => D.pointFromIdx(i*2,p,ctx.dateMap,ctx.n));
+const line = D.createDrawing('poly', points);
+const Drawings = D;
+const STATE = {draw: {visible: true, drawings: [line]}};
+const drawCtx = () => ctx;
+const C = () => ({up:'#e00', down:'#0e0', tipBorder:'#ddd'});
+const escHtml = text => text;
+const fmtPrice3 = price => price.toFixed(3);
+const at = i => {
+  const [s] = D.polySegmentsAt(line, i, ctx);
+  return {dif: s.dif, base: s.referenceDif, result: s.difDivergence, area: s.divergence,
+    html: drawingCrossTooltipHtml(i, bars[i].close)};
+};
+const out = {first: at(1), top: at(5), bottom: at(7)};
+line.points[3].p = 14;
+out.equalPrice = at(5);
+line.points[3].p = 16;
+bars[6].macd_dif = 0.375;
+out.equalDif = at(5);
+bars[6].macd_dif = 0.3749;
+out.rawPrecision = at(5);
+bars[6].macd_dif = null;
+out.missingCurrent = at(5);
+bars[6].macd_dif = -0.125;
+bars[2].macd_dif = Infinity;
+out.missingReference = at(5);
+bars[2].macd_dif = 0.375;
+bars[5].macd_hist = null;
+out.missingArea = at(5);
+out.accents = [...D.polyDivergenceDirections(line, ctx, [3])];
+line.points[3] = {t: null, off: 2, p: 16};
+out.future = at(9);
+process.stdout.write(JSON.stringify(out));
+"""
+        out = run_drawings_js(script)
+        self.assertEqual((out["top"]["dif"], out["top"]["base"], out["top"]["result"]), (-.125, .375, True))
+        self.assertIn("顶背离", out["top"]["html"])
+        self.assertIn("本段终点 DIF -0.125　第 1 段终点 DIF 0.375　差值 -0.500", out["top"]["html"])
+        self.assertIn("底背离", out["bottom"]["html"])
+        self.assertIn("本段终点 DIF -0.100　第 2 段终点 DIF -0.321　差值 +0.221", out["bottom"]["html"])
+        self.assertIn("无可比线段", out["first"]["html"])
+        self.assertIn("本段终点 DIF 0.375", out["first"]["html"])
+        for key in ("equalPrice", "equalDif"):
+            self.assertIs(out[key]["result"], False)
+            self.assertIn("MACD DIF 背离 · 不背离", out[key]["html"])
+        self.assertIn("顶背驰", out["equalDif"]["html"])
+        self.assertIs(out["rawPrecision"]["result"], True)
+        self.assertIn("差值 0.000", out["rawPrecision"]["html"])
+        for key in ("missingCurrent", "missingReference", "future"):
+            self.assertNotIn("result", out[key])
+            self.assertIn("MACD DIF 背离 · 无法比较", out[key]["html"])
+            self.assertIn("差值 —", out[key]["html"])
+        self.assertIn("顶背驰", out["missingCurrent"]["html"])
+        self.assertNotIn("area", out["missingArea"])
+        self.assertIs(out["missingArea"]["result"], True)
+        self.assertIn("顶背离", out["missingArea"]["html"])
+        self.assertEqual(out["accents"], [])
+
+    def test_zhongshu_divergence_uses_nearest_eligible_segment_in_time(self):
+        out = run_expr("""(() => {
+          const bars = Array.from({length: 15}, (_, i) => ({
+            date: '2026-01-' + String(i + 1).padStart(2, '0'),
+            macd_hist: ({1:8,5:4,9:1,13:2})[i] ?? 0,
+            macd_dif: ({2:0.8,6:0.75,10:0.3,14:0.5})[i] ?? 0
+          }));
+          const ctx = {bars, n: bars.length, dateMap: D.buildDateIndexMap(bars)};
+          const point = (i, p) => D.pointFromIdx(i, p, ctx.dateMap, ctx.n);
+          const line = D.createDrawing('poly', [10,14,11,16,12,18,13,20].map((p, i) => point(2*i,p)));
+          const rect = (a, b) => D.createDrawing('rect', [point(a, 10), point(b, 19)]);
+          const centers = [rect(2, 8), rect(6, 10)];
+          const view = (i, regions) => {
+            const s = D.polySegmentsAt(line, i, ctx, regions)[0];
+            return [s.number, s.reference, s.divergence, s.insideZhongshu, s.referenceDif, s.difDivergence];
+          };
+          const regions = D.zhongshuRegions(centers, ctx);
+          const out = {inside: view(9, regions), outside: view(13, regions),
+            accents: [...D.polyDivergenceDirections(line, ctx, [5, 7], regions)],
+            noReference: view(5, D.zhongshuRegions([rect(0, 2)], ctx))};
+          centers.forEach(center => center.rectKind = 'normal');
+          out.ordinary = view(13, D.zhongshuRegions(centers, ctx));
+          line.points.reverse();
+          out.reverse = [view(9, regions), view(13, regions)];
+          line.points.reverse();
+          bars[1].macd_hist = null;
+          out.incomplete = view(13, regions);
+          return out;
+        })()""")
+        self.assertEqual(out["inside"], [5, 3, .75, True, .75, True])
+        self.assertEqual(out["outside"], [7, 1, .75, False, .8, True])
+        self.assertEqual(out["ordinary"], [7, 5, 0, False, .3, False])
+        self.assertEqual(out["accents"], [[5, 1], [7, 1]])
+        self.assertEqual(out["noReference"], [3, None, None, False, None, None])
+        self.assertEqual(out["reverse"], [[3, 5, .75, True, .75, True], [1, 7, .75, False, .8, True]])
+        self.assertEqual(out["incomplete"], [7, 1, None, False, .8, True])
 
     def test_poly_anchor_keeps_date_when_history_window_rolls(self):
         out = run_expr("""(() => {

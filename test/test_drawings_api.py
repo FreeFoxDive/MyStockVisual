@@ -106,6 +106,17 @@ class DrawingsApiTest(unittest.TestCase):
         r = self.client.get(f"/api/drawings?symbol={self.SYMBOL}&period={self.PERIOD}")
         self.assertEqual(r.get_json()["drawings"], [])
 
+    def test_rect_kind_roundtrip(self):
+        symbol = "600002.SH"
+        url = f"/api/drawings?symbol={symbol}&period=1d"
+        legacy = {**SAMPLE_DRAWINGS[0], "type": "rect"}
+        center = {**legacy, "id": "center", "rectKind": "zhongshu"}
+        normal = {**legacy, "id": "normal", "rectKind": "normal"}
+        payload = {"symbol": symbol, "period": "1d", "drawings": [legacy, center, normal]}
+        response = self.client.put("/api/drawings", json=payload, headers=self._csrf(self.client))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.client.get(url).get_json()["drawings"], payload["drawings"])
+
     def test_period_isolated(self):
         self.client.put("/api/drawings", data=json.dumps({
             "symbol": self.SYMBOL, "period": "1w", "drawings": SAMPLE_DRAWINGS,

@@ -1041,6 +1041,16 @@ body {
 #draw-menu .dm-dot { width: 16px; height: 16px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; }
 #draw-menu .dm-dot.active { border-color: var(--text); }
 #draw-menu button { cursor: pointer; border: 1px solid var(--border); background: transparent; color: var(--text); border-radius: 4px; padding: 2px 8px; font-size: 12px; }
+#draw-zhongshu-tip {
+  position: absolute; z-index: 30; pointer-events: none; box-sizing: border-box;
+  width: max-content; max-width: min(320px, 100%); max-height: 100%; flex-direction: column; overflow-wrap: anywhere;
+  padding: 7px 10px; border: 1px solid var(--border); border-radius: 5px;
+  background: var(--bg-panel); color: var(--text); box-shadow: 0 2px 8px rgba(0,0,0,.18);
+  font: 12px/1.5 monospace;
+}
+#draw-zhongshu-tip:not([hidden]) { display: flex; }
+#draw-zhongshu-list { min-height: 0; overflow-y: auto; }
+#draw-zhongshu-scroll-hint { color: var(--text-secondary); }
 @media (any-pointer: coarse) {
   #draw-palette { max-height: calc(100% - 16px); overflow-y: auto; touch-action: pan-y; }
   /* 左侧工具条保持 44px: 它是常驻列, 不横铺在线条上 */
@@ -1250,12 +1260,19 @@ body {
   <button id="side-reopen" title="展开侧栏" onclick="unfoldSidePanel()">›</button>
   <div id="depth-dock"></div>
   <div id="draw-palette" style="display:none"></div>
+  <div id="draw-zhongshu-tip" hidden>
+    <strong>缠论中枢</strong>
+    <div id="draw-zhongshu-prices"></div>
+    <div id="draw-zhongshu-scroll-hint" hidden>Alt + 滚轮查看全部</div>
+    <div id="draw-zhongshu-list"></div>
+  </div>
   <div id="draw-menu">
     <span style="font-size:11px;color:var(--text-secondary)">颜色</span>
     <span id="draw-menu-colors" style="display:flex;gap:4px"></span>
     <button id="dm-width" title="线宽 1px/2px">细</button>
     <button id="dm-poly-continue" title="从折线尾点续画，Enter 或双击完成">继续画</button>
     <button id="dm-value" title="输入精确价格">数值</button>
+    <button id="dm-rect-kind" title="切换缠论中枢和普通矩形">缠论中枢</button>
     <button id="dm-extend" title="向右延伸至最新bar之后 (预测区)">延伸</button>
     <button id="dm-monitor" title="跌破或往上突破此线推送预警 (需命名)">🔔监控</button>
     <button id="dm-delete" style="color:#f56c6c">删除</button>
@@ -1618,6 +1635,8 @@ const STATE = {
     drag: null,          // 手柄拖拽 {id, ptIdx, before}
     suggest: null,       // 修正建议 {forId, points, touches}
     _hover: null,        // 单点工具 (水平线/垂直线) 的悬停点 {idx, price} (已过磁吸)
+    _zhongshuPointer: null, // 中枢悬停使用原始像素位置
+    _hoverBoxes: [],     // 画线层本帧绘制的文字占位
     _priceEdit: null,    // 数值编辑会话 {id, before} (before=打开前的锚点快照, Esc 还原用)
     undo: [],
     _loadedKey: null,    // 最近一次从服务器加载的 symbol:period
@@ -6256,6 +6275,10 @@ function bindChartWheelPan(dom, chart) {
       lastWheelAt = -Infinity;
       return;
     }
+    if (event.altKey && !event.shiftKey && scrollZhongshuTooltip(event)) {
+      lastWheelAt = -Infinity;
+      return;
+    }
     if (!event.deltaX && !event.deltaY) return;
     const model = chart.getModel();
     const zoom = model?.getComponent('dataZoom', 0);
@@ -6354,6 +6377,9 @@ function initChart() {
   });
   // 用底层 zrender canvas 追踪鼠标在哪个 grid 面板上 (解决细线 mousemove 不触发问题)
   STATE.chart.getZr().on('mousemove', function(e) {
+    STATE.draw._zhongshuPointer = e.event?.zrByTouch || e.event?.pointerType === 'touch' || e.event?.buttons
+      ? null : { offsetX: e.offsetX, offsetY: e.offsetY };
+    refreshZhongshuTooltip();
     const y = e.offsetY;
     if (!STATE._gridRects || STATE._gridRects.length === 0) return;
     for (let i = 0; i < STATE._gridRects.length; i++) {
@@ -6378,6 +6404,7 @@ function initChart() {
     STATE._pointerPrice = null;
   });
   STATE.chart.getZr().on('globalout', function() {
+    clearZhongshuTooltip();
     STATE.hoveredGrid = -1;
     STATE._pointerPrice = null;
     // 指针离开图表: 收掉画线模式的悬停预览 (zr 不再派发 mousemove, 否则虚线冻在原地)
@@ -6419,6 +6446,7 @@ function initChart() {
   // 周/月首屏可能已铺满整段本地历史，贴住左端继续拖时 ECharts 不一定发 dataZoom。
   let historyDrag = null;
   STATE.chart.getZr().on('mousedown', e => {
+    if (STATE.draw._zhongshuPointer) clearZhongshuTooltip();
     const data = STATE.klineData;
     const zoom = chartModel()?.getComponent('dataZoom', 0)?.option;
     const grid = STATE._gridRects?.[0];
@@ -7723,6 +7751,19 @@ function polySegmentTooltipHtml(s, color) {
       : `<span style="color:${macdColor}">${s.dir > 0 ? '顶' : '底'}背驰 · 面积缩小 ${(s.divergence * 100).toFixed(1)}%</span>`;
     html += `<div>对比第 ${s.reference} 段　${result}</div>`;
   }
+  const formatDif = dif => dif == null ? '数据不足' : dif.toFixed(3);
+  const currentDif = `本段终点 DIF ${formatDif(s.dif)}`;
+  if (s.reference == null) {
+    return html + `<div>MACD DIF 背离 · 无可比线段</div><div>${currentDif}</div>`;
+  }
+  const difResult = s.difDivergence == null ? '无法比较'
+    : s.difDivergence ? `<span style="color:${macdColor}">${s.dir > 0 ? '顶背离' : '底背离'}</span>`
+    : '不背离';
+  const delta = s.difDivergence == null ? null : s.dif - s.referenceDif;
+  const rounded = delta?.toFixed(3);
+  const difference = rounded == null ? '—' : Number(rounded) === 0 ? '0.000' : `${delta > 0 ? '+' : ''}${rounded}`;
+  html += `<div>MACD DIF 背离 · ${difResult}</div>`
+    + `<div>${currentDif}　第 ${s.reference} 段终点 DIF ${formatDif(s.referenceDif)}　差值 ${difference}</div>`;
   return html;
 }
 
@@ -7733,6 +7774,7 @@ function drawingCrossTooltipHtml(idx, close) {
   if (!dr.drawings.length && !hasAuto) return '';
   const ctx = drawCtx();
   if (!ctx) return '';
+  const regions = Drawings.zhongshuRegions(dr.drawings, ctx);
   const rows = [];
   const pushRow = (label, color, val) => {
     if (val == null || !Number.isFinite(val)) return;
@@ -7746,7 +7788,7 @@ function drawingCrossTooltipHtml(idx, close) {
   };
   dr.drawings.forEach(d => {
     if (d.type === 'poly') {
-      Drawings.polySegmentsAt(d, idx, ctx).forEach(s => rows.push(polySegmentTooltipHtml(s, d.style.color)));
+      Drawings.polySegmentsAt(d, idx, ctx, regions).forEach(s => rows.push(polySegmentTooltipHtml(s, d.style.color)));
       return;
     }
     const label = DRAW_SHORT_LABELS[d.type];
@@ -7763,6 +7805,92 @@ function drawingCrossTooltipHtml(idx, close) {
   }
   if (!rows.length) return '';
   return `<div style="margin-top:4px;padding-top:4px;border-top:1px solid ${C().tipBorder}">${rows.join('')}</div>`;
+}
+
+function clearZhongshuTooltip() {
+  STATE.draw._zhongshuPointer = null;
+  document.getElementById('draw-zhongshu-tip').hidden = true;
+}
+
+function scrollZhongshuTooltip(event) {
+  const tip = document.getElementById('draw-zhongshu-tip');
+  const list = document.getElementById('draw-zhongshu-list');
+  if (tip.hidden || !event.deltaY || list.scrollHeight <= list.clientHeight) return false;
+  const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? list.clientHeight : 1;
+  list.scrollTop += event.deltaY * unit;
+  event.preventDefault();
+  event.stopPropagation();
+  return true;
+}
+
+function chartCoversDrawingPoint(px, py) {
+  const zr = STATE.chart.getZr();
+  const axisPointerZ = chartModel()?.getComponent('axisPointer')?.get('z');
+  // 跳过网格和鼠标自己的十字线，静默绘制的蜡烛/指标/标记也用实际形状判断。
+  return zr.storage.getDisplayList().some(el => el.z > 0 && el.z !== axisPointerZ
+    && !el.ignore && !el.invisible && el.style?.opacity !== 0 && el.contain(px, py)
+    && !el.__clipPaths?.some(clip => !clip.contain(px, py)));
+}
+
+function zhongshuAtPointer(draw, regions, info) {
+  const { P, ctx, px, py } = info;
+  const matches = regions.filter(region => {
+    return px > P.x(region.left) && px < P.x(region.right)
+      && py > P.y(region.high) && py < P.y(region.low);
+  });
+  if (matches.length !== 1) return null;
+  const region = matches[0];
+  if (chartCoversDrawingPoint(px, py)) return null;
+  if (draw._hoverBoxes?.some(box => px >= box.left && px <= box.right && py >= box.top && py <= box.bottom)) return null;
+  const selected = draw.drawings.find(d => d.id === draw.selectedId);
+  if (selected && Drawings.handlesOf(selected, P, ctx).some((h, i) => {
+    const active = selected.type === 'poly' && draw.selectedPoint === i;
+    return h && Math.hypot(h.x - px, h.y - py) <= Drawings.HANDLE_R + (active ? 5 : 1);
+  })) return null;
+  // 垂直线在 ECharts 层绘制，上面的实际形状检测已经处理了影线附近的留白。
+  if (draw.drawings.some(d => d.id !== region.id && d.type !== 'vline'
+      && Drawings.hitTest(d, P, ctx, px, py, 4, true))) return null;
+  const suggestion = suggestionGeom(draw, P, ctx);
+  if (suggestion && (Drawings.pointSegDist(px, py, ...suggestion.c) <= 4
+      || [suggestion.raw1, suggestion.raw2].some(h => Math.hypot(h.x - px, h.y - py) <= Drawings.HANDLE_R + 1))) return null;
+  if (draw.autoLines && (draw._autoLines || []).some(line => {
+    const seg = autoLineSegment(line, P);
+    return seg && Drawings.pointSegDist(px, py, ...seg) <= 3;
+  })) return null;
+  return region;
+}
+
+function refreshZhongshuTooltip() {
+  const tip = document.getElementById('draw-zhongshu-tip');
+  const dr = STATE.draw;
+  const pointer = dr._zhongshuPointer;
+  const info = pointer && dr.visible && !dr.drag && !dr.draft && !dr._touchPreview
+    && (!dr.enabled || !['hline', 'vline'].includes(dr.tool))
+    && dr.drawings.some(d => d.type === 'rect' && d.rectKind !== 'normal') && drawPointer(pointer);
+  if (!info) { tip.hidden = true; return; }
+  const region = zhongshuAtPointer(dr, Drawings.zhongshuRegions(dr.drawings, info.ctx), info);
+  if (!region) { tip.hidden = true; return; }
+  const rows = Drawings.zhongshuSegments(dr.drawings, region, info.ctx).map(line => {
+    const color = /^#[\da-f]{6}$/i.test(line.color) ? line.color : 'inherit';
+    return `<div><span style="color:${color}">折线 ${line.number}</span> · 第 ${line.segments.join('、')} 段</div>`;
+  });
+  const prices = document.getElementById('draw-zhongshu-prices');
+  const list = document.getElementById('draw-zhongshu-list');
+  const hint = document.getElementById('draw-zhongshu-scroll-hint');
+  const content = rows.length ? `<div>包含线段</div>${rows.join('')}` : '<div>包含线段：无</div>';
+  const range = `高点 ${fmtPrice3(region.high)}　低点 ${fmtPrice3(region.low)}`;
+  if (prices.textContent !== range) prices.textContent = range;
+  if (list.innerHTML !== content) list.innerHTML = content;
+  const resetScroll = tip.hidden || tip.dataset.regionId !== region.id;
+  tip.dataset.regionId = region.id;
+  tip.hidden = false;
+  // 计算隐藏提示行时可留给清单的高度，避免提示行自己制造溢出。
+  hint.hidden = list.scrollHeight <= list.clientHeight + hint.offsetHeight;
+  if (resetScroll) list.scrollTop = 0;
+  const { px, py, P } = info;
+  const left = px - tip.offsetWidth - 12;
+  tip.style.left = Math.max(0, Math.min(left >= 0 ? left : px + 12, P.W - tip.offsetWidth)) + 'px';
+  tip.style.top = Math.max(0, Math.min(py + 12, P.H - tip.offsetHeight)) + 'px';
 }
 
 // ── 渲染: 面板标签 + 画线 + 自动建议线 + 草稿 (replaceMerge 整层刷新) ──
@@ -7846,11 +7974,12 @@ function paintHandle(c2, x, y, color, active = false) {
   c2.stroke();
 }
 
-function paintTag(c2, text, x, y, bg, grid) {
+function paintTag(c2, text, x, y, bg, grid, hoverBoxes) {
   c2.font = '10px monospace';
   const w = c2.measureText(text).width + 8;
   const left = Math.max(grid.left, Math.min(x + 2, grid.right - w));
   const h = TAG_BOX_H;   // 与错位算法共用一个盒高, 否则左列让位量会差一个像素
+  hoverBoxes?.push({ left, right: left + w, top: y - h / 2, bottom: y + h / 2 });
   c2.fillStyle = bg;
   c2.fillRect(left, y - h / 2, w, h);
   // 字色与现价/风控签同源 (--risk-fg): 亮色黑字/暗色白字, 左列几个签观感一致
@@ -7870,7 +7999,7 @@ function tagColumnOf(x, grid) {
 /** 画线层贴线框签: 同一列"先收集后错开"再落笔。
  *  左缘列把现价/风控签当不可移动的占位 —— 画线注解给行情签让位, 谁也不会盖谁。
  *  注: 斐波那契档位/仓位盒 R:R/测量尺等文字在各自锚点 (非同一列), 不走这里。 */
-function paintTagLayer(c2, tags, P) {
+function paintTagLayer(c2, tags, P, hoverBoxes) {
   if (!tags || !tags.length || !P) return;
   // 只给视窗内的锚点排签，免得避让算法把刚移出主图的价签推回边缘。
   tags = tags.filter(t => t.x >= P.grid.left && t.x <= P.grid.right
@@ -7891,10 +8020,10 @@ function paintTagLayer(c2, tags, P) {
     list.forEach(t => {
       const r = byKey[t.id];
       if (!r || r.dropped) return;
-      paintTag(c2, t.text, t.x, r.y, t.bg, P.grid);
+      paintTag(c2, t.text, t.x, r.y, t.bg, P.grid, hoverBoxes);
     });
   });
-  tags.filter(t => t.col === 'free').forEach(t => paintTag(c2, t.text, t.x, t.y, t.bg, P.grid));
+  tags.filter(t => t.col === 'free').forEach(t => paintTag(c2, t.text, t.x, t.y, t.bg, P.grid, hoverBoxes));
 }
 
 /** 从 'bold 13px monospace' 取字号。底衬尺寸的唯一来源: 上沿 = 基线 −(字号+1),
@@ -7904,19 +8033,22 @@ function labelFontSize(fontSpec) {
   return m ? parseFloat(m[1]) : 11;
 }
 
-function paintLabels(c2, labels) {
+function paintLabels(c2, labels, hoverBoxes) {
   (labels || []).forEach(l => {
     c2.font = l.font || 'bold 11px monospace';
     // text 可以是函数: overlay 每帧都重绘, 周期标题的日期要跟着可见 bar 走
     const text = typeof l.text === 'function' ? l.text() : l.text;
     if (text == null || text === '') return;
+    const fs = labelFontSize(c2.font);
+    const textWidth = c2.measureText(text).width;
+    const left = l.align === 'right' ? l.x - textWidth : l.x;
+    hoverBoxes?.push({ left: left - 4, right: left + textWidth + 6, top: l.y - fs - 1, bottom: l.y + 4 });
     // 可选底衬 (周期标题用): 与图例 putSegs 同款 —— 文字画在最上层永远清晰,
     // 底衬只把压在下方的蜡烛压暗, 不追求把蜡烛挪开 (图内左上角做不到硬避让)。
     if (l.bg) {
-      const fs = labelFontSize(c2.font);
       c2.fillStyle = C().bg;
       c2.globalAlpha = 0.65;
-      c2.fillRect(l.x - 4, l.y - (fs + 1), c2.measureText(text).width + 10, fs + 5);
+      c2.fillRect(l.x - 4, l.y - (fs + 1), textWidth + 10, fs + 5);
       c2.globalAlpha = 1;
     }
     c2.fillStyle = l.fill;
@@ -7928,7 +8060,7 @@ function paintLabels(c2, labels) {
 }
 
 /** 面板图例: 每个面板名下方常显最近可见 bar 的指标值 ( TradingView 图例栏) */
-function paintLegend(c2, dctx) {
+function paintLegend(c2, dctx, hoverBoxes) {
   if (!STATE.klineData || !STATE.klineData.klines) return;
   const klines = STATE.klineData.klines;
   const n = klines.length;
@@ -7987,6 +8119,7 @@ function paintLegend(c2, dctx) {
     const drawn = text + tail;
     // 底衬要盖住省略号一起算宽 (否则 ' …' 会画在底衬外)
     const w = Math.min(widthOf(drawn) + 10, maxW + 10);
+    if (gi === 0) hoverBoxes?.push({ left: x0 - 4, right: x0 - 4 + w, top: y - 12, bottom: y + 4 });
     c2.fillStyle = C().bg;
     c2.globalAlpha = 0.65;
     c2.fillRect(x0 - 4, y - 12, w, 16);
@@ -8629,7 +8762,7 @@ function paintPolyNumbers(c2, g, P, ctx, occupied) {
   c2.restore();
 }
 
-function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels) {
+function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions) {
   if (d.type === 'vline') return;
   const g = Drawings.geom(d, P, ctx);
   if (!g) return;
@@ -8655,7 +8788,7 @@ function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels) {
       break;
     case 'poly': {
       if (!g.segments.length) break;
-      const divergences = Drawings.polyDivergenceDirections(d, ctx, g.segmentNumbers);
+      const divergences = Drawings.polyDivergenceDirections(d, ctx, g.segmentNumbers, regions);
       if (divergences.size) {
         const colors = C();
         c2.save();
@@ -8766,34 +8899,46 @@ function refreshAutoLines(ctx) {
   STATE.draw._autoLines = Drawings.detectTrendlines(ctx.bars, {});
 }
 
-function paintAutoLines(c2, P, ctx) {
+function autoLineSegment(a, P) {
+  if (a.points[1].i === a.points[0].i) return null;
+  const x1 = P.x(a.points[0].i), y1 = P.y(a.points[0].p);
+  const slope = (a.points[1].p - a.points[0].p) / (a.points[1].i - a.points[0].i);
+  const y2 = P.y(a.points[1].p + slope * (P.idxAt(P.grid.right) - a.points[1].i));
+  return Drawings.clipSeg(x1, y1, P.grid.right, y2, P.grid);
+}
+
+function paintAutoLines(c2, P, hoverBoxes) {
   (STATE.draw._autoLines || []).forEach(a => {
-    if (a.points[1].i === a.points[0].i) return;
-    const x1 = P.x(a.points[0].i), y1 = P.y(a.points[0].p);
-    const slope = (a.points[1].p - a.points[0].p) / (a.points[1].i - a.points[0].i);
-    const y2 = P.y(a.points[1].p + slope * (P.idxAt(P.grid.right) - a.points[1].i));
-    const clipped = Drawings.clipSeg(x1, y1, P.grid.right, y2, P.grid);
+    const clipped = autoLineSegment(a, P);
     if (!clipped) return;
     const color = a.kind === 'L' ? C().up : C().down;
     strokeSeg(c2, clipped[0], clipped[1], clipped[2], clipped[3], color, 1, [3, 5]);
     c2.font = '10px monospace'; c2.fillStyle = color;
-    c2.fillText((a.kind === 'L' ? '自动支撑' : '自动压力') + ' · ' + a.touches + '触点', clipped[0] + 4, clipped[1] - 6);
+    const label = (a.kind === 'L' ? '自动支撑' : '自动压力') + ' · ' + a.touches + '触点';
+    const x = clipped[0] + 4, y = clipped[1] - 6;
+    c2.fillText(label, x, y);
+    hoverBoxes.push({ left: x, right: x + c2.measureText(label).width, top: y - 10, bottom: y + 2 });
     c2.font = '12px monospace';
   });
 }
 
-function paintSuggest(c2, P, ctx) {
-  const sug = STATE.draw.suggest;
-  if (!sug) return;
-  const d = STATE.draw.drawings.find(x => x.id === sug.forId);
-  if (!d) return;
+function suggestionGeom(draw, P, ctx) {
+  const sug = draw.suggest;
+  if (!sug) return null;
+  const d = draw.drawings.find(x => x.id === sug.forId);
+  if (!d) return null;
   const ghost = {
     id: 'sug', type: d.type,
     points: sug.points.map(pt => Drawings.pointFromIdx(pt.i, pt.p, ctx.dateMap, ctx.n)),
     style: { color: '#e6a23c', width: 2, dash: true }, extendRight: d.extendRight,
   };
   const g = Drawings.geom(ghost, P, ctx);
-  if (!g || !g.c) return;
+  return g?.c ? g : null;
+}
+
+function paintSuggest(c2, P, ctx) {
+  const g = suggestionGeom(STATE.draw, P, ctx);
+  if (!g) return;
   strokeSeg(c2, g.c[0], g.c[1], g.c[2], g.c[3], '#e6a23c', 2, [6, 4]);
   paintHandle(c2, g.raw1.x, g.raw1.y, '#e6a23c');
   paintHandle(c2, g.raw2.x, g.raw2.y, '#e6a23c');
@@ -8902,9 +9047,14 @@ function _renderDrawingsNow() {
   // 分时的 VOL/MACD 标签就靠这一支, 与 K 线周期共用同一份 _labels 与同一条绘制路径。
   if (!dctx) { paintLabels(c2, STATE.draw._labels); positionDrawMenu(); return true; }
   // 面板名/图例是图表固有元素, 不随 👁 画线显隐开关消失
-  paintLabels(c2, STATE.draw._labels);
-  paintLegend(c2, dctx);
-  if (!STATE.draw.visible) { positionDrawMenu(); return true; }
+  const hoverBoxes = STATE.draw._hoverBoxes = [];
+  paintLabels(c2, STATE.draw._labels, hoverBoxes);
+  paintLegend(c2, dctx, hoverBoxes);
+  if (!STATE.draw.visible) {
+    if (STATE.draw._zhongshuPointer) clearZhongshuTooltip();
+    positionDrawMenu();
+    return true;
+  }
   if (STATE.draw.autoLines) refreshAutoLines(dctx);
   const { left, top, right, bottom } = P.grid;
   c2.save();
@@ -8912,18 +9062,21 @@ function _renderDrawingsNow() {
     c2.beginPath();
     c2.rect(left, top, right - left, bottom - top);
     c2.clip();
-    if (STATE.draw.autoLines) paintAutoLines(c2, P, dctx);
+    if (STATE.draw.autoLines) paintAutoLines(c2, P, hoverBoxes);
     const tags = [];  // 贴线框签: 先收集, 全部图形画完再按列错开落笔
     const polyLabels = STATE.draw.polyNumbers ? [] : null;
-    STATE.draw.drawings.forEach(d => paintDrawing(c2, d, P, dctx, STATE.draw.selectedId === d.id, tags, polyLabels));
+    const regions = Drawings.zhongshuRegions(STATE.draw.drawings, dctx);
+    STATE.draw.drawings.forEach(d => paintDrawing(c2, d, P, dctx, STATE.draw.selectedId === d.id, tags, polyLabels, regions));
+    if (polyLabels) hoverBoxes.push(...polyLabels);
     if (STATE.draw.suggest) paintSuggest(c2, P, dctx);
     if (STATE.draw.draft) paintDraft(c2, P, dctx);
     else paintHoverGhost(c2, P, dctx, tags);
-    paintTagLayer(c2, tags, P);
+    paintTagLayer(c2, tags, P, hoverBoxes);
     if (STATE.draw._touchPreview) paintTouchGuide(c2, P, dctx);
   } finally {
     c2.restore();
   }
+  if (STATE.draw._zhongshuPointer) refreshZhongshuTooltip();
   positionDrawMenu();
   positionSuggestBox();   // 建议浮框同样跟着状态走: 采纳/撤销后一帧内自愈收起
   if (typeof positionPriceInput === 'function') positionPriceInput();   // 改价时线在动, 数值框跟着让开
@@ -9375,6 +9528,9 @@ function drawUndo() {
     const d = dr.drawings.find(x => x.id === op.id);
     if (d) d.points = op.before;
     if (op.id === dr.selectedId) dr.selectedPoint = null;
+  } else if (op.op === 'rect-kind') {
+    const d = dr.drawings.find(x => x.id === op.id);
+    if (d?.type === 'rect') d.rectKind = op.before;
   } else if (op.op === 'del-all') {
     dr.drawings = op.list.slice();   // 清空可撤销 (这条 op 以前被 pop 掉却没人处理)
   }
@@ -9540,6 +9696,7 @@ function buildDrawMenu() {
     const d = getSelected();
     if (d) openPriceInput(d);
   });
+  document.getElementById('dm-rect-kind').addEventListener('click', toggleRectKind);
   document.getElementById('dm-extend').addEventListener('click', () => {
     const d = getSelected();
     if (!d) return;
@@ -9572,6 +9729,18 @@ function getSelected() {
   return STATE.draw.drawings.find(d => d.id === STATE.draw.selectedId) || null;
 }
 
+function toggleRectKind() {
+  const d = getSelected();
+  if (d?.type !== 'rect') return;
+  const before = d.rectKind === 'normal' ? 'normal' : 'zhongshu';
+  const undo = STATE.draw.undo;
+  undo.push({ op: 'rect-kind', id: d.id, before });
+  if (undo.length > 50) undo.shift();
+  d.rectKind = before === 'normal' ? 'zhongshu' : 'normal';
+  scheduleSave();
+  redrawDrawings();
+}
+
 function showDrawMenu() {
   const d = getSelected();
   const menu = document.getElementById('draw-menu');
@@ -9584,6 +9753,7 @@ function showDrawMenu() {
   document.getElementById('dm-poly-continue').style.display = d.type === 'poly' ? '' : 'none';
   // 数值入口只对水平线有意义 (垂直线定位的是日期, 其余类型由锚点推导)
   document.getElementById('dm-value').style.display = d.type === 'hline' ? '' : 'none';
+  document.getElementById('dm-rect-kind').style.display = d.type === 'rect' ? '' : 'none';
   const ext = document.getElementById('dm-extend');
   ext.style.color = d.extendRight ? '#e6a23c' : '';
   const canExtend = ['trend', 'fib', 'regression', 'position', 'rect'].includes(d.type);
@@ -9748,6 +9918,9 @@ function positionDrawMenu() {
   // 重绘每帧都走这里, 删除/撤销/清空/换标的之后残留的菜单由它兜底 (不必每个路径都记得手动隐藏)。
   if (!d) { hideDrawMenu(); return; }
   if (menu.style.display === 'none') return;
+  if (d.type === 'rect') {
+    document.getElementById('dm-rect-kind').textContent = d.rectKind === 'normal' ? '普通矩形' : '缠论中枢';
+  }
   const ctx = drawCtx();
   if (!ctx) return;
   const P = drawMapper();
@@ -10111,6 +10284,7 @@ const drawingDrafts = new Map();
 
 function leaveDrawingView() {
   const dr = STATE.draw;
+  if (dr._zhongshuPointer) clearZhongshuTooltip();
   dr._read = null;
   dr._failedKey = null;
   dr._loadedKey = null;

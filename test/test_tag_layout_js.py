@@ -71,11 +71,10 @@ class TagLayoutStaticTest(unittest.TestCase):
 
     def test_overlay_tags_collected_then_painted(self):
         body = _extract_fn(self.src, "_renderDrawingsNow")
-        self.assertLess(body.index("paintDrawing(c2, d, P, dctx"), body.index("paintTagLayer(c2, tags, P)"),
+        self.assertLess(body.index("paintDrawing(c2, d, P, dctx"), body.index("paintTagLayer(c2, tags, P"),
                         "框签要等所有图形画完再统一落笔, 否则同列之间无法互相避让")
         # 就地的 paintTag 只剩兜底分支与落笔函数本身
         self.assertNotIn("paintTag(c2, fmtPrice3(g.price)", body)
-        self.assertIn("paintTagLayer(c2, tags, P)", body)
 
     def test_left_column_reserves_price_tags(self):
         body = _extract_fn(self.src, "paintTagLayer")

@@ -74,6 +74,7 @@
       dir: (d.dir === 'long' || d.dir === 'short') ? d.dir : undefined,
       createdAt: d.createdAt || Date.now(),
     };
+    if (d.type === 'rect') out.rectKind = d.rectKind === 'normal' ? 'normal' : 'zhongshu';
     // 监控趋势线: name 供展示/推送, monitor={enabled, pct, dir} (仅趋势线类可监控)
     if (typeof d.name === 'string' && d.name.trim()) out.name = d.name.trim().slice(0, 50);
     if (d.monitor && typeof d.monitor === 'object') {
@@ -387,7 +388,7 @@
     if (!segment.dir || !segment.start.loaded || !segment.end.loaded) return null;
     let area = 0;
     for (let i = segment.start.i; i <= segment.end.i; i++) {
-      const hist = bars[i].macd_hist;
+      const hist = bars[i]?.macd_hist;
       if (!Number.isFinite(hist)) return null;
       area += Math.max(0, hist * segment.dir);
     }
@@ -401,18 +402,22 @@
       const i = dated ?? resolveIdx(pt, dateMap, ctx.n);
       return { i, p: pt.p, date: dateMap.dates[i], loaded: !!ctx.bars[i] };
     }
-    // 有日期的锚点可能因窗口滚动而缺失。按日期落到两根 bar 之间或窗口之外。
-    const key = periodBucket(pt.t, dateMap.period) ?? pt.t;
+    return { i: unloadedDateIdx(pt.t, dateMap), p: pt.p, date: pt.t, loaded: false };
+  }
+
+  // 有日期的锚点可能因窗口滚动而缺失。按日期落到两根 bar 之间或窗口之外。
+  function unloadedDateIdx(date, dateMap) {
+    const key = periodBucket(date, dateMap.period) ?? date;
     let lo = 0;
     let hi = dateMap.dates.length;
     while (lo < hi) {
       const mid = Math.floor((lo + hi) / 2);
-      const date = dateMap.dates[mid];
-      const barKey = periodBucket(date, dateMap.period) ?? date;
+      const barDate = dateMap.dates[mid];
+      const barKey = periodBucket(barDate, dateMap.period) ?? barDate;
       if (barKey < key) lo = mid + 1;
       else hi = mid;
     }
-    return { i: lo === 0 ? -1 : lo - 0.5, p: pt.p, date: pt.t, loaded: false };
+    return lo === 0 ? -1 : lo - 0.5;
   }
 
   function comparePolyPoints(a, b) {
@@ -420,7 +425,21 @@
     return a.i - b.i || (a.date || '').localeCompare(b.date || '');
   }
 
-  function polySegments(d, ctx) {
+  function zhongshuRegions(drawings, ctx) {
+    const regions = [];
+    for (const d of drawings) {
+      if (d.type !== 'rect' || d.rectKind === 'normal' || d.points.length < 2) continue;
+      const [a, b] = d.points;
+      // 缺失的日期落在历史窗口边缘或两根 K 线之间，和绘制矩形时用同一坐标。
+      const i = rectAnchorIdx(a, ctx), j = rectAnchorIdx(b, ctx);
+      if (!Number.isFinite(i) || !Number.isFinite(j) || i === j || a.p === b.p) continue;
+      regions.push({ id: d.id, left: Math.min(i, j), right: Math.max(i, j),
+        low: Math.min(a.p, b.p), high: Math.max(a.p, b.p) });
+    }
+    return regions;
+  }
+
+  function polySegments(d, ctx, regions) {
     const points = d.points.map(pt => polyPoint(pt, ctx));
     return points.slice(1).map((point, j) => {
       const other = points[j];
@@ -428,44 +447,84 @@
       const [start, end] = order <= 0 ? [other, point] : [point, other];
       const delta = end.p - start.p;
       const dir = order === 0 ? 0 : Math.sign(delta);
-      return { number: j + 1, start, end, delta, dir };
+      // 有日期但未加载的端点只有相对顺序，无法量出落在框内的高度。
+      const insideZhongshu = delta !== 0 &&
+        (start.loaded || !start.date) && (end.loaded || !end.date) && regions.some(region => {
+          const { left, right, low, high } = region;
+          const clipped = clipSeg(start.i, start.p, end.i, end.p, { left, right, top: low, bottom: high });
+          return clipped && Math.abs((clipped[3] - clipped[1]) / delta) >= 0.5 - 1e-12;
+        });
+      return { number: j + 1, start, end, delta, dir, insideZhongshu };
     });
   }
 
-  function polySegmentStats(segments, j, bars) {
-    const segment = segments[j];
-    segment.area = segmentMacdArea(segment, bars);
-    // 反向画的折线中，时间更早的参照段在数组右侧。
-    const previous = [segments[j - 2], segments[j + 2]].find(s =>
-      s && segment.dir && s.dir === segment.dir && comparePolyPoints(s.end, segment.start) < 0);
+  function zhongshuSegments(drawings, region, ctx) {
+    return drawings.filter(d => d.type === 'poly').map((d, i) => ({
+      number: i + 1,
+      color: d.style.color,
+      segments: polySegments(d, ctx, [region]).filter(s => s.insideZhongshu).map(s => s.number),
+    })).filter(line => line.segments.length);
+  }
+
+  function segmentEndDif(segment, bars) {
+    const dif = segment.end.loaded ? bars[segment.end.i]?.macd_dif : null;
+    return Number.isFinite(dif) ? dif : null;
+  }
+
+  function polySegmentStats(segment, references, bars) {
+    segment.area ??= segmentMacdArea(segment, bars);
+    segment.dif = segmentEndDif(segment, bars);
+    const candidates = references[segment.dir]?.[segment.insideZhongshu ? 'all' : 'outside'];
+    let lo = 0, hi = candidates?.length ?? 0;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (comparePolyPoints(candidates[mid].end, segment.start) <= 0) lo = mid + 1;
+      else hi = mid;
+    }
+    const previous = candidates?.[lo - 1];
     if (previous) {
       segment.reference = previous.number;
-      const base = previous.area === undefined ? segmentMacdArea(previous, bars) : previous.area;
+      const newExtreme = (segment.end.p - previous.end.p) * segment.dir > 0;
+      const base = previous.area ??= segmentMacdArea(previous, bars);
       if (base > 0 && segment.area !== null) {
-        const newExtreme = (segment.end.p - previous.end.p) * segment.dir > 0;
         const shrink = (base - segment.area) / base;
         segment.divergence = newExtreme && shrink > 1e-12 ? shrink : 0;
+      }
+      segment.referenceDif = segmentEndDif(previous, bars);
+      if (segment.dif !== null && segment.referenceDif !== null) {
+        segment.difDivergence = newExtreme && (segment.dif - segment.referenceDif) * segment.dir < 0;
       }
     }
     return segment;
   }
 
-  function polySegmentsAt(d, idx, ctx) {
-    const segments = polySegments(d, ctx);
-    const hits = [];
-    segments.forEach((segment, j) => {
-      if (idx < segment.start.i || idx > segment.end.i) return;
-      hits.push(polySegmentStats(segments, j, ctx.bars));
-    });
-    return hits;
+  function polyReferences(segments) {
+    const ordered = segments.slice().sort((a, b) => comparePolyPoints(a.end, b.end)
+      || comparePolyPoints(a.start, b.start));
+    const references = { '1': { all: [], outside: [] }, '-1': { all: [], outside: [] } };
+    for (const segment of ordered) {
+      if (!segment.dir) continue;
+      const candidates = references[segment.dir];
+      candidates.all.push(segment);
+      if (!segment.insideZhongshu) candidates.outside.push(segment);
+    }
+    return references;
   }
 
-  function polyDivergenceDirections(d, ctx, segmentNumbers) {
+  function polySegmentsAt(d, idx, ctx, regions = []) {
+    const segments = polySegments(d, ctx, regions);
+    const references = polyReferences(segments);
+    return segments.filter(s => idx >= s.start.i && idx <= s.end.i)
+      .map(s => polySegmentStats(s, references, ctx.bars));
+  }
+
+  function polyDivergenceDirections(d, ctx, segmentNumbers, regions = []) {
     const directions = new Map();
-    if (d.points.length < 4) return directions;
-    const segments = polySegments(d, ctx);
+    if (d.points.length < 3) return directions;
+    const segments = polySegments(d, ctx, regions);
+    const references = polyReferences(segments);
     for (const number of segmentNumbers) {
-      const segment = polySegmentStats(segments, number - 1, ctx.bars);
+      const segment = polySegmentStats(segments[number - 1], references, ctx.bars);
       if (segment.divergence > 0) directions.set(number, segment.dir);
     }
     return directions;
@@ -505,6 +564,10 @@
     return pt.t == null ? resolveIdx(pt, ctx.dateMap, ctx.n) : datedIdx(pt, ctx.dateMap);
   }
 
+  function rectAnchorIdx(pt, ctx) {
+    return polyAnchorIdx(pt, ctx) ?? unloadedDateIdx(pt.t, ctx.dateMap);
+  }
+
   function polyGeom(d, P, ctx) {
     // 日期缺失时只知道锚点的先后，无法确定相隔多少根 bar。等补页取回端点再画这一段。
     const points = d.points.map(pt => {
@@ -534,9 +597,11 @@
 
   function geom(d, P, ctx) {
     if (d.type === 'poly') return polyGeom(d, P, ctx);
+    const isRect = d.type === 'rect';
     var n = ctx.n;
     var rp = d.points.map(function (pt) {
-      return { idx: resolveIdx(pt, ctx.dateMap, n), p: pt.p };
+      const idx = isRect ? rectAnchorIdx(pt, ctx) : resolveIdx(pt, ctx.dateMap, n);
+      return { idx, p: pt.p };
     });
     switch (d.type) {
       case 'trend': return segGeom(rp[0], rp[1], P, false, false);
@@ -632,12 +697,12 @@
     return [];
   }
 
-  /** 命中测试: 返回 null 或 {part:'h0'|'h1'|...|'body', dist} */
-  function hitTest(d, P, ctx, px, py, radius) {
+  /** 悬停按图形占位测试，端点手柄由调用方按选中状态检查。 */
+  function hitTest(d, P, ctx, px, py, radius, hover = false) {
     var hitPx = radius == null ? HIT_PX : radius;
     var g = geom(d, P, ctx);
     if (!g) return null;
-    var handles = handlesOf(d, P, ctx, g);
+    var handles = hover ? [] : handlesOf(d, P, ctx, g);
     var bestH = null;
     for (var i = 0; i < handles.length; i++) {
       if (!handles[i]) continue;
@@ -654,7 +719,14 @@
     }
     switch (d.type) {
       case 'trend': case 'ray': case 'arrow':
-        if (g.c) seg(g.c[0], g.c[1], g.c[2], g.c[3]);
+        if (g.c) {
+          seg(...g.c);
+          if (hover && g.arrow) {
+            const tail = arrowHead(...g.c, 4 + d.style.width * 3);
+            seg(g.c[2], g.c[3], tail.lx, tail.ly);
+            seg(g.c[2], g.c[3], tail.rx, tail.ry);
+          }
+        }
         break;
       case 'hline':
         if (py >= P.grid.top && py <= P.grid.bottom) bd = Math.abs(py - g.y);
@@ -681,6 +753,10 @@
         for (var j = 0; j < g.levels.length; j++) {
           if (px >= g.xStart && px <= g.xEnd && Math.abs(py - g.levels[j].y) <= hitPx) bd = 0;
         }
+        if (hover && px >= g.xStart && px <= g.xEnd) {
+          const y1 = g.levels[0].y, y2 = g.levels[g.levels.length - 1].y;
+          if (py >= Math.min(y1, y2) && py <= Math.max(y1, y2)) bd = 0;
+        }
         break;
       case 'regression':
         seg(g.mid1.x, g.mid1.y, g.mid2.x, g.mid2.y);
@@ -696,6 +772,8 @@
         if (px >= g.x1 && px <= g.x2) {
           bd = Math.min(Math.abs(py - g.entryY), Math.abs(py - g.targetY), Math.abs(py - g.stopY));
         }
+        if (hover && px >= g.x1 && px <= Math.max(g.x2, g.x1 + 10)
+            && py >= Math.min(g.entryY, g.targetY, g.stopY) && py <= Math.max(g.entryY, g.targetY, g.stopY)) bd = 0;
         break;
     }
     if (bd !== null && bd <= hitPx) return { part: 'body', dist: bd };
@@ -813,6 +891,8 @@
     measureStats: measureStats,
     polySegmentsAt: polySegmentsAt,
     polyDivergenceDirections: polyDivergenceDirections,
+    zhongshuRegions: zhongshuRegions,
+    zhongshuSegments: zhongshuSegments,
     polyAnchorIdx: polyAnchorIdx,
     rrOf: rrOf,
     geom: geom,

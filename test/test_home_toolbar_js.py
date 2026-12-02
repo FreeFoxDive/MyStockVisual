@@ -574,7 +574,7 @@ process.stdout.write(JSON.stringify(cases.map(c => {
         now = _extract_fn(self.src, "_renderDrawingsNow")
         self.assertIn("if (!dctx) { paintLabels(c2, STATE.draw._labels);", now)
         self.assertLess(now.index("paintLabels(c2, STATE.draw._labels)"),
-                        now.index("paintLegend(c2, dctx)"), "图例仍只在有画线上下文时画")
+                        now.index("paintLegend("), "图例仍只在有画线上下文时画")
 
     def test_phone_history_bar_hidden_until_search_focus(self):
         """手机: 搜索记录默认不占位, 聚焦搜索框才展开。"""
@@ -983,6 +983,7 @@ const c2 = {
 };
 const C = () => ({ bg: '#fff', text: '#000' });
 const SEG_GAP = '  ';
+const hoverBoxes = [];
 """ + segs + """
 const grid = JSON.parse(process.argv[1]);
 STATE = { _gridRects: grid };

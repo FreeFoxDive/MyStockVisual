@@ -205,7 +205,7 @@ class HlineWiringStaticTest(unittest.TestCase):
         self.assertIn("else paintHoverGhost(c2, P, dctx, tags);", body)
         self.assertLess(body.index("paintDraft(c2, P, dctx)"), body.index("paintHoverGhost"),
                         "草稿优先: 有草稿就不画悬停预览")
-        self.assertLess(body.index("paintHoverGhost"), body.index("paintTagLayer(c2, tags, P)"),
+        self.assertLess(body.index("paintHoverGhost"), body.index("paintTagLayer("),
                         "价格签要先收集再统一落笔, 否则与已落线价签无法避让")
         self.assertLess(body.index("!STATE.draw.visible"), body.index("paintHoverGhost"),
                         "👁 隐藏画线时预览也要一起消失")

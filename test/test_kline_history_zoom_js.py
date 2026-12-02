@@ -46,6 +46,7 @@ Object.assign(globalThis, {
   layoutPriceTagSlots: noop,
   markFirstChart: noop, cacheGridRects: noop, refreshPriceTagLayout: noop,
   spanPx: noop, chartTitleText: noop, loadDrawings: noop, redrawDrawings: noop, fetchPremium: noop,
+  refreshZhongshuTooltip: noop, clearZhongshuTooltip: noop,
   initDrawEvents: noop, bindChartWheelPan: noop, requestAnimationFrame: setImmediate,
 });
 const nextFrame = () => new Promise(resolve => setImmediate(resolve));
