@@ -135,9 +135,10 @@ class PeriodLabelJsTest(unittest.TestCase):
         for p in all_periods:
             self.assertIn(p, labels, f"PERIOD_LABELS 缺周期 {p}")
         buttons = self._button_labels(set(all_periods))
-        expected = ["intraday", "1d", "1w", "1M", "5m", "30m", "1m", "15m", "60m"]
+        expected = ["intraday", "1d", "1M", "1w", "5m", "30m", "1m", "15m", "60m"]
         self.assertEqual(list(buttons), expected, "周期按钮顺序与需求不一致")
         self.assertEqual(all_periods, expected, "滚动顺序应与按钮排列一致")
+        self.assertEqual(list(buttons.values()), ["分时", "日", "月", "周", "5m", "30m", "1m", "15m", "60m"])
         for p, text in buttons.items():
             self.assertEqual(labels[p], text,
                              f"周期 {p} 的标题文案与按钮不一致 (按钮「{text}」/ 标题「{labels[p]}」)")
@@ -149,7 +150,7 @@ process.stdout.write(JSON.stringify([
   periodLabel('1d'), periodLabel('intraday'), periodLabel('1M'), periodLabel('1m'),
   periodLabel('3d'), periodLabel(null), periodLabel(undefined),
 ]));"""))
-        self.assertEqual(out, ["日K", "分时", "月K", "1分", "3D", "", ""],
+        self.assertEqual(out, ["日", "分时", "月", "1m", "3D", "", ""],
                          "未知/空周期要有确定性兜底 (不得抛错、不得输出 undefined)")
 
     def test_main_row_offsets_never_overlap_slider_or_legend(self):
@@ -219,18 +220,18 @@ process.stdout.write(JSON.stringify(cases.map(c => {
         cases = [
             # 日/周/月 K: date 只有日期
             {"period": "1d", "grid": [0, 0, 800, 300], "bars": [{"date": "2026-09-17"}, {"date": "2026-09-18"}],
-             "want": "日K · 2026-09-18"},
+             "want": "日 · 2026-09-18"},
             {"period": "1w", "grid": [0, 0, 800, 300], "bars": [{"date": "2026-09-11"}],
-             "want": "周K · 2026-09-11"},
+             "want": "周 · 2026-09-11"},
             # 分钟 K: date 自带时间
             {"period": "5m", "grid": [0, 0, 800, 300],
              "bars": [{"date": "2026-09-18 10:00"}, {"date": "2026-09-18 10:05"}],
-             "want": "5分 · 2026-09-18 10:05"},
+             "want": "5m · 2026-09-18 10:05"},
             # 窄网格: 整段去掉年份 (不是截断成「2026-09-…」)
             {"period": "5m", "grid": [0, 0, 180, 300],
-             "bars": [{"date": "2026-09-18 10:05"}], "want": "5分 · 09-18 10:05"},
+             "bars": [{"date": "2026-09-18 10:05"}], "want": "5m · 09-18 10:05"},
             {"period": "1d", "grid": [0, 0, 180, 300],
-             "bars": [{"date": "2026-09-18"}], "want": "日K · 09-18"},
+             "bars": [{"date": "2026-09-18"}], "want": "日 · 09-18"},
             # 分时: bar 只有 HH:MM, 日期用响应级 date; 只画一天, 时间不上标题
             {"period": "intraday", "grid": [0, 0, 800, 300], "intraday": {"date": "2026-09-18",
              "bars": [{"time": "09:30"}, {"time": "11:30"}]}, "want": "分时 · 2026-09-18"},
@@ -240,7 +241,7 @@ process.stdout.write(JSON.stringify(cases.map(c => {
             {"period": "intraday", "grid": [0, 0, 800, 300],
              "intraday": {"bars": [{"time": "11:30"}]}, "want": "分时"},
             # 数据还没到
-            {"period": "1d", "grid": [0, 0, 800, 300], "bars": [], "want": "日K"},
+            {"period": "1d", "grid": [0, 0, 800, 300], "bars": [], "want": "日"},
         ]
         out = json.loads(run_node(CHART_STUB_JS + js + """
 const cases = JSON.parse(process.argv[1]);
@@ -493,10 +494,10 @@ const historical = title([{ date: '2020-01-02' }, { date: '2020-01-03' }], 0);
 const fresh = title([{ date: day }], undefined);
 process.stdout.write(JSON.stringify({ lagging, historical, fresh, day }));
 """))
-        self.assertEqual(out["lagging"], f"日K · {out['day']}",
+        self.assertEqual(out["lagging"], f"日 · {out['day']}",
                          "看最新行情且当日 bar 未补上时, 标题该用本地当天")
-        self.assertEqual(out["historical"], "日K · 2020-01-02", "历史窗口必须用那根 bar 的日期")
-        self.assertEqual(out["fresh"], f"日K · {out['day']}", "数据已含当天时保持 bar 日期")
+        self.assertEqual(out["historical"], "日 · 2020-01-02", "历史窗口必须用那根 bar 的日期")
+        self.assertEqual(out["fresh"], f"日 · {out['day']}", "数据已含当天时保持 bar 日期")
 
     def test_visible_bar_index_clamps_end_value(self):
         """visibleBarIndex: endValue 越界/非有限要钳住或退到最新, 且不得走 getOption()。"""
