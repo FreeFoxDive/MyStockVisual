@@ -231,7 +231,7 @@ window.addEventListener('load', async () => {
     frame.style.cssText = 'position:fixed;left:-1400px;width:520px;height:640px';
     frame.src = '/?symbol=' + symbol;
     document.body.append(frame);
-    await waitFor(() => frame.contentDocument?.documentElement.dataset.polyReloaded === 'true',
+    await waitFor(() => frame.contentDocument?.documentElement?.dataset.polyReloaded === 'true',
       'reload continued drawing and segment setting');
     const doc = frame.contentDocument, viewport = doc.getElementById('period-viewport');
     checkPeriodOrder(doc);
