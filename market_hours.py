@@ -323,6 +323,13 @@ def _at(day: datetime | None, hm) -> datetime | None:
     return day.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
 
 
+def trading_sessions(day: datetime):
+    """当日连续交易时段，使用北京时间。"""
+    if not is_trading_day(day):
+        return ()
+    return ((_at(day, _AM_START), _at(day, _AM_END)), (_at(day, _PM_START), _at(day, _PM_END)))
+
+
 def current_minute_bar_end(now: datetime, minutes: int) -> datetime | None:
     """返回北京时间当前分钟柱的结束时间，上午和下午分别从开市时刻对齐。"""
     if not in_session(now, strict=True):

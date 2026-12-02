@@ -73,6 +73,30 @@ def make_support_bars():
 
 @unittest.skipUnless(shutil.which("node"), "需要 node")
 class TestDrawingsCoordinate(unittest.TestCase):
+    def test_historical_window_preserves_dated_anchor_positions(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          const ctx = {n: bars.length, bars, dateMap: D.buildDateIndexMap(bars, '1d'), historicalWindow: true};
+          const P = {x: i => i * 10, y: p => p, grid: {left: 0, right: 90, top: 0, bottom: 100}};
+          const missing = {t: '2026-11-30', p: 10, off: -4};
+          const loaded = {t: bars[1].date, p: 11, off: -6};
+          const vertical = D.createDrawing('vline', [missing]);
+          const trend = D.createDrawing('trend', [loaded, missing]);
+          const horizontal = D.createDrawing('hline', [missing]);
+          const rect = D.createDrawing('rect', [missing, {...missing, t: '2026-12-01', p: 12}],
+            {rectKind: 'normal', coverBars: true});
+          return {
+            vertical: D.geom(vertical, P, ctx),
+            loaded: D.geom(D.createDrawing('vline', [loaded]), P, ctx).x,
+            trend: D.geom(trend, P, ctx),
+            trendValue: D.valueAt(trend, 3, ctx),
+            horizontal: D.geom(horizontal, P, ctx).price,
+            rect: D.geom(rect, P, ctx),
+          };
+        })()""")
+        self.assertEqual(out, {"vertical": None, "loaded": 10, "trend": None,
+                               "trendValue": None, "horizontal": 10, "rect": None})
+
     def test_resolve_idx_past_and_future(self):
         out = run_expr("""(() => {
           const klines = makeK();
@@ -253,6 +277,23 @@ class TestDrawingsGeom(unittest.TestCase):
         self.assertIsNone(out["gapHit"])
         self.assertEqual(out["afterGapNumbers"], [3])
 
+    def test_poly_segment_numbers_follow_time_when_path_doubles_back(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          const ctx = {bars, n: bars.length, dateMap: D.buildDateIndexMap(bars)};
+          const d = {type: 'poly', points: [0, 4, 6, 2, 1, 6].map((i, j) =>
+            D.pointFromIdx(i, 20 + j, ctx.dateMap, ctx.n))};
+          const P = {x: i => 20 * i, y: p => p, grid: {left: 0, right: 150, top: 0, bottom: 100}};
+          const whole = D.geom(d, P, ctx);
+          const zoom = D.geom(d, {...P, grid: {...P.grid, left: 100}}, ctx);
+          return {numbers: whole.segmentNumbers, handles: whole.handles.map(h => h.x),
+            zoom: zoom.segmentNumbers, hover: D.polySegmentsAt(d, 2, ctx).map(s => s.number)};
+        })()""")
+        self.assertEqual(out["numbers"], [1, 5, 4, 2, 3])
+        self.assertEqual(out["handles"], [0, 80, 120, 40, 20, 120])
+        self.assertEqual(out["zoom"], [5, 4, 3])
+        self.assertEqual(out["hover"], [1, 2, 3, 4])
+
     def test_hline_vline_geom(self):
         bars = make_klines()
         h = {"id": "h", "type": "hline", "points": [{"t": bars[0]["date"], "p": 15, "off": 0}],
@@ -403,9 +444,10 @@ class TestDrawingsSmart(unittest.TestCase):
         self.assertEqual(out["outside"], [])
         self.assertNotIn("reference", out["first"])
         self.assertEqual(out["reverse"]["divergence"], .75)
+        self.assertEqual((out["reverse"]["number"], out["reverse"]["reference"]), (3, 1))
         self.assertEqual(out["accents"], [[3, 1], [4, -1]])
         self.assertEqual(out["visibleAccent"], [[4, -1]])
-        self.assertEqual(out["reverseAccents"], [[1, -1], [2, 1]])
+        self.assertEqual(out["reverseAccents"], out["accents"])
         self.assertEqual(out["noHighAccents"], [[4, -1]])
         self.assertEqual(out["missingAccents"], [[4, -1]])
         for key in ("noHigh", "stronger"):
@@ -591,7 +633,7 @@ process.stdout.write(JSON.stringify(out));
         self.assertEqual(out["ordinary"], [7, 5, 0, False, .3, False])
         self.assertEqual(out["accents"], [[5, 1], [7, 1]])
         self.assertEqual(out["noReference"], [3, None, None, False, None, None])
-        self.assertEqual(out["reverse"], [[3, 5, .75, True, .75, True], [1, 7, .75, False, .8, True]])
+        self.assertEqual(out["reverse"], [out["inside"], out["outside"]])
         self.assertEqual(out["incomplete"], [7, 1, None, False, .8, True])
 
     def test_poly_anchor_keeps_date_when_history_window_rolls(self):

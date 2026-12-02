@@ -1270,7 +1270,8 @@ body {
     <span style="font-size:11px;color:var(--text-secondary)">颜色</span>
     <span id="draw-menu-colors" style="display:flex;gap:4px"></span>
     <button id="dm-width" title="线宽 1px/2px">细</button>
-    <button id="dm-poly-continue" title="从折线尾点续画，Enter 或双击完成">继续画</button>
+    <button id="dm-poly-continue" title="续画折线，Enter 或双击完成">继续画</button>
+    <button id="dm-poly-drill" type="button" hidden></button>
     <button id="dm-value" title="输入精确价格">数值</button>
     <button id="dm-rect-kind" title="切换缠论中枢和普通矩形">缠论中枢</button>
     <button id="dm-extend" title="向右延伸至最新bar之后 (预测区)">延伸</button>
@@ -1631,7 +1632,8 @@ const STATE = {
     drawings: [],        // 当前 symbol+period 的画线 (服务器同步)
     selectedId: null,
     selectedPoint: null, // 选中折线的节点下标
-    draft: null,         // 新画线 {tool, pts, need}；续画 {tool, drawingId, pts: 持久化锚点}
+    selectedSegment: null,
+    draft: null,         // 新画线 {tool, pts, need}；续画 {tool, drawingId, fromStart, pts: 持久化锚点}
     drag: null,          // 手柄拖拽 {id, ptIdx, before}
     suggest: null,       // 修正建议 {forId, points, touches}
     _hover: null,        // 单点工具 (水平线/垂直线) 的悬停点 {idx, price} (已过磁吸)
@@ -2937,6 +2939,9 @@ function applyPremiumToKlines() {
   const p = STATE.premium, d = STATE.klineData;
   if (!p || !p.map || !d || !Array.isArray(d.klines)) return false;
   if (d.symbol !== p.symbol || d.period !== p.period) return false;
+  if (d.segment_window
+    ? p.firstDate !== d.klines[0]?.date || p.lastDate !== d.klines.at(-1)?.date
+    : p.lastDate) return false;
   let changed = false;
   for (const k of d.klines) {
     const v = p.map[String(k.date).slice(0, 10)];
@@ -2984,6 +2989,7 @@ async function fetchPremium(symbol, period, count, fetchTs, force = false) {
   const task = { symbol, period, count, fetchTs, firstDate, controller: new AbortController(),
     timer: null, running: false, attempts: 0 };
   STATE._premiumTask = task;
+  const lastDate = d.segment_window ? d.klines.at(-1)?.date : null;
   const stale = () => STATE._premiumTask !== task || STATE._fetchTs !== fetchTs
     || STATE.symbol !== symbol || STATE.period !== period;
   const schedule = (ms) => {
@@ -2994,7 +3000,8 @@ async function fetchPremium(symbol, period, count, fetchTs, force = false) {
   task.run = async () => {
     if (stale() || task.running) return;
     if (document.hidden) return;  // visibilitychange 恢复，无后台忙轮询
-    if (!force && STATE.premium?.firstDate === firstDate && premiumInMemory(symbol, period, count)) {
+    const sameWindow = STATE.premium?.firstDate === firstDate && STATE.premium?.lastDate === lastDate;
+    if (!force && sameWindow && premiumInMemory(symbol, period, count)) {
       schedule(Math.min(60000, STATE.premium.expiresAt - Date.now()));
       return;
     }
@@ -3007,7 +3014,8 @@ async function fetchPremium(symbol, period, count, fetchTs, force = false) {
       const r = await fetch(`/api/kline/deferred?symbol=${encodeURIComponent(symbol)}`
         + `&period=${encodeURIComponent(period)}&count=${count}&fields=premium`
         + (firstDate ? '&from=' + encodeURIComponent(firstDate) : '')
-        + (STATE.premium?.firstDate === firstDate && STATE.premium?.symbol === symbol
+        + (lastDate ? '&to=' + encodeURIComponent(lastDate) : '')
+        + (sameWindow && STATE.premium?.symbol === symbol
           && STATE.premium?.period === period && STATE.premium?.count === count && STATE.premium?.generatedAt != null
           ? '&version=' + encodeURIComponent(STATE.premium.generatedAt) : ''),
         { signal: task.controller.signal });
@@ -3019,7 +3027,7 @@ async function fetchPremium(symbol, period, count, fetchTs, force = false) {
           map[String(dt).slice(0, 10)] = prem.values && prem.values[idx] != null
             ? prem.values[idx] : null;
         });
-        STATE.premium = { symbol, period, count, firstDate, map, stale: !!prem.stale,
+        STATE.premium = { symbol, period, count, firstDate, lastDate, map, stale: !!prem.stale,
           generatedAt: prem.generated_at,
           expiresAt: Date.now() + Math.max(0, Number(prem.max_age_sec) || 0) * 1000 };
         reapplyPremium();
@@ -3099,6 +3107,8 @@ async function fetchKlineWithRetry(url, signal, fetchTs, attempts = 3) {
 async function fetchData(opts) {
   const silent = !!(opts && opts.silent);
   if (silent && STATE._foregroundLoading) return;
+  if (silent && STATE.klineData?.segment_window && STATE.klineData.symbol === STATE.symbol
+      && STATE.klineData.period === STATE.period) return;
   const retainPanels = !!(opts && opts.retainPanels);
   const symbol = STATE.symbol;
   // 分时下请求K线 (如切换复权) → 统一收口到日K, 同步按钮/面板/URL
@@ -4444,6 +4454,7 @@ function adoptKlineQuoteStamp(data) {
 function patchTodayBarOhlcv(q, symbol = STATE.symbol) {
   if (!q || symbol !== STATE.symbol || STATE.period !== '1d') return false;
   const kd = STATE.klineData;
+  if (kd?.segment_window) return false;
   if (!kd || kd.symbol !== symbol || (kd.period && kd.period !== STATE.period)
       || !Array.isArray(kd.klines) || !kd.klines.length) return false;
   const meta = kd.meta || {};
@@ -4564,6 +4575,7 @@ function updateHistoryObv(klines, index) {
 
 function applyServerBars(bars, frame) {
   if (!['1d', '1w', '1M'].includes(STATE.period) || !STATE.klineData || !STATE.klineData.klines) return false;
+  if (STATE.klineData.segment_window) return false;
   if (!Array.isArray(bars) || !bars.length) return false;
   const klines = STATE.klineData.klines;
   if (!klines.length) return false;
@@ -6767,6 +6779,13 @@ function klineDataZoomOptions(zoomKey, allXAxisIndices, startValue, endValue) {
   ];
 }
 
+function segmentZoomWindow(dates, range) {
+  const first = dates.indexOf(range.first), last = dates.indexOf(range.last);
+  if (first < 0 || last < first) return null;
+  const pad = Math.min(Math.ceil((last - first + 1) / 5), first, dates.length - 1 - last);
+  return [first - pad, last + pad];
+}
+
 function updateChart(reTheme) {
   const data = STATE.klineData;
   if (!data || data.symbol !== STATE.symbol || data.period !== STATE.period || !data.klines?.length) return false;
@@ -6790,7 +6809,8 @@ function updateChart(reTheme) {
   const windowKey = chartWindowKey(data);
   const drawn = STATE._drawnKlineWindow;
   const oldZoom = drawn?.key === windowKey ? chart.getModel?.()?.getComponent('dataZoom', 0)?.option : null;
-  const [startValue, endValue] = klineZoomWindow(dates, futureBars, data.period, drawn, oldZoom);
+  const segmentZoom = !oldZoom && data.segment_window ? segmentZoomWindow(dates, data.segment_window) : null;
+  const [startValue, endValue] = segmentZoom || klineZoomWindow(dates, futureBars, data.period, drawn, oldZoom);
   // ECharts 会延迟派发拖动中的百分比。横轴范围变化后换 ID，使旧动作无法命中新窗口。
   const zoomKey = [windowKey, dates[0], dates[dates.length - 1], dates.length, futureBars].join('|');
 
@@ -7470,14 +7490,16 @@ function resetKlineZoom() {
   const dates = model?.getComponent('xAxis', 0)?.getCategories();
   const zoom = model?.getComponent('dataZoom', 0);
   if (!dates?.length || !zoom) return;
-  const [startValue, endValue] = klineZoomWindow(dates, drawn.futureBars, data.period);
+  const segmentZoom = data.segment_window ? segmentZoomWindow(drawn.dates, data.segment_window) : null;
+  const [startValue, endValue] = segmentZoom || klineZoomWindow(dates, drawn.futureBars, data.period);
   const dataZoom = klineDataZoomOptions(drawn.zoomKey, zoom.option.xAxisIndex, startValue, endValue);
   STATE.chart.setOption({ dataZoom }, { replaceMerge: ['dataZoom'], silent: true });
   scheduleChartZoomSync(false);
 }
 
-function switchPeriod(period) {
+function switchPeriod(period, drill = null) {
   if (!ALL_PERIODS.includes(period)) return;
+  STATE.draw?._segmentRequest?.abort();
   STATE._klineZoomRevision++;
   if (period === STATE.period) {
     if (period !== 'intraday') resetKlineZoom();
@@ -7496,7 +7518,23 @@ function switchPeriod(period) {
   } else {
     // 离开分时就把固定窗口的槽位表清掉: 它描述的是分时的横轴, 别的周期不该看见
     STATE.intradayAxis = null;
-    fetchData({ retainPanels: true });
+    if (drill) {
+      STATE._klineAbort?.abort();
+      STATE._fetchTs = ++STATE._requestSeq;
+      STATE._foregroundLoading = false;
+      document.getElementById('btn-refresh')?.classList.remove('loading');
+      STATE.chart.hideLoading();
+      cancelPremium();
+      STATE.chips = null;
+      STATE._chipsView = null;
+      STATE._chipsPending = null;
+      STATE.klineData = drill.data;
+      syncAdjustMeta(drill.data);
+      STATE.draw._segmentMark = drill.direction ? drill : null;
+      updateInfo(drill.data);
+      renderFetchedKline(drill.data);
+      fetchPremium(drill.data.symbol, period, drill.data.klines.length, STATE._fetchTs, true);
+    } else fetchData({ retainPanels: true });
   }
 }
 
@@ -7644,7 +7682,7 @@ function drawSupported() {
     && STATE.klineData.klines.length > 1 && STATE.period !== 'intraday';
 }
 
-/** 画线纯逻辑上下文: {n, dateMap:{map,dates}, bars} */
+/** 画线纯逻辑上下文: {n, dateMap:{map,dates}, bars, historicalWindow} */
 function drawCtx() {
   if (!drawSupported()) return null;
   const dateMapKey = STATE.period + ':' + STATE.klineData.klines[STATE.klineData.klines.length - 1].date
@@ -7658,6 +7696,7 @@ function drawCtx() {
     n: STATE.klineData.klines.length,
     dateMap: STATE.draw._dateMap,
     bars: STATE.klineData.klines,
+    historicalWindow: !!STATE.klineData.segment_window,
   };
 }
 
@@ -8626,7 +8665,7 @@ function syncVerticalLines(chart, P, ctx) {
     for (const d of dr.drawings) {
       if (d.type !== 'vline') continue;
       const g = Drawings.geom(d, P, ctx);
-      if (g.x < P.grid.left || g.x > P.grid.right) continue;
+      if (!g || g.x < P.grid.left || g.x > P.grid.right) continue;
       lines.push({ x: g.x, color: d.style.color, width: d.style.width,
         dash: d.style.dash ? [6, 4] : null, handleY: d.id === dr.selectedId ? g.raw.y : null });
     }
@@ -8968,6 +9007,14 @@ function paintSuggest(c2, P, ctx) {
   paintHandle(c2, g.raw2.x, g.raw2.y, '#e6a23c');
 }
 
+function polyContinuationEndpoint(d, fromStart) {
+  return fromStart ? d.points[0] : d.points.at(-1);
+}
+
+function polyContinuationPoints(d, draft) {
+  return draft.fromStart ? draft.pts.slice().reverse().concat(d.points) : d.points.concat(draft.pts);
+}
+
 function paintDraft(c2, P, ctx) {
   const draft = STATE.draw.draft;
   if (!draft) return;
@@ -8976,7 +9023,7 @@ function paintDraft(c2, P, ctx) {
   if (draft.drawingId) {
     const d = getSelected();
     if (!d || d.id !== draft.drawingId) return;
-    let previous = d.points.at(-1);
+    let previous = polyContinuationEndpoint(d, draft.fromStart);
     for (const point of pts) {
       strokeSeg(c2, P.x(Drawings.polyAnchorIdx(previous, ctx)), P.y(previous.p),
         P.x(Drawings.polyAnchorIdx(point, ctx)), P.y(point.p), d.style.color, d.style.width, []);
@@ -9225,7 +9272,7 @@ function onDrawMouseDown(e) {
     const d = getSelected();
     if (!d || d.id !== dr.draft.drawingId) return;
     const pts = dr.draft.pts;
-    const previous = pts.at(-1) || d.points.at(-1);
+    const previous = pts.at(-1) || polyContinuationEndpoint(d, dr.draft.fromStart);
     const idx = Drawings.polyAnchorIdx(previous, info.ctx);
     if (idx === undefined) return;
     const next = snappedPoint(info);
@@ -9244,6 +9291,7 @@ function onDrawMouseDown(e) {
         const ptIdx = parseInt(hit.part.slice(1), 10);
         dr.drag = { id: d.id, ptIdx, before: JSON.parse(JSON.stringify(d.points)), x: info.px, y: info.py };
         if (d.type === 'poly') {
+          clearSelectedSegment();
           dr.selectedPoint = ptIdx;
           redrawDrawings();
         }
@@ -9259,16 +9307,18 @@ function onDrawMouseDown(e) {
   if (dr.tool === 'select') {
     if (!dr.visible) return;
     // 命中任一画线 → 选中
+    let selected = null;
     for (let i = dr.drawings.length - 1; i >= 0; i--) {
-      const hit = Drawings.hitTest(dr.drawings[i], info.P, info.ctx, info.px, info.py, drawHitRadius(e));
-      if (hit) {
-        selectDrawing(dr.drawings[i].id);
-        // Touching an endpoint can select and drag it in the same gesture.
-        if (hit.part.startsWith('h')) onDrawMouseDown(e);
-        return;
-      }
+      const drawing = dr.drawings[i];
+      const hit = Drawings.hitTest(drawing, info.P, info.ctx, info.px, info.py, drawHitRadius(e));
+      if (!hit) continue;
+      if (!selected || (hit.segmentIndex != null &&
+          (selected.drawing.type === 'rect' || hit.dist < selected.hit.dist))) selected = { drawing, hit };
+      if (selected.hit.segmentIndex == null && (selected.drawing.type !== 'rect' || selected.hit.part !== 'body')) break;
     }
-    selectDrawing(null);
+    selectDrawing(selected?.drawing.id ?? null, selected?.hit);
+    // Touching an endpoint can select and drag it in the same gesture.
+    if (selected?.hit.part.startsWith('h')) onDrawMouseDown(e);
     return;
   }
   // 画线工具: 逐点落子
@@ -9420,7 +9470,7 @@ function finishPolyDraft() {
     const d = getSelected();
     if (d?.id === draft.drawingId && draft.pts.length) {
       rememberDrawPoints(d);
-      d.points = d.points.concat(draft.pts);
+      d.points = polyContinuationPoints(d, draft);
       scheduleSave();
     }
     cancelDraft();
@@ -9464,13 +9514,22 @@ function applyDrawPanLock() {
   try { STATE.chart.setOption({ dataZoom: [{ moveOnMouseMove: !locked }, { show: !locked }] }); } catch (e) { /* ignore */ }
 }
 
-function selectDrawing(id) {
+function clearSelectedSegment() {
+  const dr = STATE.draw;
+  dr._segmentRequest?.abort();
+  dr._segmentRequest = null;
+  dr.selectedSegment = null;
+}
+
+function selectDrawing(id, hit) {
   if (id !== STATE.draw.selectedId) hideMonitorInput();
   // 换选/取消选中即结束数值编辑 (已输入的数值保留, 无效输入才回退)
   if (STATE.draw._priceEdit && STATE.draw._priceEdit.id !== id) closePriceInput(false);
   const changed = id !== STATE.draw.selectedId;
+  clearSelectedSegment();
   STATE.draw.selectedId = id;
   STATE.draw.selectedPoint = null;
+  STATE.draw.selectedSegment = hit?.segmentIndex == null ? null : hit;
   if (changed && STATE.draw.draft?.drawingId) cancelDraft();
   // 选中画线即锁住拖拽平移 (点中画线的那一次 mousedown 就生效, 同一次手势的拖动不会再平移图)
   applyDrawPanLock();
@@ -9551,7 +9610,10 @@ function drawUndo() {
   } else if (op.op === 'move') {
     const d = dr.drawings.find(x => x.id === op.id);
     if (d) d.points = op.before;
-    if (op.id === dr.selectedId) dr.selectedPoint = null;
+    if (op.id === dr.selectedId) {
+      dr.selectedPoint = null;
+      clearSelectedSegment();
+    }
   } else if (op.op === 'rect-kind') {
     const d = dr.drawings.find(x => x.id === op.id);
     if (d?.type === 'rect') d.rectKind = op.before;
@@ -9645,6 +9707,7 @@ function setDrawTool(tool) {
   STATE.draw.tool = tool;
   STATE.draw.draft = null;
   STATE.draw.selectedPoint = null;
+  clearSelectedSegment();
   STATE.draw._pointer = null;
   STATE.draw._hover = null;   // 换工具即失效, 免得上一工具的跟手虚线残留
   if (tool !== 'select') selectDrawing(null);
@@ -9691,6 +9754,113 @@ function onPaletteAction(id, btn) {
 }
 
 // ── 选中画线的迷你菜单 ──
+const POLY_DRILL_PERIODS = {
+  '1w': { period: '1d', label: '日K' },
+  '1d': { period: '30m', label: '30 分钟' },
+  '30m': { period: '5m', label: '5 分钟' },
+};
+
+function minuteHistoryStart(symbol) {
+  const zone = symbol.endsWith('.HK') ? 'Asia/Hong_Kong'
+    : /\.(SH|SZ|BJ)$/.test(symbol) ? 'Asia/Shanghai' : 'America/New_York';
+  const parts = new Intl.DateTimeFormat('en', {
+    timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(Date.now());
+  const part = type => Number(parts.find(item => item.type === type).value);
+  return new Date(Date.UTC(part('year'), part('month') - 1, part('day') - 365)).toISOString().slice(0, 10);
+}
+
+async function drillIntoPolySegment() {
+  const dr = STATE.draw, drawing = getSelected(), hit = dr.selectedSegment;
+  const symbol = STATE.symbol, source = STATE.period, adjust = STATE.adjust;
+  const target = POLY_DRILL_PERIODS[source];
+  if (!dr.enabled || dr.tool !== 'select' || dr.draft || dr._segmentRequest
+      || drawing?.type !== 'poly' || !hit || !target) return;
+  const ctx = drawCtx();
+  if (!ctx) return;
+  const a = drawing.points[hit.segmentIndex], b = drawing.points[hit.segmentIndex + 1];
+  const fail = message => showToast(`无法跳到 ${target.label}：${message}`, { type: 'err' });
+  if (!a || !b || !a.t || !b.t) { fail('线段端点位于预测区或缺少交易时间'); return; }
+  const ai = Drawings.polyAnchorIdx(a, ctx), bi = Drawings.polyAnchorIdx(b, ctx);
+  const start = ctx.dateMap.dates[Math.min(ai, bi)], end = ctx.dateMap.dates[Math.max(ai, bi)];
+  if (!start || !end) { fail('无法定位线段端点的历史行情'); return; }
+  if (target.period !== '1d') {
+    // 30 分钟柱以结束时间标记，校验需包含它的整根区间。
+    const lower = source === '30m'
+      ? new Date(Date.parse(start.replace(' ', 'T') + ':00Z') - 29 * 60000).toISOString().slice(0, 10)
+      : start;
+    if (lower < minuteHistoryStart(symbol)) {
+      fail('所选区间超出 AlphaFeed 最近 365 天的分钟行情范围');
+      return;
+    }
+  }
+
+  const request = new AbortController();
+  const ownerId = dr._loadedUserId;
+  const direction = Math.sign((b.p - a.p) * (bi - ai));
+  const points = drawing.points;
+  const current = () => dr._segmentRequest === request && !request.signal.aborted
+    && STATE.symbol === symbol && STATE.period === source && STATE.adjust === adjust
+    && dr.selectedSegment === hit && drawing.points === points && dr._loadedUserId === ownerId;
+  dr._segmentRequest = request;
+  positionDrawMenu();
+  try {
+    const query = new URLSearchParams({ symbol, period: target.period, adjust, format: 'rows',
+      source_period: source, segment_start: start, segment_end: end });
+    const response = await fetch('/api/kline?' + query, { signal: request.signal });
+    if (!current()) return;
+    const data = await response.json().catch(() => null);
+    if (!current()) return;
+    if (!response.ok) {
+      throw new Error(data?.error || (response.status === 429 ? '行情额度暂忙，请稍后重试' : '历史行情暂时无法加载'));
+    }
+    const klines = data && unpackChartRows(data);
+    if (data?.symbol !== symbol || data.period !== target.period || !data.segment_window
+        || !klines?.length || !segmentZoomWindow(klines.map(bar => bar.date), data.segment_window)) {
+      throw new Error('目标周期行情未覆盖线段的两端');
+    }
+    data.klines = klines;
+    delete data.rows;
+    delete data.fields;
+    dr._segmentRequest = null;
+    switchPeriod(target.period, { data, ownerId, direction });
+  } catch (e) {
+    if (current()) fail(e.message || '历史行情暂时无法加载');
+  } finally {
+    if (dr._segmentRequest === request) {
+      dr._segmentRequest = null;
+      positionDrawMenu();
+    }
+  }
+}
+
+function markDrilledSegment({ data, ownerId, direction }) {
+  const dr = STATE.draw;
+  dr._segmentMark = null;
+  if (data !== STATE.klineData || dr.drawings.some(d => d.type === 'rect' && d.rectKind === 'normal')) return;
+  if (ownerId !== dr._loadedUserId) {
+    showToast('已定位线段区间，登录账号已更换，未添加普通矩形', { type: 'err' });
+    return;
+  }
+  const { first, last } = data.segment_window;
+  const bars = data.klines;
+  const left = bars.findIndex(bar => bar.date === first), right = bars.findIndex(bar => bar.date === last);
+  let high = -Infinity, low = Infinity;
+  for (let i = left; i <= right; i++) {
+    high = Math.max(high, bars[i].high);
+    low = Math.min(low, bars[i].low);
+  }
+  const points = [{ t: first, p: high, off: left - bars.length + 1 },
+    { t: last, p: low, off: right - bars.length + 1 }];
+  const rectangle = Drawings.createDrawing('rect', points, {
+    rectKind: 'normal', coverBars: true, style: { color: direction > 0 ? '#f56c6c' : '#67c23a', width: 2 },
+  });
+  if (!rectangle) return;
+  dr.drawings.push(rectangle);
+  dr.undo.push({ op: 'add', id: rectangle.id });
+  scheduleSave();
+}
+
 function buildDrawMenu() {
   const box = document.getElementById('draw-menu-colors');
   box.innerHTML = '';
@@ -9735,15 +9905,17 @@ function buildDrawMenu() {
     openMonitorInput(d);
   });
   document.getElementById('dm-delete').addEventListener('click', () => deleteSelectedDrawing());
+  document.getElementById('dm-poly-drill').addEventListener('click', drillIntoPolySegment);
   document.getElementById('dm-poly-continue').addEventListener('click', () => {
     const d = getSelected();
     const dr = STATE.draw;
     if (!dr.enabled || d?.type !== 'poly') return;
     if (dr.draft?.drawingId === d.id) { finishPolyDraft(); return; }
+    const fromStart = dr.selectedPoint === 0;
     const ctx = drawCtx();
-    if (!ctx || Drawings.polyAnchorIdx(d.points.at(-1), ctx) === undefined) return;
+    if (!ctx || Drawings.polyAnchorIdx(polyContinuationEndpoint(d, fromStart), ctx) === undefined) return;
     setDrawTool('select');
-    dr.draft = { tool: 'poly', drawingId: d.id, pts: [] };
+    dr.draft = { tool: 'poly', drawingId: d.id, fromStart, pts: [] };
     positionDrawMenu();
     redrawDrawings();
   });
@@ -9951,12 +10123,21 @@ function positionDrawMenu() {
   if (!P) return;
   const draft = STATE.draw.draft;
   const continuing = d.type === 'poly' && draft?.drawingId === d.id;
+  const segment = STATE.draw.selectedSegment;
+  const target = segment && d.type === 'poly' && !continuing && POLY_DRILL_PERIODS[STATE.period];
+  const drillButton = document.getElementById('dm-poly-drill');
+  drillButton.hidden = !target;
+  drillButton.disabled = !!STATE.draw._segmentRequest;
+  if (target) drillButton.textContent = drillButton.disabled ? '加载中…' : `第 ${segment.segmentNumber} 段 → ${target.label}`;
   if (d.type === 'poly') {
     const btn = document.getElementById('dm-poly-continue');
+    const fromStart = STATE.draw.selectedPoint === 0;
     btn.textContent = continuing ? '完成' : '继续画';
-    btn.disabled = !continuing && Drawings.polyAnchorIdx(d.points.at(-1), ctx) === undefined;
+    btn.title = continuing ? '保存这次续画，Enter 或双击也可完成'
+      : `从折线${fromStart ? '首点' : '尾点'}续画，Enter 或双击完成`;
+    btn.disabled = !continuing && Drawings.polyAnchorIdx(polyContinuationEndpoint(d, fromStart), ctx) === undefined;
   }
-  const outline = continuing ? { ...d, points: d.points.concat(draft.pts) } : d;
+  const outline = continuing ? { ...d, points: polyContinuationPoints(d, draft) } : d;
   const avoid = drawAvoidRect(outline, P, ctx);
   if (!avoid && !continuing) {
     if (d.type === 'poly') {
@@ -10313,6 +10494,7 @@ function leaveDrawingView() {
   dr._failedKey = null;
   dr._loadedKey = null;
   dr._loadedUserId = null;
+  dr._segmentMark = null;
   if (dr._input) dr._input.cancel();
   dr.drawings = [];
   dr.undo = [];
@@ -10354,12 +10536,17 @@ async function loadDrawings(retry = false) {
     STATE.draw._loadedKey = key;
     STATE.draw.undo = [];
     STATE.draw._autoLines = null;
+    if (STATE.draw._segmentMark) markDrilledSegment(STATE.draw._segmentMark);
     if (draft) writeDrawingDraft(draft);
     const first = STATE.klineData?.klines[0]?.date;
     if (first && STATE.draw.drawings.some(d => d.points.some(p => p.t && p.t < first))) loadOlderKlines(true);
   } catch (_) {
     if (!current()) return;
     STATE.draw._failedKey = key;
+    if (STATE.draw._segmentMark) {
+      STATE.draw._segmentMark = null;
+      showToast('已定位线段区间，画线读取失败，未添加普通矩形', { type: 'err' });
+    }
     showToast('画线读取失败，当前图表暂时无法编辑画线', {
       type: 'err', actionLabel: '重试', onAction: () => {
         if (STATE.symbol + ':' + STATE.period === key) loadDrawings(true);

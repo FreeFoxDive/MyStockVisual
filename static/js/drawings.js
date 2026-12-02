@@ -74,7 +74,10 @@
       dir: (d.dir === 'long' || d.dir === 'short') ? d.dir : undefined,
       createdAt: d.createdAt || Date.now(),
     };
-    if (d.type === 'rect') out.rectKind = d.rectKind === 'normal' ? 'normal' : 'zhongshu';
+    if (d.type === 'rect') {
+      out.rectKind = d.rectKind === 'normal' ? 'normal' : 'zhongshu';
+      if (d.coverBars === true) out.coverBars = true;
+    }
     // 监控趋势线: name 供展示/推送, monitor={enabled, pct, dir} (仅趋势线类可监控)
     if (typeof d.name === 'string' && d.name.trim()) out.name = d.name.trim().slice(0, 50);
     if (d.monitor && typeof d.monitor === 'object') {
@@ -298,9 +301,9 @@
     opts = opts || {};
     var k = opts.k || 4;
     var n = bars.length;
-    var i1 = Math.round(resolveIdx(d.points[0], ctx.dateMap, n));
-    var i2 = Math.round(resolveIdx(d.points[1], ctx.dateMap, n));
-    if (i2 - i1 < 3) return null;
+    var i1 = Math.round(drawingAnchorIdx(d.points[0], ctx));
+    var i2 = Math.round(drawingAnchorIdx(d.points[1], ctx));
+    if (!(i2 - i1 >= 3)) return null;
     var kind = anchorKind(bars, i1, d.points[0].p) === 'low'
       && anchorKind(bars, i2, d.points[1].p) === 'low' ? 'L' : 'H';
     var orig = scoreLine(bars, kind, { i: i1, p: d.points[0].p }, { i: i2, p: d.points[1].p }, opts);
@@ -400,7 +403,7 @@
     const dated = datedIdx(pt, dateMap);
     if (dated !== undefined || pt.t == null) {
       const i = dated ?? resolveIdx(pt, dateMap, ctx.n);
-      return { i, p: pt.p, date: dateMap.dates[i], loaded: !!ctx.bars[i] };
+      return { i, p: pt.p, date: dateMap.dates[i], loaded: !!ctx.bars?.[i] };
     }
     return { i: unloadedDateIdx(pt.t, dateMap), p: pt.p, date: pt.t, loaded: false };
   }
@@ -439,14 +442,21 @@
     return regions;
   }
 
-  function polySegments(d, ctx, regions) {
+  function polySegmentsInTimeOrder(d, ctx) {
     const points = d.points.map(pt => polyPoint(pt, ctx));
-    return points.slice(1).map((point, j) => {
-      const other = points[j];
+    return points.slice(1).map((point, index) => {
+      const other = points[index];
       const order = comparePolyPoints(other, point);
       const [start, end] = order <= 0 ? [other, point] : [point, other];
+      return { index, start, end, sameTime: order === 0 };
+    }).sort((a, b) => comparePolyPoints(a.start, b.start)
+      || comparePolyPoints(a.end, b.end) || a.index - b.index);
+  }
+
+  function polySegments(d, ctx, regions) {
+    return polySegmentsInTimeOrder(d, ctx).map(({ start, end, sameTime }, index) => {
       const delta = end.p - start.p;
-      const dir = order === 0 ? 0 : Math.sign(delta);
+      const dir = sameTime ? 0 : Math.sign(delta);
       // 有日期但未加载的端点只有相对顺序，无法量出落在框内的高度。
       const insideZhongshu = delta !== 0 &&
         (start.loaded || !start.date) && (end.loaded || !end.date) && regions.some(region => {
@@ -454,7 +464,7 @@
           const clipped = clipSeg(start.i, start.p, end.i, end.p, { left, right, top: low, bottom: high });
           return clipped && Math.abs((clipped[3] - clipped[1]) / delta) >= 0.5 - 1e-12;
         });
-      return { number: j + 1, start, end, delta, dir, insideZhongshu };
+      return { number: index + 1, start, end, delta, dir, insideZhongshu };
     });
   }
 
@@ -564,6 +574,11 @@
     return pt.t == null ? resolveIdx(pt, ctx.dateMap, ctx.n) : datedIdx(pt, ctx.dateMap);
   }
 
+  function drawingAnchorIdx(pt, ctx) {
+    // off 相对于最新行情保存，在截取的历史窗口里不能用于有日期的锚点。
+    return ctx.historicalWindow ? polyAnchorIdx(pt, ctx) : resolveIdx(pt, ctx.dateMap, ctx.n);
+  }
+
   function rectAnchorIdx(pt, ctx) {
     return polyAnchorIdx(pt, ctx) ?? unloadedDateIdx(pt.t, ctx.dateMap);
   }
@@ -577,7 +592,7 @@
       return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
     });
     const segments = [];
-    const segmentNumbers = [];
+    const segmentIndexes = [];
     const handles = Array(points.length).fill(null);
     const { left, right, top, bottom } = P.grid;
     const inside = p => p.x >= left && p.x <= right && p.y >= top && p.y <= bottom;
@@ -587,37 +602,51 @@
       const visible = clipSeg(a.x, a.y, b.x, b.y, P.grid);
       if (!visible) continue;
       segments.push(visible);
-      segmentNumbers.push(i);
+      segmentIndexes.push(i - 1);
       // 手柄保留原锚点序号；裁剪出来的交点不能拖。
       if (inside(a)) handles[i - 1] = a;
       if (inside(b)) handles[i] = b;
     }
-    return { kind: 'poly', segments, segmentNumbers, handles };
+    // 画线保留原连接顺序，标号按整条折线的时间顺序，缩放或缺档时也沿用全局段号。
+    const numbersByIndex = [];
+    if (segmentIndexes.length) {
+      polySegmentsInTimeOrder(d, ctx).forEach(({ index }, rank) => { numbersByIndex[index] = rank + 1; });
+    }
+    return { kind: 'poly', segments, segmentIndexes, segmentNumbers: segmentIndexes.map(i => numbersByIndex[i]), handles };
   }
 
   function geom(d, P, ctx) {
     if (d.type === 'poly') return polyGeom(d, P, ctx);
+    if (d.type === 'hline') {
+      const price = d.points[0].p, y = P.y(price);
+      return { kind: 'hline', y, price, raw: { x: P.grid.left + (P.grid.right - P.grid.left) * 0.7, y } };
+    }
     const isRect = d.type === 'rect';
+    if (isRect && ctx.historicalWindow) {
+      const { dates } = ctx.dateMap;
+      if (d.points.every(pt => pt.t && pt.t < dates[0])
+          || d.points.every(pt => pt.t && pt.t > dates.at(-1))) return null;
+    }
     var n = ctx.n;
     var rp = d.points.map(function (pt) {
-      const idx = isRect ? rectAnchorIdx(pt, ctx) : resolveIdx(pt, ctx.dateMap, n);
+      const idx = isRect ? rectAnchorIdx(pt, ctx) : drawingAnchorIdx(pt, ctx);
       return { idx, p: pt.p };
     });
+    if (rp.some(pt => pt.idx === undefined)) return null;
     switch (d.type) {
       case 'trend': return segGeom(rp[0], rp[1], P, false, false);
       case 'ray': return segGeom(rp[0], rp[1], P, true, false);
       case 'arrow': return segGeom(rp[0], rp[1], P, false, true);
-      case 'hline':
-        return { kind: 'hline', y: P.y(rp[0].p), price: rp[0].p, raw: { x: P.grid.left + (P.grid.right - P.grid.left) * 0.7, y: P.y(rp[0].p) } };
       case 'vline':
         return { kind: 'vline', x: P.x(rp[0].idx), raw: { x: P.x(rp[0].idx), y: P.grid.top + (P.grid.bottom - P.grid.top) * 0.3 } };
       case 'rect': {
         var xa = P.x(rp[0].idx), ya = P.y(rp[0].p);
         var xb = P.x(rp[1].idx), yb = P.y(rp[1].p);
+        const pad = d.rectKind === 'normal' && d.coverBars ? Math.abs(P.x(1) - P.x(0)) / 2 : 0;
         return {
           kind: 'rect',
-          x: Math.min(xa, xb), y: Math.min(ya, yb),
-          w: Math.abs(xb - xa), h: Math.abs(yb - ya),
+          x: Math.min(xa, xb) - pad, y: Math.min(ya, yb),
+          w: Math.abs(xb - xa) + 2 * pad, h: Math.abs(yb - ya),
           raw1: { x: xa, y: ya }, raw2: { x: xb, y: yb },
         };
       }
@@ -734,9 +763,16 @@
       case 'vline':
         if (px >= P.grid.left && px <= P.grid.right) bd = Math.abs(px - g.x);
         break;
-      case 'poly':
-        g.segments.forEach(line => seg(...line));
-        break;
+      case 'poly': {
+        let best = null;
+        g.segments.forEach((line, i) => {
+          const dist = pointSegDist(px, py, ...line);
+          if (dist <= hitPx && (!best || dist < best.dist)) {
+            best = { part: 'body', dist, segmentIndex: g.segmentIndexes[i], segmentNumber: g.segmentNumbers[i] };
+          }
+        });
+        return best;
+      }
       case 'rect': {
         var inX = px >= g.x && px <= g.x + g.w, inY = py >= g.y && py <= g.y + g.h;
         if (inX && inY) bd = 0;
@@ -788,9 +824,11 @@
   function valueAt(d, idx, ctx) {
     var n = ctx.n;
     if (idx < 0 || idx > n - 1 + FUTURE_BARS) return null;
+    if (d.type === 'hline') return d.points[0].p;
     var rp = d.points.map(function (pt) {
-      return { i: Math.round(resolveIdx(pt, ctx.dateMap, n)), p: pt.p };
+      return { i: Math.round(drawingAnchorIdx(pt, ctx)), p: pt.p };
     });
+    if (rp.some(pt => !Number.isFinite(pt.i))) return null;
     var lo, hi;
     switch (d.type) {
       case 'trend': case 'arrow': case 'channel':
@@ -811,8 +849,6 @@
         // 第二锚点在左/重合: 与渲染一致仅到较右锚点
         if (idx > hi) return null;
         return lineValue(rp[0], rp[1], idx);
-      case 'hline':
-        return rp[0].p;
       case 'regression':
         lo = Math.max(0, Math.min(rp[0].i, rp[1].i));
         hi = Math.min(n - 1, Math.max(rp[0].i, rp[1].i));

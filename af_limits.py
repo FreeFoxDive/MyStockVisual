@@ -49,6 +49,8 @@ AF_PRO_LIMITS = {
 
 # 单次请求的标的数上限 (批量接口)
 BATCH_SIZE = 100
+MINUTE_SYMBOL_MAX_BARS = 5000
+MINUTE_HISTORY_DAYS = 365
 BUDGET_DIR = Path(__file__).resolve().parent / ".cache"
 
 # 新增取数路径默认只吃 90% 额度, 留 10% 给网页/监控/告警链路

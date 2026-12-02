@@ -43,7 +43,8 @@ def _extract_fn(src: str, name: str) -> str:
     raise AssertionError(f"function {name} 大括号不配对")
 
 
-_EXTRACT = ["drawPanLocked", "applyDrawPanLock", "getSelected", "selectDrawing", "setDrawTool", "toggleDrawMode"]
+_EXTRACT = ["drawPanLocked", "applyDrawPanLock", "getSelected", "clearSelectedSegment",
+            "selectDrawing", "setDrawTool", "toggleDrawMode"]
 
 # 假 chart: 只记录 moveOnMouseMove 是否被写过 (以及最终值), 其余 setOption/dispatchAction 忽略。
 _HARNESS = r"""

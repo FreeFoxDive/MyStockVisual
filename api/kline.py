@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 from flask import request
 
+from af_limits import MINUTE_HISTORY_DAYS, MINUTE_SYMBOL_MAX_BARS
 import kline_source
 import market_hours
 import perf
@@ -55,6 +56,7 @@ log = logging.getLogger("api")
 # 日K: 3年可见 (3×252) + RSI 收敛 warmup 250
 DAILY_COUNT = 3 * 252 + 250  # 1006
 HISTORY_PERIODS = ("1d", "1w", "1M")
+SEGMENT_PERIODS = {"1w": "1d", "1d": "30m", "30m": "5m"}
 _history_cache = TTLCache(ttl_seconds=900, max_entries=128)
 _history_pending = {}
 _history_lock = threading.Lock()
@@ -421,6 +423,177 @@ def _history_response(symbol, period, adjust, cursor, anchor_close, limit, warmu
         return _error("历史行情暂时无法加载，请重试", 503)
 
 
+def _segment_bounds(source, first, last):
+    fmt = "%Y-%m-%d %H:%M" if source == "30m" else "%Y-%m-%d"
+    start, end = (datetime.strptime(value, fmt) for value in (first, last))
+    if start.strftime(fmt) != first or end.strftime(fmt) != last or start > end:
+        raise ValueError("无效的线段日期")
+    if source == "1w":
+        start -= timedelta(days=start.weekday())
+        end += timedelta(days=6 - end.weekday())
+    if source == "30m":
+        # 分钟柱以结束时间标记，上一根大周期柱的结束时间在区间之外。
+        return start - timedelta(minutes=29), end, start, end
+    return start, end + timedelta(days=1, microseconds=-1), start, end
+
+
+def _segment_history(symbol, period, adjust, lower, upper, retention, now):
+    """从目标区间右侧往前取，保留视窗留白和指标预热所需的前置行情。"""
+    padding = max(timedelta(days=7), (upper - lower) / 3)
+    earliest = lower - padding
+    if retention:
+        earliest = max(earliest, retention)
+    cursor = min(upper + padding, now.replace(tzinfo=None) + timedelta(minutes=30))
+    minute = retention is not None
+    page_size = MINUTE_SYMBOL_MAX_BARS if minute else 1500
+    pages = []
+    for _ in range(16):
+        end_ms = int(cursor.replace(tzinfo=now.tzinfo).timestamp() * 1000)
+        options = {"minute_symbol": True} if minute else {}
+        page = fetch_af_history(symbol, period, page_size, adjust, end_ms, **options)
+        if page is None or page.empty:
+            break
+        page = page.loc[page.index <= cursor]
+        if page.empty:
+            raise ValueError("历史行情未按指定时间返回")
+        pages.append(page)
+        if page.index[0] <= earliest:
+            break
+        cursor = page.index[0].to_pydatetime() - timedelta(milliseconds=1)
+    if not pages:
+        return None
+    frame = pd.concat(reversed(pages)).sort_index()
+    if retention:
+        frame = frame.loc[frame.index >= retention]
+    return frame
+
+
+def _segment_sessions(market, day, zone, schedule_end):
+    if market == "cn":
+        return market_hours.trading_sessions(datetime.combine(day, clock_time.min))
+    schedule = kline_source._overseas_sessions(market, schedule_end)
+    stamp = pd.Timestamp(day)
+    if stamp not in schedule.index:
+        return ()
+    row = schedule.loc[stamp]
+
+    def local(field):
+        return row[field].tz_convert(zone).tz_localize(None)
+
+    if pd.notna(row.get("break_start")):
+        return ((local("market_open"), local("break_start")), (local("break_end"), local("market_close")))
+    return ((local("market_open"), local("market_close")),)
+
+
+def _segment_endpoint_bars(symbol, source, first, last, now):
+    market = _symbol_market(symbol)
+    wall_now = now.replace(tzinfo=None)
+    if source == "1w":
+        listing = _listing_day(symbol)
+        weeks = {first.date(), last.date() - timedelta(days=6)}
+        days = set()
+        for week in weeks:
+            trading_days = set()
+            for offset in range(7):
+                day = week + timedelta(days=offset)
+                if day > wall_now.date() or (listing and day < listing):
+                    continue
+                sessions = _segment_sessions(market, day, now.tzinfo, week + timedelta(days=6))
+                if sessions and sessions[0][0] < wall_now:
+                    trading_days.add(day)
+            if not trading_days:
+                return set()
+            days.update(trading_days)
+        return days
+
+    step = timedelta(minutes=30 if source == "1d" else 5)
+    expected = set()
+    for anchor in {first, last}:
+        sessions = _segment_sessions(market, anchor.date(), now.tzinfo, anchor.date())
+        closes = set()
+        for opened, closed in sessions:
+            start, end = opened, closed
+            if source == "30m":
+                if not opened < anchor <= closed:
+                    continue
+                start, end = max(opened, anchor - timedelta(minutes=30)), anchor
+            while start < end:
+                start = min(start + step, end)
+                closes.add(start)
+        if not closes:
+            return set()
+        expected.update(closes)
+    return expected
+
+
+def _segment_kline_response(symbol, period, adjust):
+    source = request.args.get("source_period")
+    if SEGMENT_PERIODS.get(source) != period:
+        return _error("不支持这个线段跳转周期")
+    try:
+        lower, upper, first, last = _segment_bounds(
+            source, request.args.get("segment_start", ""), request.args.get("segment_end", ""))
+    except (ValueError, OverflowError):
+        return _error("无效的线段日期")
+    zone = {"us": "America/New_York", "hk": "Asia/Hong_Kong"}.get(_symbol_market(symbol), "Asia/Shanghai")
+    now = market_hours.now().replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(ZoneInfo(zone))
+    retention = None
+    if period in MINUTE_PERIODS:
+        retention = datetime.combine(now.date() - timedelta(days=MINUTE_HISTORY_DAYS), clock_time.min)
+        if lower < retention:
+            return _error(f"所选区间超出 AlphaFeed 最近 {MINUTE_HISTORY_DAYS} 天的分钟行情范围", 422)
+    last_bucket_start = last.date() - timedelta(days=6 if source == "1w" else 0)
+    if last_bucket_start > now.date():
+        return _error("所选线段超出已交易的日期", 422)
+
+    def covered(bars):
+        stamps = bars.index.date if source == "1w" else bars.index
+        return expected.issubset(stamps)
+
+    try:
+        expected = _segment_endpoint_bars(symbol, source, first, last, now)
+        if not expected:
+            return _error("所选线段端点没有对应的交易时段", 404)
+        if period in MINUTE_PERIODS and max(expected) > now.replace(tzinfo=None):
+            return _error("所选线段端点的交易时段尚未结束", 422)
+        frame, name, vendor = (None, symbol, "alphafeed")
+        if period == "1d":
+            frame, name, vendor = fetch_kline_ex(symbol, period, DAILY_COUNT, adjust=adjust, quote_fresh=False)
+        if frame is None or frame.empty or not covered(frame.loc[lower:upper]):
+            frame = _segment_history(symbol, period, adjust, lower, upper, retention, now)
+            vendor = "alphafeed"
+        if frame is None or not covered(frame.loc[lower:upper]):
+            return _error("目标周期行情未覆盖线段的两端", 404)
+
+        left, right = frame.index.searchsorted([lower, upper], side="left")
+        right += int(right < len(frame) and frame.index[right] == upper)
+        pad = max(1, (right - left + 4) // 5)
+        start = max(0, left - pad)
+        stop = min(len(frame), right + pad)
+        computed, indicators = compute_all_indicators(frame.iloc[max(0, start - 249):stop], period, serialize=False)
+        rows = serialize_bars(computed.tail(stop - start), period, packed=True)
+        inst_meta = peek_instrument_meta(symbol) or {}
+        is_etf = _is_etf(symbol)
+        return _json({
+            "symbol": symbol, "period": period, "name": inst_meta.get("name") or name or symbol,
+            "count": len(rows), "has_more": False, "is_etf": is_etf, "is_index": _is_index_symbol(symbol),
+            "fields": ["date", *(field for field, _ in _BAR_FIELDS)], "rows": rows,
+            "segment_window": {"first": rows[left - start][0], "last": rows[right - start - 1][0]},
+            "warmup_closes": [_short_chart_price(float(close)) for close in frame["close"].iloc[max(0, start - 249):start]],
+            "macd_params": indicators.get("macd", {}).get("params"),
+            "meta": {**_session_meta(), "source": vendor, "adjust": adjust,
+                     "deferred": ["premium"] if is_etf and period == "1d" else [],
+                     "last_trade_date": _bar_date(frame.index[-1], period)},
+        }, compact=True)
+    except kline_source.SourceBusy:
+        return _error("AlphaFeed 行情额度暂忙，请稍后重试", 429)
+    except Exception as exc:
+        log.warning("线段下钻行情加载失败 %s %s: %s", symbol, period, _sanitize_error(exc))
+        if getattr(exc, "status_code", None) == 429:
+            return _error("AlphaFeed 行情额度暂忙，请稍后重试", 429)
+        return _error("目标周期历史行情暂时无法加载，请重试", 503)
+
+
 def _kline_body(timing):
     symbol_raw = request.args.get("symbol")
     if not symbol_raw:
@@ -432,6 +605,8 @@ def _kline_body(timing):
     adjust = kline_source.normalize_adjust(request.args.get("adjust"))
     if period in MINUTE_PERIODS:
         adjust = kline_source.ADJUST_FORWARD
+    if "source_period" in request.args or "segment_start" in request.args or "segment_end" in request.args:
+        return _segment_kline_response(symbol, period, adjust)
     # 日K: 3年可见 + RSI 收敛 warmup (DAILY_COUNT 模块常量, tail 接口须同 count)
     if period == "1d":
         default_count = DAILY_COUNT
@@ -778,8 +953,19 @@ def kline_deferred():
         count = max(1, min(int(request.args.get("count") or str(DAILY_COUNT)), 1500))
     except ValueError:
         count = DAILY_COUNT
-    result = premium.get(symbol, period, count)
     start = request.args.get("from")
+    end = request.args.get("to")
+    if end is not None:
+        try:
+            window = (date.fromisoformat(start or ""), date.fromisoformat(end))
+            if (period != "1d" or start != window[0].isoformat() or end != window[1].isoformat()
+                    or not window[0] <= window[1] <= market_hours.now().date()):
+                raise ValueError("invalid premium window")
+        except ValueError:
+            return _error("无效的历史溢价区间")
+        result = premium.get(symbol, period, count, window=window)
+    else:
+        result = premium.get(symbol, period, count)
     if start and result and result.get("ready") and "dates" in result:
         result = {**result}
         if request.args.get("version") == str(result.get("generated_at")):

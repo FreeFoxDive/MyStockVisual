@@ -45,8 +45,8 @@ def _extract_fn(src: str, name: str) -> str:
 _EXTRACT = [
     "getSelected", "hideMonitorInput", "hideSuggestBox", "hideDrawMenu",
     "clampDrawChrome", "drawChromeHits", "placeDrawChrome", "drawChromeBounds",
-    "_chromePts", "drawAvoidRect",
-    "positionDrawMenu", "positionSuggestBox", "showDrawMenu", "selectDrawing",
+    "_chromePts", "drawAvoidRect", "polyContinuationEndpoint", "polyContinuationPoints",
+    "positionDrawMenu", "positionSuggestBox", "showDrawMenu", "selectDrawing", "clearSelectedSegment",
     "runSuggest", "deleteSelectedDrawing", "drawUndo", "onPaletteAction",
     "adoptSuggest", "loadDrawings",
     # selectDrawing 会顺带重算拖拽平移锁 (真身, 别用桩: 见 test_draw_pan_lock_js.py)

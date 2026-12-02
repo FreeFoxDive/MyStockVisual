@@ -8,6 +8,7 @@ from pathlib import Path
 VISUAL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(VISUAL / "test"))
 from js_test_util import run_node  # noqa: E402
+from test_draw_repaint_js import _extract_fn  # noqa: E402
 
 
 # 真实 loadOlderKlines → renderFetchedKline → updateChart → ECharts 5.5。
@@ -23,7 +24,7 @@ const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 for (const name of [
   'loadOlderKlines', 'unpackChartRows', 'renderFetchedKline', 'klineRenderKey', 'sameKlineBars',
   'readOlderKlinePage', 'prependOlderKlinePage', 'rebuildHistoryIndicators',
-  'chartWindowKey', 'klineZoomWindow', 'updateChart', 'applyFutureSlots', 'buildFutureZoneMarkArea',
+  'chartWindowKey', 'klineZoomWindow', 'segmentZoomWindow', 'updateChart', 'applyFutureSlots', 'buildFutureZoneMarkArea',
   'buildOhlcPoint', 'isHaltBar', 'buildVolPoint', 'calcGridLayout', 'fmtVolume',
   'requestBarPatchDraw', 'patchLastBarOnChart', 'patchIndicatorLastPoints', 'buildMacdHistPoint',
   'initChart', 'chartModel', 'switchPeriod', 'resetKlineZoom', 'klineDataZoomOptions', 'scheduleChartZoomSync',
@@ -364,6 +365,28 @@ class KlineHistoryZoomTest(unittest.TestCase):
                 self.assertTrue(frame["complete"])
                 self.assertEqual(frame["curveAnimation"], step == "first")
                 self.assertEqual(frame["lastK"], 90 if step == "first" else 75)
+
+    def test_segment_reset_excludes_prediction_slots_from_padding(self):
+        html = (VISUAL / "static" / "index.html").read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(html, name) for name in ("resetKlineZoom", "segmentZoomWindow"))
+        out = run_node(script + r"""
+const dates = Array.from({ length: 14 }, (_, bar) => 'bar-' + bar);
+const getCategories = () => dates.concat(Array(8).fill(''));
+const chartModel = () => ({
+  getComponent: type => type === 'xAxis' ? { getCategories } : { option: {} },
+});
+const chartWindowKey = () => 'drilled';
+const klineDataZoomOptions = (_, axis, start, end) => [start, end];
+const scheduleChartZoomSync = () => {};
+const STATE = {
+  symbol: '600001.SH', period: '1d',
+  klineData: { symbol: '600001.SH', period: '1d', segment_window: { first: dates[4], last: dates[13] } },
+  _drawnKlineWindow: { key: 'drilled', dates, futureBars: 8 },
+  chart: { setOption: option => console.log(JSON.stringify(option.dataZoom)) },
+};
+resetKlineZoom();
+""")
+        self.assertEqual(json.loads(out), [4, 13])
 
     def test_indicator_correction_after_live_patch_updates_curve_and_tooltip(self):
         self.assertEqual(self.results["correction"], {

@@ -4,6 +4,8 @@ window.addEventListener('load', async () => {
   const a = '600000.SH', b = '600001.SH';
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const assert = (ok, message) => { if (!ok) throw Error(message); };
+  const continuedDates = [1, 2, 3, 6, 9, 11, 13].map(day => `2026-10-${String(day).padStart(2, '0')}`);
+  const pointDates = points => points.map(point => point.t).join();
   async function waitFor(condition, label) {
     for (let i = 0; i < 120; i++) {
       if (condition()) return;
@@ -12,7 +14,8 @@ window.addEventListener('load', async () => {
     throw Error('timeout: ' + label);
   }
   if (window.top !== window) {
-    await waitFor(() => STATE.draw.drawings[0]?.points.length === 5 && STATE.draw.polyNumbers === false,
+    await waitFor(() => pointDates(STATE.draw.drawings[0]?.points || []) === continuedDates.join()
+      && STATE.draw.polyNumbers === false,
       'reload continued drawing and segment setting');
     document.documentElement.dataset.polyReloaded = 'true';
     return;
@@ -93,6 +96,9 @@ window.addEventListener('load', async () => {
     key('z', document, { ctrlKey: true });
     assert(JSON.stringify(drawing.points) === original, 'undo node deletion');
 
+    clickPoint(5, 10.6);
+    positionDrawMenu();
+    assert(STATE.draw.selectedPoint === 1 && menu.title.includes('尾点'), 'middle node uses tail continuation');
     const tail = drawing.points.at(-1), tailDate = tail.t;
     tail.t = '2026-09-30';
     positionDrawMenu();
@@ -162,22 +168,85 @@ window.addEventListener('load', async () => {
 
     const toggle = document.querySelector('[data-act="polyNumbers"]');
     assert(toggle.getAttribute('aria-pressed') === 'true', 'segment numbers default on');
-    const digits = [], fillText = canvas.fillText;
+    const digits = new Map(), fillText = canvas.fillText;
     canvas.fillText = function(value, ...args) {
-      if (this.textAlign === 'center' && /^\d+$/.test(value)) digits.push(value);
+      if (this.textAlign === 'center' && /^\d+$/.test(value)) digits.set(value, args[0]);
       fillText.call(this, value, ...args);
     };
     _renderDrawingsNow();
-    assert(digits.includes('1') && digits.includes('2'), 'original segment numbers visible');
+    assert(digits.has('1') && digits.has('2'), 'original segment numbers visible');
+    const forwardDrawings = STATE.draw.drawings;
+    try {
+      STATE.draw.drawings = [{ ...drawing, points: drawing.points.slice().reverse() }];
+      digits.clear();
+      _renderDrawingsNow();
+      assert(digits.get('1') < digits.get('2'), 'reverse-drawn line places earlier numbers on the left');
+      assert(drawingCrossTooltipHtml(3).includes('折线第 1 段'), 'hover uses the earliest segment number');
+    } finally {
+      STATE.draw.drawings = forwardDrawings;
+    }
     STATE.chart.dispatchAction({ type: 'dataZoom', startValue: 1, endValue: 12 });
-    digits.length = 0;
+    digits.clear();
     _renderDrawingsNow();
-    assert(digits.includes('2'), 'segment numbers reproject on zoom');
+    assert(digits.has('2'), 'segment numbers reproject on zoom');
     toggle.click();
-    digits.length = 0;
+    digits.clear();
     _renderDrawingsNow();
     delete canvas.fillText;
-    assert(!digits.length, 'segment number toggle affects canvas');
+    assert(!digits.size, 'segment number toggle affects canvas');
+
+    STATE.chart.dispatchAction({ type: 'dataZoom', start: 0, end: 100 });
+    _renderDrawingsNow();
+    const beforePrepend = JSON.stringify(drawing.points);
+    const head = drawing.points[0], headDate = head.t;
+    await mouse(mouseClicks(coords(2, head.p), 1));
+    positionDrawMenu();
+    assert(STATE.draw.selectedPoint === 0 && menu.title.includes('首点'), 'first node uses head continuation');
+    head.t = '2026-09-30';
+    positionDrawMenu();
+    assert(menu.disabled, 'head continuation waits for its own anchor');
+    head.t = headDate;
+    const continuedTail = drawing.points.at(-1), continuedTailDate = continuedTail.t;
+    continuedTail.t = '2026-09-30';
+    positionDrawMenu();
+    assert(!menu.disabled, 'head continuation is available with an unloaded tail');
+    continuedTail.t = continuedTailDate;
+    menu.click();
+
+    const P = drawMapper(), starts = [], moveTo = canvas.moveTo;
+    canvas.moveTo = function(x, y) { starts.push([x, y]); moveTo.call(this, x, y); };
+    try {
+      onDrawMouseMove({ offsetX: P.x(1), offsetY: P.y(10.5) });
+      paintDraft(canvas, P, drawCtx());
+    } finally {
+      delete canvas.moveTo;
+    }
+    assert(starts.length === 1 && starts[0][0] === P.x(2) && starts[0][1] === P.y(head.p),
+      'first preview segment starts at the head');
+
+    const nearHead = coords(1, 10.5), newHead = coords(0, 9.5);
+    await mouse([...mouseClicks(coords(2, head.p), 1), ...mouseClicks(nearHead, 1), ...mouseClicks(newHead, 1)]);
+    assert(pointDates(STATE.draw.draft.pts) === '2026-10-02,2026-10-01' && JSON.stringify(drawing.points) === beforePrepend,
+      'head continuation ignores duplicate anchor and stages points in click order');
+    key('Escape');
+    assert(pointDates(STATE.draw.draft.pts) === '2026-10-02', 'Escape removes the most recently added head point');
+    key('Enter');
+    assert(pointDates(drawing.points) === continuedDates.slice(1).join() && !STATE.draw.draft,
+      'Enter prepends the remaining head point');
+    clickPoint(1.5, (drawing.points[0].p + drawing.points[1].p) / 2);
+    positionDrawMenu();
+    const drill = document.getElementById('dm-poly-drill');
+    assert(!drill.hidden && STATE.draw.selectedSegment?.segmentIndex === 0, 'select the newly prepended segment');
+    key('z', document, { ctrlKey: true });
+    assert(JSON.stringify(drawing.points) === beforePrepend, 'undo restores the line before head continuation');
+    positionDrawMenu();
+    assert(drill.hidden && !STATE.draw.selectedSegment, 'undo clears the obsolete segment selection');
+
+    await mouse(mouseClicks(coords(2, head.p), 1));
+    menu.click();
+    await mouse([...mouseClicks(nearHead, 1), ...mouseClicks(newHead, 1, 2)]);
+    assert(pointDates(drawing.points) === continuedDates.join() && !STATE.draw.draft,
+      'double click commits head points in reverse click order without a duplicate');
     toggleDrawMode();
 
     STATE.klineData.klines.forEach((bar, i) => { bar.macd_hist = i < 6 ? 0.5 : -0.5; });
@@ -243,6 +312,116 @@ window.addEventListener('load', async () => {
     assert(doc.getElementById('btn-30m').classList.contains('active'), '30 minute shortcut');
     frame.remove();
   }
+  async function checkPolylineDrill() {
+    const symbol = '510300.SH';
+    switchChart(symbol);
+    await waitFor(() => STATE.symbol === symbol && hasLine('drill-1d'), 'initial drill chart');
+    async function changePeriod(period) {
+      switchPeriod(period);
+      await waitFor(() => STATE.klineData?.period === period && STATE.draw._loadedKey === symbol + ':' + period,
+        'drill source ' + period);
+    }
+    const menu = document.getElementById('dm-poly-drill');
+    const rectangles = () => STATE.draw.drawings.filter(d => d.type === 'rect' && d.rectKind === 'normal');
+    function selectSegment(pointerType) {
+      const dom = STATE.chart.getDom(), box = dom.getBoundingClientRect();
+      const viewport = STATE.chart.getZr().painter.getViewportRoot();
+      const g = Drawings.geom(STATE.draw.drawings[0], drawMapper(), drawCtx());
+      const [x1, y1, x2, y2] = g.segments[0];
+      const pos = { clientX: box.left + (x1 + x2) / 2, clientY: box.top + (y1 + y2) / 2 };
+      dom.setPointerCapture = () => {};
+      try {
+        for (const type of ['pointerdown', 'pointerup']) {
+          viewport.dispatchEvent(new PointerEvent(type, { ...pos, bubbles: true, button: 0,
+            isPrimary: true, pointerType, pointerId: 1 }));
+        }
+      } finally {
+        delete dom.setPointerCapture;
+      }
+      positionDrawMenu();
+      assert(!menu.hidden && menu.textContent.startsWith('第 1 段'), 'selected segment has a numbered drill button');
+    }
+    function clickDrill(date = '2026-12-02') {
+      const now = Date.now;
+      Date.now = () => Date.parse(date + 'T10:00:00Z');
+      try { menu.click(); } finally { Date.now = now; }
+    }
+    async function checkDestination(period) {
+      await waitFor(() => STATE.period === period && STATE.draw._loadedKey === symbol + ':' + period
+        && STATE.klineData.segment_window, 'drill destination ' + period);
+      const data = STATE.klineData;
+      const dates = data.klines.map(bar => bar.date);
+      const first = dates.indexOf(data.segment_window.first), last = dates.indexOf(data.segment_window.last);
+      const zoom = chartModel().getComponent('dataZoom', 0).option;
+      assert(zoom.startValue <= first && zoom.endValue >= last && zoom.startValue + zoom.endValue === first + last,
+        'drill window is centered around the complete segment');
+      await fetchData({ silent: true });
+      assert(STATE.klineData === data, 'background refresh preserves the centered historical window');
+    }
+
+    await changePeriod('1w');
+    toggleDrawMode();
+    selectSegment('mouse');
+    clickDrill();
+    await waitFor(() => document.getElementById('toast-box').textContent.includes('测试用历史行情失败'), 'drill failure toast');
+    assert(STATE.period === '1w' && location.search.includes('period=1w'), 'drill failure preserves chart and URL');
+
+    const normalFetch = window.fetch;
+    let release;
+    window.fetch = async (url, ...args) => {
+      const response = await normalFetch(url, ...args);
+      if (String(url).includes('source_period=1w')) await new Promise(resolve => { release = resolve; });
+      return response;
+    };
+    try {
+      clickDrill();
+      await waitFor(() => release, 'held drill response');
+      await changePeriod('30m');
+      release();
+      await pause(50);
+      assert(STATE.period === '30m' && !rectangles().length, 'late drill cannot change the active chart');
+    } finally {
+      window.fetch = normalFetch;
+    }
+
+    await changePeriod('1w');
+    selectSegment('touch');
+    const premiumPanel = document.getElementById('chk-premium');
+    const wasPremiumEnabled = premiumPanel.checked;
+    premiumPanel.checked = true;
+    clickDrill();
+    await checkDestination('1d');
+    assert(rectangles().length === 1 && rectangles()[0].style.color === '#f56c6c', 'reverse-drawn rise creates red rectangle');
+    const later = STATE.draw.drawings.find(d => d.id === 'later-vline');
+    assert(later && !Drawings.geom(later, drawMapper(), drawCtx()), 'off-window dated drawing is not projected onto history');
+    await waitFor(() => STATE.klineData.klines.at(-1).premium === 2.5, 'historical ETF premium loaded');
+    assert(document.getElementById('info-premium').textContent.includes('2.50%'), 'ETF premium is shown in the header');
+    assert(STATE.chart.getOption().series.some(series => series.name === '溢价率'
+      && series.data.at(-1)?.value === 2.5), 'ETF premium is shown in the indicator panel');
+    const zoom = () => chartModel().getComponent('dataZoom', 0).option;
+    const initialZoom = [zoom().startValue, zoom().endValue].join();
+    switchPeriod('1d');
+    assert([zoom().startValue, zoom().endValue].join() === initialZoom, 'reset keeps the historical boundary and centered window');
+    selectSegment('mouse');
+    clickDrill('2028-12-02');
+    assert(STATE.period === '1d' && document.getElementById('toast-box').textContent.includes('最近 365 天'), 'old minute range rejected');
+    clickDrill();
+    await checkDestination('30m');
+    assert(rectangles().length === 1 && rectangles()[0].style.color === '#67c23a', 'fall creates green rectangle');
+    selectSegment('mouse');
+    clickDrill();
+    await checkDestination('5m');
+    assert(rectangles().length === 1 && rectangles()[0].id === 'existing-normal', 'existing normal rectangle is preserved');
+
+    await changePeriod('1w');
+    selectSegment('mouse');
+    clickDrill();
+    await checkDestination('1d');
+    assert(rectangles().length === 1 && rectangles()[0].coverBars, 'returning to a marked interval creates no duplicate');
+    premiumPanel.checked = wasPremiumEnabled;
+    toggleDrawMode();
+  }
+
   try {
     if (location.pathname === '/login.html') {
       if (stage === 'second') return; // The signed-in tab follows the bookmark via the login page's auth check.
@@ -278,6 +457,7 @@ window.addEventListener('load', async () => {
 
     await waitFor(() => hasLine('A'), 'initial drawing');
     await editSavedPolyline();
+    await checkPolylineDrill();
     switchChart(a);
     await waitFor(() => hasLine('A'), 'return from polyline chart');
     switchChart(b);

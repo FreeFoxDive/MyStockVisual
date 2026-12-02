@@ -97,6 +97,37 @@ class ChartBrowserTest(unittest.TestCase):
                     "points": [{"t": f"2026-10-{day:02}", "p": price, "off": day - 15}
                                for day, price in [(3, 9.4), (6, 10.6), (9, 9.5)]]}
         trades.save_chart_drawings(first, "600002.SH", "1d", [polyline])
+        drill_symbol = "510300.SH"
+        drill_ranges = {
+            "1d": ("2026-09-28", "2026-10-16"),
+            "30m": ("2026-10-08 10:00", "2026-10-12 15:00"),
+            "5m": ("2026-10-08 10:05", "2026-10-12 14:30"),
+        }
+        drill_dates = {
+            "1w": ["2026-09-25", "2026-10-02", "2026-10-09", "2026-10-16", "2026-10-23"],
+            "1d": ["2026-09-25", "2026-09-28", "2026-09-29", "2026-09-30", "2026-10-08", "2026-10-09",
+                   "2026-10-12", "2026-10-13", "2026-10-14", "2026-10-15", "2026-10-16", "2026-10-19"],
+            "30m": ["2026-10-07 15:00", "2026-10-08 10:00", "2026-10-08 10:30", "2026-10-08 11:00",
+                    "2026-10-09 14:30", "2026-10-12 14:00", "2026-10-12 14:30", "2026-10-12 15:00", "2026-10-13 10:00"],
+            "5m": ["2026-10-08 10:00", "2026-10-08 10:05", "2026-10-08 10:10", "2026-10-08 10:15",
+                   "2026-10-12 14:25", "2026-10-12 14:30", "2026-10-12 14:35"],
+        }
+        for period, anchors in {
+            "1w": [("2026-10-16", 10.6), ("2026-10-02", 9.4)],
+            "1d": [("2026-10-08", 10.6), ("2026-10-12", 9.4)],
+            "30m": [("2026-10-08 10:30", 9.4), ("2026-10-12 14:30", 10.6)],
+        }.items():
+            drawings = [{
+                "id": "drill-" + period, "type": "poly", "points": [{"t": t, "p": p} for t, p in anchors],
+            }]
+            if period == "1d":
+                drawings.append({"id": "later-vline", "type": "vline",
+                                 "points": [{"t": "2026-10-19", "p": 10, "off": -2}]})
+            trades.save_chart_drawings(first, drill_symbol, period, drawings)
+        trades.save_chart_drawings(first, drill_symbol, "5m", [{
+            "id": "existing-normal", "type": "rect", "rectKind": "normal",
+            "points": [{"t": "2026-10-08 10:00", "p": 9.5}, {"t": "2026-10-08 10:05", "p": 10.5}],
+        }])
 
         test_app = app.create_app()
         result, pages, writes = [], [], []
@@ -104,6 +135,8 @@ class ChartBrowserTest(unittest.TestCase):
         fail_once = {"600001.SH"}
         fail_save_once = {"600001.SH"}
         history_failures = []
+        drill_queries = []
+        premium_queries = []
         runner = Path(__file__).with_name("chart_browser.js").read_bytes()
 
         @test_app.post("/browser-result")
@@ -130,7 +163,7 @@ class ChartBrowserTest(unittest.TestCase):
         def attach_runner(response):
             if request.path == "/api/drawings" and request.method == "PUT":
                 body = request.get_json()
-                if body["symbol"] != "600002.SH":
+                if body["symbol"] not in ("600002.SH", drill_symbol):
                     writes.append((body["symbol"], body.get("user_id"), g.user["id"], response.status_code))
             if response.mimetype == "text/html" and response.status_code == 200:
                 pages.append(request.path)
@@ -161,6 +194,24 @@ class ChartBrowserTest(unittest.TestCase):
                     return jsonify(error="temporary"), 503
                 return None
             if path == "/api/kline":
+                period = request.args.get("period", "1d")
+                if symbol == drill_symbol and period in drill_dates:
+                    payload = {
+                        "symbol": symbol, "period": period, "name": symbol, "has_more": False, "is_etf": True,
+                        "fields": ["date", "open", "close", "high", "low", "volume", "amount"],
+                        "rows": [[t, 10, 10.1, 12 if i == 3 else 11, 8 if i == 4 else 9, 100, 1010]
+                                 for i, t in enumerate(drill_dates[period])],
+                        "meta": {"adjust": "forward", "session_phase": "closed"},
+                    }
+                    if source_period := request.args.get("source_period"):
+                        drill_queries.append((source_period, period, request.args["segment_start"], request.args["segment_end"]))
+                        if len(drill_queries) == 1:
+                            return jsonify(error="测试用历史行情失败"), 503
+                        payload["segment_window"] = dict(zip(("first", "last"), drill_ranges[period]))
+                        if period == "1d":
+                            payload["rows"].pop()
+                            payload["meta"]["deferred"] = ["premium"]
+                    return jsonify(payload)
                 rows = [[f"2026-10-{i:02}", 10, 10.1, 11, 9, 100, 1010] for i in range(1, 16)]
                 if symbol == "600002.SH":
                     for row in rows[1:-1]:
@@ -169,6 +220,11 @@ class ChartBrowserTest(unittest.TestCase):
                                fields=["date", "open", "close", "high", "low", "volume", "amount"],
                                rows=rows, meta={"adjust": "forward", "last_trade_date": "2026-10-15",
                                                 "session_phase": "closed"}, count=len(rows), has_more=False)
+            if path == "/api/kline/deferred" and symbol == drill_symbol:
+                first_date, last_date = request.args.get("from"), request.args.get("to")
+                premium_queries.append((first_date, last_date))
+                return jsonify(premium={"ready": True, "dates": [first_date, last_date], "values": [1.0, 2.5],
+                                        "generated_at": 100, "max_age_sec": 60})
             if path == "/api/ping":
                 return jsonify(market={"session_phase": "closed", "is_trading_day": False, "is_live": False})
             if path == "/api/stock-info":
@@ -211,7 +267,18 @@ class ChartBrowserTest(unittest.TestCase):
         [edited_polyline] = trades.get_chart_drawings(first, "600002.SH", "1d")
         self.assertEqual(edited_polyline["id"], polyline["id"])
         self.assertEqual(edited_polyline["style"]["color"], polyline["style"]["color"])
-        self.assertEqual(len(edited_polyline["points"]), 5)
+        self.assertEqual([point["t"] for point in edited_polyline["points"]],
+                         [f"2026-10-{day:02}" for day in (1, 2, 3, 6, 9, 11, 13)])
+        self.assertIn(("1w", "1d", "2026-10-02", "2026-10-16"), drill_queries)
+        self.assertIn(("1d", "30m", "2026-10-08", "2026-10-12"), drill_queries)
+        self.assertIn(("30m", "5m", "2026-10-08 10:30", "2026-10-12 14:30"), drill_queries)
+        self.assertIn(("2026-09-25", "2026-10-16"), premium_queries)
+        for period, color in (("1d", "#f56c6c"), ("30m", "#67c23a")):
+            [rectangle] = [d for d in trades.get_chart_drawings(first, drill_symbol, period) if d["type"] == "rect"]
+            self.assertEqual(rectangle["rectKind"], "normal")
+            self.assertEqual(rectangle["style"]["color"], color)
+            self.assertEqual([(pt["t"], pt["p"]) for pt in rectangle["points"]],
+                             list(zip(drill_ranges[period], (12, 8))))
         second_symbols = [entry["symbol"] for entry in trades.get_search_history(second)]
         self.assertIn("222222.SZ", second_symbols)
         self.assertNotIn("111111.SZ", second_symbols)

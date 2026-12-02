@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -24,6 +24,161 @@ from api import kline, market as market_api
 class ChartTransportTest(unittest.TestCase):
     def setUp(self):
         self.app = Flask(__name__)
+
+    def segment_request(self, source, period, start, end, symbol="600002.SH"):
+        with self.app.test_request_context("/api/kline", query_string={
+            "symbol": symbol, "period": period, "source_period": source,
+            "segment_start": start, "segment_end": end,
+        }):
+            return kline.kline()
+
+    def test_segment_week_uses_actual_trading_days_in_both_endpoint_weeks(self):
+        dates = pd.bdate_range("2026-09-25", "2026-10-26").difference(pd.bdate_range("2026-10-01", "2026-10-07"))
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2)), \
+             patch.object(kline, "fetch_kline_ex", return_value=(frame, "stock", "daily_chart")), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history") as upstream:
+            response = self.segment_request("1w", "1d", "2026-10-04", "2026-10-11")
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["segment_window"], {"first": "2026-09-28", "last": "2026-10-09"})
+        self.assertFalse(response.get_json()["has_more"])
+        upstream.assert_not_called()
+
+    def test_segment_week_with_truncated_daily_cache_fetches_missing_sessions(self):
+        dates = pd.bdate_range("2026-11-09", "2026-11-30")
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        partial = frame.loc[:"2026-11-23"]
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2)), \
+             patch.object(kline, "fetch_kline_ex", return_value=(partial, "ETF", "daily_chart")), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history", side_effect=[partial, frame]) as upstream:
+            args = ("1w", "1d", "2026-11-20", "2026-11-27", "510300.SH")
+            self.assertEqual(self.segment_request(*args).status_code, 404)
+            response = self.segment_request(*args)
+        self.assertGreater(upstream.call_count, 0)
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["segment_window"], {"first": "2026-11-16", "last": "2026-11-27"})
+        self.assertEqual(response.get_json()["meta"]["deferred"], ["premium"])
+
+    def test_segment_minute_paging_and_retention_boundary(self):
+        now = datetime(2026, 12, 2, 16)
+        index = pd.DatetimeIndex([
+            day + pd.Timedelta(hours=h, minutes=m)
+            for day in pd.bdate_range("2025-12-01", "2026-12-02")
+            for h, minutes in ((9, [35, 40, 45, 50, 55]), (10, range(0, 60, 5)), (11, range(0, 31, 5)),
+                               (13, range(5, 60, 5)), (14, range(0, 60, 5)), (15, [0]))
+            for m in minutes
+        ])
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=index)
+
+        def provider(symbol, period, count, adjust, end_time, *, minute_symbol):
+            self.assertEqual((symbol, period, count, adjust, minute_symbol), ("600002.SH", "5m", 5000, "forward", True))
+            local_end = pd.Timestamp(end_time, unit="ms", tz="Asia/Shanghai").tz_localize(None)
+            return frame.loc[:local_end].tail(count)
+
+        with patch.object(kline.market_hours, "now", return_value=now), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history", side_effect=provider) as upstream:
+            too_old = self.segment_request("30m", "5m", "2025-12-01 10:00", "2026-12-02 13:30")
+            self.assertEqual(too_old.status_code, 422)
+            self.assertIn("365", too_old.get_json()["error"])
+            upstream.assert_not_called()
+            response = self.segment_request("30m", "5m", "2025-12-02 10:00", "2026-12-02 13:30")
+        self.assertEqual(response.status_code, 200, response.get_json().get("error"))
+        self.assertEqual(response.get_json()["segment_window"],
+                         {"first": "2025-12-02 09:35", "last": "2026-12-02 13:30"})
+        self.assertGreater(upstream.call_count, 1)
+        dates = [row[0] for row in response.get_json()["rows"]]
+        self.assertGreater(len(dates), 5000)
+        self.assertEqual(dates, sorted(set(dates)))
+        self.assertEqual(dates[dates.index("2026-12-02 11:30") + 1], "2026-12-02 13:05")
+
+    def test_segment_daily_to_minute_requires_both_days_and_reports_rate_limit(self):
+        dates = pd.to_datetime([f"{day} {hhmm}" for day in ("2026-10-08", "2026-10-09")
+                                for hhmm in ("10:00", "10:30", "11:00", "11:30", "13:30", "14:00", "14:30", "15:00")])
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        missing_edges = frame.iloc[3:-3]
+        missing_inside_day = frame.drop(pd.Timestamp("2026-10-09 11:00"))
+        busy = kline.kline_source.SourceBusy()
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2)), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history", side_effect=[
+                 frame, None, missing_edges, None, missing_inside_day, None, busy,
+             ]):
+            args = ("1d", "30m", "2026-10-08", "2026-10-09")
+            response = self.segment_request(*args)
+            self.assertEqual(response.status_code, 200, response.get_json())
+            self.assertEqual(response.get_json()["segment_window"],
+                             {"first": "2026-10-08 10:00", "last": "2026-10-09 15:00"})
+            self.assertEqual(self.segment_request(*args).status_code, 404)
+            self.assertEqual(self.segment_request(*args).status_code, 404)
+            self.assertEqual(self.segment_request(*args).status_code, 429)
+
+    def test_segment_minute_requires_all_sub_bars_in_both_endpoint_bars(self):
+        dates = pd.date_range("2026-10-08 09:35", "2026-10-08 10:30", freq="5min")
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2)), \
+             patch.object(kline, "fetch_af_history", side_effect=[frame.iloc[1:], None, frame.drop(dates[-2]), None]):
+            args = ("30m", "5m", "2026-10-08 10:00", "2026-10-08 10:30")
+            self.assertEqual(self.segment_request(*args).status_code, 404)
+            self.assertEqual(self.segment_request(*args).status_code, 404)
+
+    def test_segment_daily_to_minute_uses_us_early_close(self):
+        dates = pd.date_range("2026-11-27 10:00", "2026-11-27 13:00", freq="30min")
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        args = ("1d", "30m", "2026-11-27", "2026-11-27", "AAPL")
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 11, 28, 1)), \
+             patch.object(kline, "fetch_af_history") as upstream:
+            self.assertEqual(self.segment_request(*args).status_code, 422)
+            upstream.assert_not_called()
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2)), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history", side_effect=[frame, None]):
+            response = self.segment_request(*args)
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["segment_window"],
+                         {"first": "2026-11-27 10:00", "last": "2026-11-27 13:00"})
+
+    def test_segment_etf_premium_uses_its_own_dated_unadjusted_prices(self):
+        query = {"symbol": "510300.SH", "period": "1d", "count": 2, "from": "2020-01-02", "to": "2020-01-03"}
+        dates = pd.to_datetime(["2020-01-02", "2020-01-03"])
+        raw = pd.DataFrame({"close": [2.5, 2.0]}, index=dates)
+        nav = pd.DataFrame({"nav": [2., 2.]}, index=dates)
+        window = (date(2020, 1, 2), date(2020, 1, 3))
+        with self.app.test_request_context("/api/kline/deferred", query_string=query), \
+             patch.object(kline.premium, "get", return_value={"ready": False}) as get:
+            self.assertEqual(kline.kline_deferred().status_code, 200)
+        get.assert_called_once_with("510300.SH", "1d", 2, window=window)
+        with patch.object(market, "fetch_af_history", return_value=raw) as history, \
+             patch.object(market, "_fetch_etf_nav", return_value=nav), \
+             patch.object(market, "_fetch_af_kline") as latest:
+            data = kline.premium.compute_premium("510300.SH", "1d", 2, window=window)
+        self.assertEqual(data["dates"], ["2020-01-02", "2020-01-03"])
+        self.assertEqual(data["values"], [25., 0.])
+        self.assertEqual(history.call_args.args[:4], ("510300.SH", "1d", 2, "none"))
+        end_ms = history.call_args.args[4]
+        self.assertEqual(pd.Timestamp(end_ms, unit="ms", tz="Asia/Shanghai").date(), window[1])
+        latest.assert_not_called()
+
+    def test_segment_minute_source_uses_shared_symbol_budget(self):
+        sdk = Mock()
+        sdk.klines.get.return_value = pd.DataFrame({
+            "trade_time": ["2026-10-08 09:35"], "open": [10.], "high": [12.], "low": [9.], "close": [11.],
+        })
+        with patch.object(market, "get_af", return_value=sdk), \
+             patch.object(market.af_limits, "shared_endpoint_budget") as budget:
+            budget.return_value.try_acquire.return_value = True
+            history = market.fetch_af_history("600002.SH", "5m", 5000, "forward", 1234, minute_symbol=True)
+            budget.assert_called_once_with("kline_minute_symbol")
+            budget.return_value.try_acquire.return_value = False
+            with self.assertRaises(kline.kline_source.SourceBusy):
+                market.fetch_af_history("600002.SH", "5m", 5000, "forward", 1234, minute_symbol=True)
+        self.assertEqual(market.af_limits.bucket_rate("kline_minute_symbol"), 54)
+        self.assertEqual(len(history), 1)
+        sdk.klines.get.assert_called_once_with("600002.SH", period="5m", count=5000, adjust="forward",
+                                               end_time=1234, to_dataframe=True)
+        sdk.klines.batch.assert_not_called()
 
     def test_midday_snapshot_repairs_daily_and_aggregate_charts(self):
         day, symbol = "2026-12-02", "600900.SH"

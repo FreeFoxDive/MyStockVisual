@@ -1260,16 +1260,17 @@ def _take_af_daily_kline_token(symbol):
         raise kline_source.SourceBusy("日K共享额度暂不可用")
 
 
-def _fetch_af_kline_frame(symbol, period, count, adjust, *, end_time=None):
+def _fetch_af_kline_frame(symbol, period, count, adjust, *, end_time=None, minute_symbol=False):
     market = _symbol_market(symbol)
     params = {"period": period, "count": count, "adjust": _af_adjust(adjust),
               "to_dataframe": True}
     if end_time is not None:
         params["end_time"] = end_time
     _take_af_market_kline_token(market)
-    if market in ("hk", "us") and period not in MINUTE_PERIODS:
-        # 港美股日/周/月 K 只支持按标的查询，美股 API 要求交易所后缀。
-        budget = af_limits.shared_endpoint_budget("kline_daily_symbol")
+    if minute_symbol or (market in ("hk", "us") and period not in MINUTE_PERIODS):
+        # 定向分钟历史和港美股日/周/月 K 走按标的接口，美股 API 要求交易所后缀。
+        endpoint = "kline_minute_symbol" if minute_symbol else "kline_daily_symbol"
+        budget = af_limits.shared_endpoint_budget(endpoint)
         if not budget.try_acquire(lock_wait_s=FOREGROUND_LOCK_WAIT_S):
             raise kline_source.SourceBusy("按标的 K 线共享额度暂不可用")
         af_symbol = f"{symbol}.US" if market == "us" and not symbol.endswith(".US") else symbol
@@ -1282,9 +1283,10 @@ def _fetch_af_kline_frame(symbol, period, count, adjust, *, end_time=None):
     return frames.get(symbol) if frames is not None else None
 
 
-def fetch_af_history(symbol, period, count, adjust, end_time):
+def fetch_af_history(symbol, period, count, adjust, end_time, *, minute_symbol=False):
     """按历史游标取已结束的 K 线，保留明确的空响应和不足五根的末页。"""
-    frame = _fetch_af_kline_frame(symbol, period, count, adjust, end_time=end_time)
+    frame = _fetch_af_kline_frame(symbol, period, count, adjust, end_time=end_time,
+                                  minute_symbol=minute_symbol)
     if frame is None or frame.empty:
         return frame
     out = _normalize(frame, prefer_time=period in MINUTE_PERIODS, min_bars=1)

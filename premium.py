@@ -12,10 +12,12 @@ stale-while-revalidate (同 `market._load_pledge` 的写法):
 """
 from __future__ import annotations
 
+from datetime import datetime, time as clock_time, timedelta
 import logging
 import os
 import threading
 import time
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -70,14 +72,39 @@ def _asof(series, targets):
     return s.reindex(targets, method="ffill")
 
 
-def compute_premium(symbol, period, count, df=None):
+def _historical_daily_prices(symbol, count, window):
+    """按视窗右端回取未复权日线，和最新行情使用独立缓存。"""
+    first, last = window
+    zone = ZoneInfo("Asia/Shanghai")
+    cursor = datetime.combine(last + timedelta(days=1), clock_time.min, zone) - timedelta(milliseconds=1)
+    pages = []
+    for _ in range(16):
+        frame = market.fetch_af_history(symbol, "1d", count, "none", int(cursor.timestamp() * 1000))
+        if frame is None or frame.empty:
+            break
+        frame = frame.loc[frame.index <= cursor.replace(tzinfo=None)]
+        if frame.empty:
+            break
+        pages.append(frame)
+        earliest = frame.index[0]
+        if earliest.date() <= first:
+            break
+        cursor = earliest.to_pydatetime().replace(tzinfo=zone) - timedelta(milliseconds=1)
+    if pages:
+        return pd.concat(reversed(pages)).loc[first.isoformat():last.isoformat()]
+    return None
+
+
+def compute_premium(symbol, period, count, df=None, *, window=None):
     """算 ETF 溢价序列, 返回 {dates, values, params}; 无数据返回 None。
 
     df 为图表同口径的复权 df (由调用方传入以保证日期对齐); 缺省时自行取数。
     """
     if not market._is_etf(symbol):
         return None
-    if df is None:
+    if window is not None:
+        raw_df = df = _historical_daily_prices(symbol, count, window)
+    elif df is None:
         df, _name, _src = market.fetch_kline_ex(symbol, period, count)
     if df is None or len(df) == 0:
         return None
@@ -88,13 +115,14 @@ def compute_premium(symbol, period, count, df=None):
 
     # 溢价必须用未复权 close 对齐单位净值 (前复权历史价与 NAV 不可比)
     raw_close = None
-    try:
-        raw_df = market._fetch_af_kline(symbol, "1d", count, adjust="none")
-    except market.kline_source.SourceBusy:
-        raw_df = None
-    except Exception as e:
-        log.warning(f"ETF 溢价用未复权日K失败 {symbol}: {e}")
-        raw_df = None
+    if window is None:
+        try:
+            raw_df = market._fetch_af_kline(symbol, "1d", count, adjust="none")
+        except market.kline_source.SourceBusy:
+            raw_df = None
+        except Exception as e:
+            log.warning(f"ETF 溢价用未复权日K失败 {symbol}: {e}")
+            raw_df = None
     if raw_df is not None and len(raw_df) > 0:
         raw_close = raw_df["close"].copy()
         raw_close.index = pd.to_datetime(raw_close.index).normalize()
@@ -126,7 +154,7 @@ def _fresh(ent):
                 and ent[1].get("generated_phase", phase) == phase)
 
 
-def _schedule(key, symbol, period, count, df):
+def _schedule(key, symbol, period, count, df, *, window=None):
     """单飞后台计算: 已有结果未过期或已在跑则不重复发起。"""
     with _lock:
         if key in _inflight:
@@ -147,7 +175,8 @@ def _schedule(key, symbol, period, count, df):
 
     def _worker():
         try:
-            payload = compute_premium(symbol, period, count, df=df)
+            options = {"window": window} if window is not None else {}
+            payload = compute_premium(symbol, period, count, df=df, **options)
             with _lock:
                 if time.monotonic() - started >= PREMIUM_TIMEOUT_SEC:
                     _fail_at[key] = time.monotonic()
@@ -191,16 +220,18 @@ def request(symbol, period, count, df=None):
     _schedule(_key(symbol, period, count), symbol, period, count, df)
 
 
-def get(symbol, period, count):
+def get(symbol, period, count, *, window=None):
     """取溢价: {ready: bool, dates, values, params}。
 
     未就绪时 ready=False (调用方据此退避重试), 并顺带发起一次后台计算
     (服务重启后无 request 预热也能自愈)。
     """
     key = _key(symbol, period, count)
+    if window is not None:
+        key = (key, window)
     if not market._is_etf(symbol) or period not in ("1d", "1w", "1M"):
         return {"ready": False, "status": "no_data", "retry_after_sec": None}
-    _schedule(key, symbol, period, count, None)
+    _schedule(key, symbol, period, count, None, window=window)
     with _lock:
         ent = _cache.get(key)
         fresh = _fresh(ent)
