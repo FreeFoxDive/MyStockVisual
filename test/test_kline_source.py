@@ -581,6 +581,25 @@ class TestMinuteStalenessGuard(KlineSourceTestBase):
         self.assertTrue(result.index.is_unique)
         self.assertEqual(result["volume"].iloc[-1], 123.0)
 
+    def test_normalize_repairs_ohlc_float_noise_but_rejects_real_inversions(self):
+        times = pd.date_range("2026-12-02 09:32", periods=5, freq="min")
+        df = pd.DataFrame([
+            (42.34, 42.46, 42.34000000000001, 42.389999999999986, 5517, 23350000),
+            (42.510000000000005, 42.509999999999984, 42.46000000000003, 42.49999999999998, 1008, 4280000),
+            (42.51, 42.50, 42.46, 42.49, 200, 850000),
+            (42.34, 42.46, 42.35, 42.39, 300, 1270000),
+            (42.34, float("inf"), 42.34, 42.39, 400, 1690000),
+        ], index=times, columns=["open", "high", "low", "close", "volume", "amount"])
+
+        result = market._normalize(df, prefer_time=True, min_bars=1)
+
+        self.assertIsNotNone(result)
+        self.assertEqual(list(result.index), list(times[:2]))
+        self.assertEqual(result.loc[times[0], "low"], df.loc[times[0], "open"])
+        self.assertEqual(result.loc[times[1], "high"], df.loc[times[1], "open"])
+        unchanged = ["open", "close", "volume", "amount"]
+        pd.testing.assert_frame_equal(result[unchanged], df.loc[times[:2], unchanged])
+
     def test_stale_minute_data_rejected(self):
         stale_end = (market.market_hours.now() - pd.Timedelta(days=40)).strftime("%Y-%m-%d %H:%M")
         # 必须 mock 兜底源: 否则过旧的 alphafeed 被拒后链路会真实访问 akshare,

@@ -2105,9 +2105,15 @@ def _normalize(df, prefer_time=False, *, preserve_ohlc=False, min_bars=5):
         else:
             df[c] = np.nan if c in prices else 0.0
     if not preserve_ohlc:
-        valid = (np.isfinite(df[prices]).all(axis=1)
-                 & (df["high"] >= df[["open", "close", "low"]].max(axis=1))
-                 & (df["low"] <= df[["open", "close"]].min(axis=1)))
+        # AlphaFeed 的同价字段可能有浮点尾差，仅在相对误差足够小时修正最高价和最低价。
+        ohlc = df[prices]
+        high = ohlc.max(axis=1)
+        low = ohlc.min(axis=1)
+        valid = (np.isfinite(ohlc).all(axis=1)
+                 & np.isclose(df["high"], high, rtol=1e-12, atol=0.0)
+                 & np.isclose(df["low"], low, rtol=1e-12, atol=0.0))
+        df["high"] = high
+        df["low"] = low
         df = df.loc[valid]
     df = df.loc[~df.index.duplicated(keep="last")]
     return df if len(df) >= min_bars else None
