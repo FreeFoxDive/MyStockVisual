@@ -1895,7 +1895,7 @@ function renderHoldChart() {
       labelLine: holdPieSectorLabelLine(),
       data: rows.map((r, i) => holdPieDataItem(r, i)),
     }],
-  });
+  }, { replaceMerge: ['title', 'graphic'] }); // 清除空态标题和旧的中心文字
   state.holdChart.off('click');
   state.holdChart.on('click', p => {
     const r = p && p.data && p.data.symbol ? p.data : (rows[p.dataIndex]);

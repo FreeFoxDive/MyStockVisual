@@ -137,6 +137,89 @@ const refreshQuotes = () => rendered.push(['quotes']);
 """
         self.assertEqual(run_node(script), "ok")
 
+    def test_hold_chart_after_first_trade_and_return_to_empty(self):
+        echarts = _VISUAL_DIR / "static" / "vendor" / "echarts-5.5.0.min.js"
+        functions = (
+            "refreshTradePage", "showStats", "chartTheme", "neutralColor", "textColor",
+            "upColor", "downColor", "fmtAmount", "escHtml", "pieColors",
+            "modelColors", "modelColorIndex", "modelColor", "uniqueModelIds",
+            "modelShortName", "modelTagsForIds", "renderModelTagsHtml",
+            "buildOpenPositionRows", "buildOpenHoldRows", "holdEmptyChart",
+            "holdPieSectorLabel", "holdPieSectorLabelLine", "holdPieDataItem",
+            "renderHoldLegend", "holdCenterGraphic", "renderHoldChart",
+        )
+        script = "\n".join([
+            "const echarts = require(process.argv[1]); {",
+            *(_extract_fn(self.trades, name) for name in functions),
+            r"""
+const assert = require('node:assert/strict');
+const chart = echarts.init(null, null, { renderer: 'svg', ssr: true, width: 500, height: 400 });
+const state = { holdChart: chart, quotes: {}, models: [] };
+const legend = { style: {}, innerHTML: '', querySelectorAll: () => [] };
+const banner = { hidden: true, firstChild: { textContent: '' } };
+const nodes = { 'hold-pie-legend': legend, 'trade-refresh-error': banner };
+const document = { getElementById: id => nodes[id] };
+const getComputedStyle = () => ({ getPropertyValue: () => '' });
+const renderStatCards = () => {}, renderPnlChart = () => {};
+const renderSymbolChart = () => {}, renderModelChart = () => {}, renderHoldModelTable = () => {};
+const showTrades = () => {}, refreshQuotes = () => {};
+const statQuery = () => '', listQuery = () => '';
+const symbol = '600000.SH';
+let positions = [];
+const api = async path => path === '/api/trades/stats' ? { open_positions: positions } : { trades: [] };
+
+function assertEmpty() {
+  assert.match(chart.renderToSVGString(), /暂无持仓/);
+  assert.equal(chart.getOption().series.length, 0);
+  assert.equal(legend.innerHTML, '');
+  assert.equal(legend.style.display, 'none');
+}
+
+function assertPosition(value) {
+  assert.equal(state.holdChart, chart);
+  const svg = chart.renderToSVGString();
+  assert.doesNotMatch(svg, /暂无持仓/);
+  const [pie] = chart.getOption().series;
+  assert.equal(pie.type, 'pie');
+  assert.deepEqual(pie.data.map(row => [row.symbol, row.value]), [[symbol, value]]);
+  assert.equal(legend.style.display, '');
+  assert.match(legend.innerHTML, /浦发银行/);
+  return svg;
+}
+
+(async () => {
+  await refreshTradePage();
+  assertEmpty();
+
+  positions = [{ symbol, name: '浦发银行', entry_price: 10, quantity: 10 }];
+  await refreshTradePage(true);
+  assert.match(assertPosition(100), /现价未取到/);
+  assert.equal(banner.hidden, true);
+
+  state.quotes[symbol] = { last_price: 13 };
+  renderHoldChart();
+  const quoted = assertPosition(130);
+  assert.match(quoted, /1 笔/);
+  assert.match(quoted, /\+30\.00%/);
+  assert.doesNotMatch(quoted, /现价未取到/);
+
+  delete state.quotes[symbol];
+  renderHoldChart();
+  const unquoted = assertPosition(100);
+  assert.match(unquoted, /现价未取到/);
+  assert.doesNotMatch(unquoted, /1 笔/);
+
+  positions = [];
+  await refreshTradePage(true);
+  assertEmpty();
+})().then(() => console.log('ok'))
+  .catch(error => { console.error(error); process.exitCode = 1; })
+  .finally(() => chart.dispose());
+}
+""",
+        ])
+        self.assertEqual(run_node(script, str(echarts)), "ok")
+
     def test_snapshot_fallback_behavior(self):
         script = """
 const results = {};

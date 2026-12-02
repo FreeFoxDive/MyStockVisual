@@ -410,7 +410,7 @@ class CnDrawerSymbolSwitchTest(unittest.TestCase):
         self.assertIn("cn-drawer", fn)
         self.assertIn("'block'", fn, "仅在抽屉可见时重载")
         self.assertIn("showCnTab(_cnTab)", fn, "重载当前 tab")
-        self.assertIn("alert-symbol", fn, "预警弹窗标的标签同步")
+        self.assertIn("refreshAlertsModal()", fn, "重载已打开的预警弹窗")
 
 
 @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
@@ -424,24 +424,22 @@ class CnDrawerSymbolRefreshBehaviorTest(unittest.TestCase):
             + fn + "\n"
             + """
 const c = JSON.parse(process.argv[1]);
-let reloaded = 0, lastTab = null;
+let reloaded = 0, lastTab = null, alertsReloaded = 0;
 globalThis.showCnTab = (t) => { reloaded++; lastTab = t; };
-globalThis.STATE = { symbol: c.symbol };
+globalThis.refreshAlertsModal = () => { alertsReloaded++; };
 const els = {
   "cn-drawer": { style: { display: c.drawer } },
   "alerts-modal": { style: { display: c.modal } },
-  "alert-symbol": { textContent: "OLD.SZ" },
 };
 globalThis.document = { getElementById: (id) => els[id] || null };
 refreshSymbolPanels();
-process.stdout.write(JSON.stringify({
-  reloaded, lastTab, label: els["alert-symbol"].textContent }));
+process.stdout.write(JSON.stringify({ reloaded, lastTab, alertsReloaded }));
 """
         )
 
-    def _run(self, drawer, modal="none", symbol="BBB.SZ"):
+    def _run(self, drawer, modal="none"):
         proc = subprocess.run(["node", "-e", self.script,
-                               json.dumps({"drawer": drawer, "modal": modal, "symbol": symbol})],
+                               json.dumps({"drawer": drawer, "modal": modal})],
                               capture_output=True, check=True)
         return json.loads(proc.stdout.decode("utf-8"))
 
@@ -454,13 +452,213 @@ process.stdout.write(JSON.stringify({
         out = self._run("none")
         self.assertEqual(out["reloaded"], 0, "抽屉关闭 → 不发起请求")
 
-    def test_open_alerts_modal_updates_symbol_label(self):
-        out = self._run("none", modal="block", symbol="000001.SZ")
-        self.assertEqual(out["label"], "000001.SZ")
+    def test_open_alerts_modal_reloads(self):
+        self.assertEqual(self._run("none", modal="block")["alertsReloaded"], 1)
 
-    def test_closed_alerts_modal_keeps_label(self):
-        out = self._run("none", modal="none", symbol="000001.SZ")
-        self.assertEqual(out["label"], "OLD.SZ", "弹窗未打开不写标签")
+    def test_closed_alerts_modal_does_not_reload(self):
+        self.assertEqual(self._run("none")["alertsReloaded"], 0)
+
+
+@unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端行为测试")
+class AlertsModalBehaviorTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        src = INDEX_HTML.read_text(encoding="utf-8")
+        start = src.index("function refreshSymbolPanels()")
+        end = src.index("/** 指标参数编辑弹窗", start)
+        cls.script = "\n".join([
+            _extract_fn(src, "normalizeChartSymbol"),
+            src[start:end],
+            r"""
+const assert = require('node:assert/strict');
+const STATE = { symbol: '000001.SH', klineData: { name: '指数' } };
+const ADJUST_LABELS = { forward: '前复权' };
+const escHtml = String, showToast = () => {};
+const fields = {};
+const document = {
+  getElementById(id) {
+    return fields[id] ??= {
+      style: { display: 'none' }, innerHTML: '', value: '',
+      set textContent(text) { this.innerHTML = text; },
+      get textContent() { return this.innerHTML; },
+    };
+  },
+};
+const label = document.getElementById('alert-symbol');
+const prices = document.getElementById('alerts-list');
+const trendlines = document.getElementById('tl-list');
+const modal = document.getElementById('alerts-modal');
+const pending = [], writes = [];
+const { VisualApi } = require(process.argv[1]);
+globalThis.fetch = path => new Promise((resolve, reject) => pending.push({
+  path,
+  resolve(data, status = 200) {
+    resolve({ ok: status >= 200 && status < 300, status, json: async () => data });
+  },
+  reject,
+}));
+function api(path, options) {
+  writes.push({ path, ...options });
+  return Promise.resolve({ ok: true });
+}
+const flushRequests = () => new Promise(resolve => setImmediate(resolve));
+const price = (symbol, name) => ({ symbol, name, rule: [] });
+const trend = (symbol, name, period) => ({ symbol, name, period, line_type: 'trend' });
+function finishLists(requests, alerts, monitors) {
+  assert.deepEqual(requests.map(r => r.path), ['/api/alerts', '/api/trendline-monitors']);
+  requests[0].resolve({ alerts });
+  requests[1].resolve({ monitors });
+}
+""",
+        ])
+
+    def _run(self, scenario):
+        script = self.script + "\n(async () => {\n" + scenario + """
+})().then(() => console.log('ok')).catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        api_js = _VISUAL_DIR / "static" / "js" / "api.js"
+        proc = subprocess.run(["node", "-e", script, str(api_js)], capture_output=True, text=True,
+                              encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "ok")
+
+    def test_lists_follow_symbol_and_discard_late_responses(self):
+        self._run(r"""
+const sh = '000001.SH', sz = '000001.SZ';
+const alerts = [price(sh, '指数预警'), price(sz, '深市预警')];
+const monitors = [trend(sh, '指数周线', '1w'), trend(sh, '指数月线', '1M'),
+                  trend(sz, '深市日线', '1d')];
+const opened = openAlertsModal();
+finishLists(pending.splice(0), alerts, monitors);
+await opened;
+assert.equal(label.textContent, sh);
+assert.match(prices.innerHTML, /指数预警/);
+assert.doesNotMatch(prices.innerHTML, /深市预警/);
+assert.match(trendlines.innerHTML, /指数周线.*1w/s);
+assert.match(trendlines.innerHTML, /指数月线.*1M/s);
+assert.doesNotMatch(trendlines.innerHTML, /深市日线/);
+
+STATE.symbol = sz;
+refreshSymbolPanels();
+const lateSwitch = pending.splice(0);
+assert.equal(label.textContent, sz);
+assert.equal(prices.innerHTML, '');
+assert.equal(trendlines.innerHTML, '');
+STATE.symbol = '600000.SH';
+refreshSymbolPanels();
+finishLists(pending.splice(0), alerts, monitors);
+await flushRequests();
+finishLists(lateSwitch, alerts, monitors);
+await flushRequests();
+assert.match(prices.innerHTML, /暂无预警/);
+assert.match(trendlines.innerHTML, /暂无/);
+
+STATE.symbol = sh;
+const closed = openAlertsModal();
+closeAlertsModal();
+finishLists(pending.splice(0), alerts, monitors);
+await closed;
+assert.equal(modal.style.display, 'none');
+assert.equal(prices.innerHTML, '');
+assert.equal(trendlines.innerHTML, '');
+
+const outdated = openAlertsModal();
+const lateReopen = pending.splice(0);
+closeAlertsModal();
+const reopened = openAlertsModal();
+finishLists(pending.splice(0), [price(sh, '新预警')], [trend(sh, '新趋势线', '1d')]);
+await reopened;
+finishLists(lateReopen, alerts, monitors);
+await outdated;
+assert.match(prices.innerHTML, /新预警/);
+assert.doesNotMatch(prices.innerHTML, /指数预警/);
+assert.match(trendlines.innerHTML, /新趋势线/);
+assert.doesNotMatch(trendlines.innerHTML, /指数周线/);
+""")
+
+    def test_lists_match_complete_us_share_class(self):
+        self._run(r"""
+const symbols = ['BRK', 'BRK.A', 'BRK.B'];
+const alerts = symbols.map(symbol => price(symbol, '预警 ' + symbol));
+const monitors = symbols.map(symbol => trend(symbol, '趋势线 ' + symbol, '1d'));
+for (const [input, symbol] of [['BRK.B.US', 'BRK.B'], ['BRK.A', 'BRK.A'], ['BRK', 'BRK']]) {
+  STATE.symbol = normalizeChartSymbol(input);
+  assert.equal(STATE.symbol, symbol);
+  assert.equal(normalizeChartSymbol(STATE.symbol), symbol);
+  const opened = openAlertsModal();
+  finishLists(pending.splice(0), alerts, monitors);
+  await opened;
+  assert.ok(prices.innerHTML.includes('预警 ' + symbol + '</span>'));
+  assert.ok(trendlines.innerHTML.includes('趋势线 ' + symbol + '</span>'));
+  for (const other of symbols.filter(code => code !== symbol)) {
+    assert.ok(!prices.innerHTML.includes('预警 ' + other + '</span>'));
+    assert.ok(!trendlines.innerHTML.includes('趋势线 ' + other + '</span>'));
+  }
+}
+""")
+
+    def test_list_failures_are_independent_and_discarded_when_stale(self):
+        self._run(r"""
+const opened = openAlertsModal();
+const [priceRequest, trendRequest] = pending.splice(0);
+priceRequest.resolve({ error: 'HTTP 503' }, 503);
+trendRequest.resolve({ monitors: [trend(STATE.symbol, '指数趋势线', '1d')] });
+await opened;
+assert.match(prices.innerHTML, /加载失败/);
+assert.doesNotMatch(prices.innerHTML, /暂无预警/);
+assert.match(trendlines.innerHTML, /指数趋势线/);
+
+const outdated = openAlertsModal();
+const [latePrice, lateTrend] = pending.splice(0);
+STATE.symbol = '600000.SH';
+refreshSymbolPanels();
+const alerts = [price(STATE.symbol, '新标的预警')];
+const monitors = [trend(STATE.symbol, '新标的趋势线', '1w')];
+finishLists(pending.splice(0), alerts, monitors);
+await flushRequests();
+latePrice.resolve({ error: 'HTTP 503' }, 503);
+lateTrend.reject(new Error('offline'));
+await outdated;
+assert.match(prices.innerHTML, /新标的预警/);
+assert.match(trendlines.innerHTML, /新标的趋势线/);
+
+const reopened = openAlertsModal();
+const [availablePrice, failedTrend] = pending.splice(0);
+availablePrice.resolve({ alerts });
+failedTrend.reject(new Error('offline'));
+await reopened;
+assert.match(prices.innerHTML, /新标的预警/);
+assert.match(trendlines.innerHTML, /加载失败/);
+assert.doesNotMatch(trendlines.innerHTML, /暂无/);
+""")
+
+    def test_price_alert_mutations_reload_filtered_list(self):
+        self._run(r"""
+const opened = openAlertsModal();
+finishLists(pending.splice(0), [], []);
+await opened;
+document.getElementById('alert-value').value = '10';
+const alert = { ...price(STATE.symbol, '当前预警'), id: 1 };
+const other = price('000001.SZ', '深市预警');
+for (const [method, path, action, alerts] of [
+  ['POST', '/api/alerts', () => addAlert(), [{ ...alert, enabled: true }, other]],
+  ['PUT', '/api/alerts/1', () => toggleAlert(1, false), [{ ...alert, enabled: false }, other]],
+  ['DELETE', '/api/alerts/1', () => delAlert(1), [other]],
+]) {
+  await action();
+  const write = writes.shift();
+  assert.equal(write.method, method);
+  assert.equal(write.path, path);
+  if (method === 'POST') assert.equal(JSON.parse(write.body).symbol, STATE.symbol);
+  assert.deepEqual(pending.map(r => r.path), ['/api/alerts']);
+  pending.shift().resolve({ alerts });
+  await flushRequests();
+  assert.doesNotMatch(prices.innerHTML, /深市预警/);
+  assert.equal(prices.innerHTML.includes('当前预警'), method !== 'DELETE');
+  assert.equal(prices.innerHTML.includes(' checked'), method === 'POST');
+  assert.equal(prices.innerHTML.includes('暂无预警'), method === 'DELETE');
+}
+""")
 
 
 if __name__ == "__main__":

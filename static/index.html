@@ -7534,6 +7534,7 @@ function normalizeChartSymbol(input) {
   if (prefix && (prefix[2] || /^\d+$/.test(prefix[3]))) {
     return prefix[1] === 'US' ? prefix[3] : prefix[3] + '.' + prefix[1];
   }
+  if (/^[A-Z]{1,6}\.[A-Z]$/.test(symbol)) return symbol; // 保留 BRK.B 等美股的股份类别
   const code = symbol.split('.')[0];
   if (/^[A-Z]{1,6}$/.test(code)) return code;
   if (/^\d{5}$/.test(code)) return code + '.HK';
@@ -8442,25 +8443,32 @@ function refreshSymbolPanels() {
   const drawer = document.getElementById('cn-drawer');
   if (drawer && drawer.style.display === 'block') showCnTab(_cnTab); // 重载当前 tab (seq 守卫丢弃旧股响应)
   const modal = document.getElementById('alerts-modal');
-  const symEl = document.getElementById('alert-symbol');
-  if (modal && modal.style.display === 'block' && symEl) symEl.textContent = STATE.symbol;
+  if (modal && modal.style.display === 'block') refreshAlertsModal();
 }
 
 // ── 价格预警管理 ──
 const TL_TYPE_NAMES = { trend: "趋势线", ray: "射线", hline: "水平线" };
 const TL_DIR_LABELS = { down: "跌破", up: "往上突破" };
+const ALERTS_LIST_LOAD_ERROR = '<div role="status" class="dim" style="text-align:center;color:var(--down-text);padding:8px 0">加载失败，请重新打开弹窗重试</div>';
+let _trendlineMonitorsSeq = 0;
+let _priceAlertsSeq = 0;
 
 async function refreshTrendlineMonitors() {
+  const modal = document.getElementById("alerts-modal");
   const box = document.getElementById("tl-list");
-  if (!box) return;
+  const symbol = STATE.symbol;
+  const seq = ++_trendlineMonitorsSeq;
+  const isCurrent = () => modal.style.display === "block" && symbol === STATE.symbol && seq === _trendlineMonitorsSeq;
   try {
-    const data = await api("/api/trendline-monitors");
-    if (!data || !data.monitors) return;
-    if (!data.monitors.length) {
+    const data = await VisualApi.api("/api/trendline-monitors");
+    if (!isCurrent()) return;
+    if (!Array.isArray(data?.monitors)) throw new Error("无效的趋势线监控列表");
+    const monitors = data.monitors.filter(m => m.symbol === symbol);
+    if (!monitors.length) {
       box.innerHTML = '<div class="dim" style="text-align:center;color:var(--text-secondary);padding:8px 0">暂无 — 图表画线后选中趋势线, 点 🔔监控 开启</div>';
       return;
     }
-    box.innerHTML = data.monitors.map(m => `
+    box.innerHTML = monitors.map(m => `
       <div style="display:flex;align-items:center;gap:8px;padding:5px 4px;border-bottom:1px solid var(--border)">
         <div style="flex:1;min-width:0">
           <b>${escHtml(m.symbol)}</b> <span style="color:#e6a23c">🔔${escHtml(m.name || "(未命名)")}</span>
@@ -8468,14 +8476,21 @@ async function refreshTrendlineMonitors() {
         </div>
         <span class="dim" style="font-size:11px">${m.last_fired_at ? m.last_fired_at.replace("T", " ").slice(5, 16) : "未触发"}</span>
       </div>`).join("");
-  } catch (e) { /* ignore */ }
+  } catch {
+    if (isCurrent()) box.innerHTML = ALERTS_LIST_LOAD_ERROR;
+  }
 }
 
-async function openAlertsModal() {
+function refreshAlertsModal() {
+  document.getElementById("alert-symbol").textContent = STATE.symbol;
+  document.getElementById("alerts-list").textContent = "";
+  document.getElementById("tl-list").textContent = "";
+  return Promise.all([refreshAlerts(), refreshTrendlineMonitors()]);
+}
+
+function openAlertsModal() {
   document.getElementById("alerts-modal").style.display = "block";
-  const symEl = document.getElementById("alert-symbol");
-  symEl.textContent = STATE.symbol;
-  await Promise.all([refreshAlerts(), refreshTrendlineMonitors()]);
+  return refreshAlertsModal();
 }
 
 function closeAlertsModal() {
@@ -8488,12 +8503,19 @@ function condText(rule) {
 }
 
 async function refreshAlerts() {
+  const modal = document.getElementById("alerts-modal");
+  if (modal.style.display !== "block") return;
+  const box = document.getElementById("alerts-list");
+  const symbol = STATE.symbol;
+  const seq = ++_priceAlertsSeq;
+  const isCurrent = () => modal.style.display === "block" && symbol === STATE.symbol && seq === _priceAlertsSeq;
   try {
-    const data = await api("/api/alerts");
-    const box = document.getElementById("alerts-list");
-    if (!data || !data.alerts) return;
-    if (!data.alerts.length) { box.innerHTML = '<div class="dim" style="text-align:center;color:var(--text-secondary);padding:10px 0">暂无预警</div>'; return; }
-    box.innerHTML = data.alerts.map(a => `
+    const data = await VisualApi.api("/api/alerts");
+    if (!isCurrent()) return;
+    if (!Array.isArray(data?.alerts)) throw new Error("无效的预警列表");
+    const alerts = data.alerts.filter(a => a.symbol === symbol);
+    if (!alerts.length) { box.innerHTML = '<div class="dim" style="text-align:center;color:var(--text-secondary);padding:10px 0">暂无预警</div>'; return; }
+    box.innerHTML = alerts.map(a => `
       <div style="display:flex;align-items:center;gap:8px;padding:6px 4px;border-bottom:1px solid var(--border);font-size:13px">
         <input type="checkbox" ${a.enabled ? "checked" : ""} onchange="toggleAlert(${a.id}, this.checked)" title="启停">
         <div style="flex:1;min-width:0">
@@ -8503,7 +8525,9 @@ async function refreshAlerts() {
         <span class="dim" style="font-size:11px">${a.last_fired_at ? a.last_fired_at.replace("T", " ").slice(5, 16) : "未触发"}</span>
         <button onclick="delAlert(${a.id})" style="border:none;background:none;color:var(--down-text);cursor:pointer">删除</button>
       </div>`).join("");
-  } catch (e) { /* ignore */ }
+  } catch {
+    if (isCurrent()) box.innerHTML = ALERTS_LIST_LOAD_ERROR;
+  }
 }
 
 async function addAlert() {
