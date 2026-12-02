@@ -101,9 +101,11 @@ class AuthRouteSmokeTest(unittest.TestCase):
 
     def test_protected_html_redirects(self):
         c = self.app.test_client()
-        r = c.get("/trades.html", follow_redirects=False)
-        self.assertEqual(r.status_code, 302)
-        self.assertIn("/login.html", r.headers.get("Location", ""))
+        for page in ("/trades.html", "/screener.html"):
+            with self.subTest(page=page):
+                r = c.get(page, follow_redirects=False)
+                self.assertEqual(r.status_code, 302)
+                self.assertEqual(r.location, f"/login.html?next={page}")
 
     def test_waitress_proxy_and_cookie_policy(self):
         import security

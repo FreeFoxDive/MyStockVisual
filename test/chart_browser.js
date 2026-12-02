@@ -245,8 +245,9 @@ window.addEventListener('load', async () => {
   }
   try {
     if (location.pathname === '/login.html') {
+      if (stage === 'second') return; // The signed-in tab follows the bookmark via the login page's auth check.
       localStorage.setItem('visual_search_history', JSON.stringify([{symbol:'999999.SZ', name:'Legacy'}]));
-      document.querySelector('#login-username').value = 'chart_' + stage;
+      document.querySelector('#login-username').value = 'chart_first';
       document.querySelector('#login-password').value = 'browser-password';
       document.querySelector('button[onclick*="doLogin"]').click();
       return;
@@ -327,10 +328,18 @@ window.addEventListener('load', async () => {
     const other = window.open('about:blank', 'second-account');
     assert(other, 'second tab');
     other.sessionStorage.setItem('browser-stage', 'second');
-    const logout = await other.fetch('/api/auth/logout', {method:'POST',
-      headers:{'X-CSRF-Token':VisualApi.getCookie('csrf_token')}});
-    assert(logout.ok, 'second tab logout');
-    other.location.href = '/screener.html';
+    // Replace the shared session directly so chart requests can keep running during the account switch.
+    const [login, chartSession] = await Promise.all([
+      other.fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': VisualApi.getCookie('csrf_token') },
+        body: JSON.stringify({ username: 'chart_second', password: 'browser-password' }),
+      }),
+      fetch('/api/auth/me'),
+    ]);
+    assert(login.ok, 'second tab login');
+    assert(chartSession.ok, 'chart stays authenticated during account switch');
+    other.location.href = '/login.html?next=/screener.html';
     await waitFor(() => localStorage.getItem('browser-second-ready'), 'second login in other tab');
     await pendingSave();
     assert(document.querySelector('#toast-box').textContent.includes('登录账号已更换'), 'missing account conflict');
