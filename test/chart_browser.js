@@ -359,6 +359,80 @@ window.addEventListener('load', async () => {
       assert(STATE.klineData === data, 'background refresh preserves the centered historical window');
     }
 
+    function pointOnChart(index, verticalFraction) {
+      const P = drawMapper();
+      const dom = STATE.chart.getDom(), box = dom.getBoundingClientRect();
+      const target = STATE.chart.getZr().painter.getViewportRoot();
+      const clientX = box.left + P.x(index);
+      const clientY = box.top + P.grid.top + (P.grid.bottom - P.grid.top) * verticalFraction;
+      dom.setPointerCapture = () => {};
+      try {
+        for (const type of ['pointerdown', 'pointerup']) {
+          target.dispatchEvent(new PointerEvent(type, { clientX, clientY, bubbles: true, button: 0,
+            isPrimary: true, pointerType: 'mouse', pointerId: 1 }));
+        }
+      } finally {
+        delete dom.setPointerCapture;
+      }
+    }
+
+    function zoomToBars(startValue, endValue) {
+      const zoom = chartModel().getComponent('dataZoom', 0);
+      STATE.chart.dispatchAction({ type: 'dataZoom', dataZoomId: zoom.id, startValue, endValue });
+    }
+
+    async function checkSegmentPaging(period) {
+      const data = STATE.klineData;
+      const rectCount = rectangles().length;
+      for (const side of ['before', 'after']) {
+        const bars = data.klines;
+        const previousCount = bars.length;
+        const start = side === 'before' ? 0 : previousCount - 4;
+        const end = start + 3;
+        const expectedDates = [bars[start].date, bars[end].date];
+        const tool = side === 'before' ? { '1d': 'poly', '30m': 'rect', '5m': 'text' }[period] : null;
+        const magnet = STATE.draw.magnet;
+        if (tool) {
+          STATE.draw.magnet = false;
+          setDrawTool(tool);
+          pointOnChart(1, 0.42);
+          assert(tool === 'text' ? document.getElementById('draw-text-input').style.display === 'block'
+            : Math.round(STATE.draw.draft?.pts[0].idx) === 1, period + ' starts draft before paging');
+        }
+        zoomToBars(start, end);
+        await waitFor(() => data.klines.length === previousCount + 1, period + ' loaded ' + side + ' page');
+        const { startValue, endValue } = chartModel().getComponent('dataZoom', 0).option;
+        assert([data.klines[startValue].date, data.klines[endValue].date].join() === expectedDates.join(),
+          period + ' keeps visible dates after ' + side + ' page');
+        assert(data.segment_more[side] === false
+          && new Set(data.klines.map(bar => bar.date)).size === data.klines.length, 'page ends without duplicates');
+        if (tool) {
+          const expected = [bars[1].date];
+          if (tool === 'text') {
+            const field = document.getElementById('draw-text-field');
+            field.value = '补页前落点';
+            field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+          } else {
+            pointOnChart(endValue, 0.68);
+            if (tool === 'poly') {
+              assert(STATE.draw.draft?.pts.length === 2, 'polyline has both points after prepending history');
+              key('Enter');
+            }
+            expected.push(bars[end].date);
+          }
+          const drawing = STATE.draw.drawings.at(-1);
+          assert(drawing.type === tool && pointDates(drawing.points) === expected.join(),
+            period + ' keeps drawing dates when prepending history: expected ' + expected.join()
+              + ', got ' + drawing.type + ' ' + pointDates(drawing.points));
+          key('z', document, { ctrlKey: true });
+          setDrawTool('select');
+          STATE.draw.magnet = magnet;
+        }
+      }
+      assert(rectangles().length === rectCount, 'paging does not add more rectangles');
+      switchPeriod(period);
+    }
+
     await changePeriod('1w');
     toggleDrawMode();
     selectSegment('mouse');
@@ -402,16 +476,40 @@ window.addEventListener('load', async () => {
     const initialZoom = [zoom().startValue, zoom().endValue].join();
     switchPeriod('1d');
     assert([zoom().startValue, zoom().endValue].join() === initialZoom, 'reset keeps the historical boundary and centered window');
+    await checkSegmentPaging('1d');
+    assert(Drawings.geom(later, drawMapper(), drawCtx()), 'dated drawing appears once its candle is loaded');
     selectSegment('mouse');
     clickDrill('2028-12-02');
     assert(STATE.period === '1d' && document.getElementById('toast-box').textContent.includes('最近 365 天'), 'old minute range rejected');
     clickDrill();
     await checkDestination('30m');
     assert(rectangles().length === 1 && rectangles()[0].style.color === '#67c23a', 'fall creates green rectangle');
+    await checkSegmentPaging('30m');
     selectSegment('mouse');
     clickDrill();
     await checkDestination('5m');
     assert(rectangles().length === 1 && rectangles()[0].id === 'existing-normal', 'existing normal rectangle is preserved');
+    const realNow = Date.now;
+    const interval = 5 * 60000;
+    const clock = Math.floor(realNow() / interval) * interval + 1000;
+    Date.now = () => clock;
+    try {
+      await checkSegmentPaging('5m');
+      const data = STATE.klineData;
+      const count = data.klines.length;
+      const lastDate = data.klines.at(-1).date;
+      zoomToBars(count - 4, count - 1);
+      await pause(150);
+      assert(data.klines.length === count && !STATE._historyPending, 'right edge waits until the next candle closes');
+      Date.now = () => clock + interval;
+      zoomToBars(count - 3, count - 1);
+      await waitFor(() => data.klines.length === count + 1, 'right edge can load a newly closed minute candle');
+      assert(data.klines.at(-1).date > lastDate
+        && data.klines[chartModel().getComponent('dataZoom', 0).option.endValue].date === lastDate,
+        'loading a newly closed candle preserves the visible end');
+    } finally {
+      Date.now = realNow;
+    }
 
     await changePeriod('1w');
     selectSegment('mouse');

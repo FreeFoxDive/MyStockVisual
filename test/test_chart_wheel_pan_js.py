@@ -13,16 +13,18 @@ STATIC = Path(__file__).resolve().parents[1] / "static"
 class ChartWheelPanTest(unittest.TestCase):
     def test_wheel_gestures_on_category_axis(self):
         html = (STATIC / "index.html").read_text(encoding="utf-8")
-        handler = re.search(r"^function bindChartWheelPan\(.*?^}", html, re.M | re.S)[0]
-        run_node(handler + r"""
+        functions = "\n".join(re.search(rf"^function {name}\(.*?^}}", html, re.M | re.S)[0]
+                              for name in ("bindChartWheelPan", "canLoadSegmentAfter"))
+        run_node(functions + r"""
 const assert = require('node:assert/strict');
 const echarts = require(process.argv[1]);
 const chart = echarts.init(null, null, { renderer: 'svg', ssr: true, width: 900, height: 400 });
 const dates = Array.from({ length: 300 }, (_, i) => String(i));
 const STATE = { period: '1d', _gridRects: [{ left: 50, right: 850, top: 20, bottom: 350 }] };
-let wheel, locked = false, pages = 0;
+let wheel, locked = false, pages = 0, rightPages = 0;
 const drawPanLocked = () => locked;
 const loadOlderKlines = () => { pages++; };
+const loadSegmentKlinePage = side => { assert.equal(side, 'after'); rightPages++; };
 const dom = {
   addEventListener(type, fn, options) {
     assert.equal(type, 'wheel');
@@ -78,6 +80,22 @@ try {
   assert.equal(pages, 1);
   scroll({ deltaX: 5000 });
   assert.deepEqual(extent(), [220, 299]);
+
+  // 分钟线到最新柱后，右端横滑仍能在下一根收盘时重新请求。
+  STATE.period = '5m';
+  STATE.klineData = { segment_more: { after: false }, _segmentAfterCheckAt: 300000 };
+  const realNow = Date.now;
+  try {
+    Date.now = () => 299999;
+    scroll({ deltaX: 80 });
+    assert.equal(rightPages, 0);
+    Date.now = () => 300000;
+    scroll({ deltaX: 80 });
+    assert.equal(rightPages, 1);
+  } finally {
+    Date.now = realNow;
+    delete STATE.klineData;
+  }
 
   STATE.period = '1d';
   const initialWidth = width();

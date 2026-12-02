@@ -28,7 +28,7 @@ for (const name of [
   'buildOhlcPoint', 'isHaltBar', 'buildVolPoint', 'calcGridLayout', 'fmtVolume',
   'requestBarPatchDraw', 'patchLastBarOnChart', 'patchIndicatorLastPoints', 'buildMacdHistPoint',
   'initChart', 'chartModel', 'switchPeriod', 'resetKlineZoom', 'klineDataZoomOptions', 'scheduleChartZoomSync',
-  'drawCtx', 'drawSupported', 'drawMapper', 'priceYMapper',
+  'canLoadSegmentAfter', 'drawCtx', 'drawSupported', 'drawMapper', 'priceYMapper',
 ]) {
   const source = html.match(new RegExp('^(?:async )?function ' + name + '\\([\\s\\S]*?^}', 'm'));
   if (!source) throw new Error('Missing homepage function ' + name);

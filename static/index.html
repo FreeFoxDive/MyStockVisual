@@ -2861,9 +2861,94 @@ function markFirstChart() {
   requestAnimationFrame(() => requestAnimationFrame(() => performance.mark('visual:first-chart')));
 }
 
+function canLoadSegmentAfter(data) {
+  return !!data?.segment_more
+    && (data.segment_more.after || Date.now() >= (data._segmentAfterCheckAt ?? 0));
+}
+
+function nextSegmentAfterCheck(period, requestedAt) {
+  if (period === '1d') return requestedAt + 60000;
+  const interval = parseInt(period, 10) * 60000;
+  return requestedAt - requestedAt % interval + interval;
+}
+
+async function loadSegmentKlinePage(side) {
+  const current = STATE.klineData;
+  const controller = STATE._klineAbort;
+  const stillCurrent = () => STATE.klineData === current && current.symbol === STATE.symbol
+    && current.period === STATE.period && STATE.adjust === current.meta.adjust && STATE._klineAbort === controller;
+  const before = side === 'before';
+  if (!(before ? current?.segment_more?.before : canLoadSegmentAfter(current))
+      || !stillCurrent() || current._segmentRetryAt?.[side] > Date.now()) return;
+  const pending = STATE._historyPending;
+  if (pending?.data === current) {
+    if (pending.side !== side) {
+      await pending.done;
+      if (stillCurrent()) await loadSegmentKlinePage(side);
+    }
+    return;
+  }
+  let finish;
+  const task = { data: current, side, done: new Promise(resolve => { finish = resolve; }) };
+  STATE._historyPending = task;
+  const anchor = before ? current.klines[0] : current.klines.at(-1);
+  try {
+    const requestedAt = Date.now();
+    const query = new URLSearchParams({ symbol: current.symbol, period: current.period, adjust: current.meta.adjust,
+      [before ? 'segment_before' : 'segment_after']: anchor.date, anchor_close: anchor.close });
+    const response = await fetch('/api/kline?' + query, { signal: controller?.signal });
+    const page = await response.json();
+    if (!stillCurrent()) return;
+    if (!response.ok) throw new Error(page?.error || '历史行情暂时无法加载');
+    const bars = unpackChartRows(page);
+    if (chartWindowKey(page) !== chartWindowKey(current) || typeof page.has_more !== 'boolean'
+        || !bars || (!bars.length && page.has_more)
+        || bars.some((bar, i) => typeof bar.date !== 'string' || (before ? bar.date >= anchor.date : bar.date <= anchor.date)
+          || (i && bar.date <= bars[i - 1].date))) throw new Error('补页行情与当前图表无法对齐');
+    current.segment_more[side] = page.has_more;
+    if (!before && !page.has_more) current._segmentAfterCheckAt = nextSegmentAfterCheck(current.period, requestedAt);
+    if (!bars.length) {
+      if (!before) updateChart(false);
+      showToast(!before ? '已到最新行情' : current.period === '1d' ? '已到最早行情' : '已到可用分钟历史的最早行情');
+      return;
+    }
+    if (Number.isFinite(anchor.obv) && Number.isFinite(page.anchor_obv)) {
+      const shift = anchor.obv - page.anchor_obv;
+      for (const bar of bars) {
+        if (Number.isFinite(bar.obv)) bar.obv += shift;
+        if (Number.isFinite(bar.maobv)) bar.maobv += shift;
+      }
+    }
+    current.klines = before ? bars.concat(current.klines) : current.klines.concat(bars);
+    if (before) {
+      current.warmup_closes = page.warmup_closes || [];
+      rebaseDrawingDraft(bars.length);
+    }
+    current.count = current.klines.length;
+    renderFetchedKline(current);
+    fetchPremium(current.symbol, current.period, current.count, STATE._fetchTs, true);
+  } catch (error) {
+    if (stillCurrent() && error.name !== 'AbortError') {
+      (current._segmentRetryAt ||= {})[side] = Date.now() + 1500;
+      showToast(error.message, { type: 'err', actionLabel: '重试', onAction: () => {
+        if (!stillCurrent()) return;
+        current._segmentRetryAt[side] = 0;
+        loadSegmentKlinePage(side);
+      } });
+    }
+  } finally {
+    if (STATE._historyPending === task) STATE._historyPending = null;
+    finish();
+  }
+}
+
 async function loadOlderKlines(full = false, overviewRevision = null) {
   const current = STATE.klineData;
   if (!current?.klines.length || current.symbol !== STATE.symbol || current.period !== STATE.period) return;
+  if (current.segment_window) {
+    if (!full) await loadSegmentKlinePage('before');
+    return;
+  }
   if (!current.has_more) {
     if (!full && current.history_end && !current._historyEndShown) {
       current._historyEndShown = true;
@@ -2984,12 +3069,13 @@ async function fetchPremium(symbol, period, count, fetchTs, force = false) {
     && Array.isArray(d.meta.deferred) && d.meta.deferred.includes('premium');
   if (!want || STATE._fetchTs !== fetchTs) return;
   const firstDate = d.klines?.[0]?.date;
-  if (STATE._premiumTask?.fetchTs === fetchTs && STATE._premiumTask.firstDate === firstDate) return;
+  const lastDate = d.segment_window ? d.klines.at(-1)?.date : null;
+  if (STATE._premiumTask?.fetchTs === fetchTs && STATE._premiumTask.firstDate === firstDate
+      && STATE._premiumTask.lastDate === lastDate) return;
   cancelPremium();
-  const task = { symbol, period, count, fetchTs, firstDate, controller: new AbortController(),
+  const task = { symbol, period, count, fetchTs, firstDate, lastDate, controller: new AbortController(),
     timer: null, running: false, attempts: 0 };
   STATE._premiumTask = task;
-  const lastDate = d.segment_window ? d.klines.at(-1)?.date : null;
   const stale = () => STATE._premiumTask !== task || STATE._fetchTs !== fetchTs
     || STATE.symbol !== symbol || STATE.period !== period;
   const schedule = (ms) => {
@@ -6344,6 +6430,8 @@ function bindChartWheelPan(dom, chart) {
       chart.dispatchAction({ type: 'dataZoom', dataZoomId: zoom.id, startValue: start, endValue: start + span });
     } else if (steps < 0 && start === 0 && STATE.period !== 'intraday') {
       loadOlderKlines();
+    } else if (steps > 0 && start + span === lastSlot && canLoadSegmentAfter(STATE.klineData)) {
+      loadSegmentKlinePage('after');
     }
   }, { capture: true, passive: false });
 }
@@ -6462,16 +6550,22 @@ function initChart() {
     const data = STATE.klineData;
     const zoom = chartModel()?.getComponent('dataZoom', 0)?.option;
     const grid = STATE._gridRects?.[0];
-    historyDrag = data?.history_cursor && (data.has_more || !data._historyEndShown) && zoom?.startValue === 0
+    const before = zoom?.startValue === 0 && (data?.segment_more?.before
+      || (data?.history_cursor && (data.has_more || !data._historyEndShown)));
+    const after = canLoadSegmentAfter(data) && zoom?.endValue >= data.klines.length - 1;
+    historyDrag = (before || after)
       && e.offsetX >= grid?.left && e.offsetX <= grid?.right
       && e.offsetY >= grid?.top && e.offsetY <= grid?.bottom && !drawPanLocked()
-      ? { data, first: data.klines[0]?.date, x: e.offsetX, y: e.offsetY } : null;
+      ? { data, bars: data.klines, before, after, x: e.offsetX, y: e.offsetY } : null;
   });
   STATE.chart.getZr().on('mouseup', e => {
     const drag = historyDrag;
     historyDrag = null;
-    if (drag && drag.data === STATE.klineData && drag.first === drag.data.klines[0]?.date
-        && e.offsetX - drag.x > Math.max(12, Math.abs(e.offsetY - drag.y))) loadOlderKlines();
+    if (!drag || drag.data !== STATE.klineData || drag.bars !== drag.data.klines) return;
+    const dx = e.offsetX - drag.x;
+    const threshold = Math.max(12, Math.abs(e.offsetY - drag.y));
+    if (drag.before && dx > threshold) loadOlderKlines();
+    if (drag.after && dx < -threshold) loadSegmentKlinePage('after');
   });
   STATE.chart.on('dataZoom', function(event) {
     // ECharts 仍会上报已经移除的组件派发的延迟事件；这种事件不能触发补页。
@@ -6491,12 +6585,22 @@ function scheduleChartZoomSync(checkHistory) {
   STATE._chipSyncPending = true;
   requestAnimationFrame(function() {
     STATE._chipSyncPending = false;
+    const zoom = chartModel()?.getComponent('dataZoom', 0)?.option;
+    if (STATE._checkZoomHistory && zoom) {
+      const data = STATE.klineData;
+      if (data?.segment_window) {
+        const last = data.klines.length - 1;
+        const edge = Math.floor(last * 0.08);
+        if (zoom.startValue <= edge && data.segment_more?.before) loadSegmentKlinePage('before');
+        const rightEdge = data.segment_more?.after ? last - edge : last;
+        if (zoom.endValue >= rightEdge && canLoadSegmentAfter(data)) loadSegmentKlinePage('after');
+      } else if (zoom.start <= 8 && !(data?.history_cursor && zoom.start === 0 && zoom.end === 100)) {
+        loadOlderKlines();
+      }
+    }
     if (STATE._chip) syncChipAxis();
     redrawDrawings();
     refreshPriceTagLayout();
-    const zoom = chartModel()?.getComponent('dataZoom', 0)?.option;
-    if (STATE._checkZoomHistory && zoom && zoom.start <= 8
-        && !(STATE.klineData?.history_cursor && zoom.start === 0 && zoom.end === 100)) loadOlderKlines();
   });
 }
 
@@ -6744,7 +6848,7 @@ function effectiveMaBoll(klines) {
 }
 
 // dataZoom 的分类轴端点是槽位下标。补历史后按日期定位，预测区则按距末根的偏移定位。
-function klineZoomWindow(dates, futureBars, period, drawn, zoom) {
+function klineZoomWindow(dates, futureBars, period, drawn, zoom, followTail = true) {
   const last = dates.length - 1 + futureBars;
   const visibleBars = period === '1m' ? 240 : 80;
   const initial = [Math.max(0, dates.length - visibleBars), last];
@@ -6753,7 +6857,7 @@ function klineZoomWindow(dates, futureBars, period, drawn, zoom) {
   if (!Number.isInteger(startValue) || !Number.isInteger(endValue)) return initial;
   const span = endValue - startValue;
   const oldLastBar = drawn.dates.length - 1;
-  if (endValue === oldLastBar + drawn.futureBars) {
+  if (followTail && endValue === oldLastBar + drawn.futureBars) {
     // 贴住右端时跟随新 bar，开关预测区时保持可见的历史根数。
     const addedBars = dates.length - drawn.dates.length;
     return [Math.max(0, Math.min(last, startValue + addedBars)), last];
@@ -6805,12 +6909,12 @@ function updateChart(reTheme) {
     && !!STATE.chips && !!STATE.chips.buckets
     && !!chipBand;
   const { grids, xAxes, yAxes, hasVolume, indicatorStartGi } = calcGridLayout(panels, chipOn, chipBand);
-  const futureBars = drawNeedsFuture() ? (window.Drawings ? Drawings.FUTURE_BARS : 0) : 0;
+  const futureBars = !data.segment_more?.after && drawNeedsFuture() ? (window.Drawings ? Drawings.FUTURE_BARS : 0) : 0;
   const windowKey = chartWindowKey(data);
   const drawn = STATE._drawnKlineWindow;
   const oldZoom = drawn?.key === windowKey ? chart.getModel?.()?.getComponent('dataZoom', 0)?.option : null;
   const segmentZoom = !oldZoom && data.segment_window ? segmentZoomWindow(dates, data.segment_window) : null;
-  const [startValue, endValue] = segmentZoom || klineZoomWindow(dates, futureBars, data.period, drawn, oldZoom);
+  const [startValue, endValue] = segmentZoom || klineZoomWindow(dates, futureBars, data.period, drawn, oldZoom, !data.segment_window);
   // ECharts 会延迟派发拖动中的百分比。横轴范围变化后换 ID，使旧动作无法命中新窗口。
   const zoomKey = [windowKey, dates[0], dates[dates.length - 1], dates.length, futureBars].join('|');
 
@@ -7520,6 +7624,7 @@ function switchPeriod(period, drill = null) {
     STATE.intradayAxis = null;
     if (drill) {
       STATE._klineAbort?.abort();
+      STATE._klineAbort = new AbortController();
       STATE._fetchTs = ++STATE._requestSeq;
       STATE._foregroundLoading = false;
       document.getElementById('btn-refresh')?.classList.remove('loading');
@@ -9440,6 +9545,18 @@ function onDrawMouseUp() {
 }
 
 // ── 草稿定稿 / 工具切换 / 选择 / 删除 / 撤销 ──
+function rebaseDrawingDraft(offset) {
+  const dr = STATE.draw;
+  // 新画落点和跟手预览使用槽位。续画落点已有日期或相对末根的锚点。
+  const points = new Set([dr._pointer, dr._hover, dr._touchPreview]);
+  if (dr.draft && !dr.draft.drawingId) {
+    for (const point of dr.draft.pts) points.add(point);
+  }
+  for (const point of points) {
+    if (point) point.idx += offset;
+  }
+}
+
 function finalizeDraft() {
   const dr = STATE.draw;
   const draft = dr.draft;
@@ -10427,6 +10544,7 @@ function buildPriceInput() {
 
 // ── 文本标注输入 ──
 function openTextInput(info, pt) {
+  const anchor = Drawings.pointFromIdx(pt.idx, pt.price, info.ctx.dateMap, info.ctx.n);
   const box = document.getElementById('draw-text-input');
   const field = document.getElementById('draw-text-field');
   const wrap = document.getElementById('chart-wrap');
@@ -10439,10 +10557,8 @@ function openTextInput(info, pt) {
   const commit = () => {
     const text = field.value.trim();
     cleanup();
-    if (!text) return;
-    const ctx = drawCtx();
-    if (!ctx) return;
-    const d = Drawings.createDrawing('text', [Drawings.pointFromIdx(pt.idx, pt.price, ctx.dateMap, ctx.n)], { text });
+    if (!text || !drawCtx()) return;
+    const d = Drawings.createDrawing('text', [anchor], { text });
     STATE.draw.drawings.push(d);
     STATE.draw.undo.push({ op: 'add', id: d.id });
     scheduleSave();

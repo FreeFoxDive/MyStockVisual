@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import datetime, timedelta
 from pathlib import Path
 import shutil
 import subprocess
@@ -136,6 +137,7 @@ class ChartBrowserTest(unittest.TestCase):
         fail_save_once = {"600001.SH"}
         history_failures = []
         drill_queries = []
+        segment_pages = []
         premium_queries = []
         runner = Path(__file__).with_name("chart_browser.js").read_bytes()
 
@@ -208,9 +210,21 @@ class ChartBrowserTest(unittest.TestCase):
                         if len(drill_queries) == 1:
                             return jsonify(error="测试用历史行情失败"), 503
                         payload["segment_window"] = dict(zip(("first", "last"), drill_ranges[period]))
+                        payload["segment_more"] = {"before": True, "after": True}
                         if period == "1d":
                             payload["rows"].pop()
                             payload["meta"]["deferred"] = ["premium"]
+                    for side in ("before", "after"):
+                        if cursor := request.args.get("segment_" + side):
+                            segment_pages.append((period, side, cursor))
+                            stamp = datetime.fromisoformat(cursor)
+                            if side == "after" and period == "5m":
+                                offset = timedelta(minutes=5)
+                            else:
+                                offset = timedelta(days=-1 if side == "before" else 3 if period == "1d" else 1)
+                            page_stamp = (stamp + offset).strftime("%Y-%m-%d" if period == "1d" else "%Y-%m-%d %H:%M")
+                            payload["rows"] = [[page_stamp, 10, 10.1, 11, 9, 100, 1010]]
+                            break
                     return jsonify(payload)
                 rows = [[f"2026-10-{i:02}", 10, 10.1, 11, 9, 100, 1010] for i in range(1, 16)]
                 if symbol == "600002.SH":
@@ -254,7 +268,7 @@ class ChartBrowserTest(unittest.TestCase):
                     child.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     child.kill()
-        self.assertEqual(result, [{"ok": True}])
+        self.assertEqual(result, [{"ok": True}], segment_pages)
         self.assertEqual(writes, [
             ("600001.SH", first, first, 503), ("600001.SH", first, first, 200),
             ("600000.SH", first, second, 409),
@@ -272,6 +286,10 @@ class ChartBrowserTest(unittest.TestCase):
         self.assertIn(("1w", "1d", "2026-10-02", "2026-10-16"), drill_queries)
         self.assertIn(("1d", "30m", "2026-10-08", "2026-10-12"), drill_queries)
         self.assertIn(("30m", "5m", "2026-10-08 10:30", "2026-10-12 14:30"), drill_queries)
+        self.assertEqual({(period, side) for period, side, _ in segment_pages},
+                         {(period, side) for period in drill_ranges for side in ("before", "after")})
+        self.assertEqual([cursor for period, side, cursor in segment_pages if (period, side) == ("5m", "after")],
+                         ["2026-10-12 14:35", "2026-10-12 14:40"])
         self.assertIn(("2026-09-25", "2026-10-16"), premium_queries)
         for period, color in (("1d", "#f56c6c"), ("30m", "#67c23a")):
             [rectangle] = [d for d in trades.get_chart_drawings(first, drill_symbol, period) if d["type"] == "rect"]

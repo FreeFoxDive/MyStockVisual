@@ -57,6 +57,9 @@ log = logging.getLogger("api")
 DAILY_COUNT = 3 * 252 + 250  # 1006
 HISTORY_PERIODS = ("1d", "1w", "1M")
 SEGMENT_PERIODS = {"1w": "1d", "1d": "30m", "30m": "5m"}
+SEGMENT_PAGE_SIZE = 300
+SEGMENT_CONTEXT_BARS = 120
+SEGMENT_WARMUP_BARS = 249
 _history_cache = TTLCache(ttl_seconds=900, max_entries=128)
 _history_pending = {}
 _history_lock = threading.Lock()
@@ -526,6 +529,120 @@ def _segment_endpoint_bars(symbol, source, first, last, now):
     return expected
 
 
+def _segment_clock(symbol, period):
+    zone = {"us": "America/New_York", "hk": "Asia/Hong_Kong"}.get(_symbol_market(symbol), "Asia/Shanghai")
+    now = market_hours.now().replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(ZoneInfo(zone))
+    retention = (datetime.combine(now.date() - timedelta(days=MINUTE_HISTORY_DAYS), clock_time.min)
+                 if period in MINUTE_PERIODS else None)
+    return now, retention
+
+
+def _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, now, retention):
+    """取紧邻游标的一页，复用日线历史来源和按标的分钟接口。"""
+    limit = SEGMENT_PAGE_SIZE
+    if period == "1d":
+        local, _, _ = fetch_kline_ex(symbol, period, DAILY_COUNT, adjust=adjust, quote_fresh=False)
+        if local is not None and cursor in local.index and _history_close_matches(local.at[cursor, "close"], anchor_close):
+            index = local.index.get_loc(cursor)
+            first = index - limit if before else index
+            if (before and index > 0) or (not before and index < len(local) - 1):
+                # 本地窗口可能从历史中间开始，补页首柱也需要完整的指标预热。
+                if first >= SEGMENT_WARMUP_BARS or local.index[0].date() == _listing_day(symbol):
+                    return local, local.index[-1].date() < now.date()
+
+    options = {"minute_symbol": True} if retention is not None else {}
+    if before:
+        end = cursor + timedelta(days=1, milliseconds=-1) if period == "1d" else cursor
+        end_ms = int(end.replace(tzinfo=now.tzinfo).timestamp() * 1000)
+        frame = fetch_af_history(symbol, period, limit + SEGMENT_WARMUP_BARS + 1, adjust, end_ms, **options)
+        if frame is not None and not frame.empty:
+            frame = frame.loc[:cursor]
+            if retention is not None:
+                frame = frame.loc[retention:]
+        return frame, False
+
+    # 按结束游标倒取，但只取靠近接缝的柱。即使跨午休/休市，分页也不会跳过中间的柱。
+    latest = now.replace(tzinfo=None)
+    days = {"1d": 900, "30m": 180, "5m": 45}[period]
+    span = timedelta(days=days)
+    page_size = MINUTE_SYMBOL_MAX_BARS if retention is not None else 1500
+    end = min(latest, cursor + span)
+    for _ in range(16):
+        end_ms = int(end.replace(tzinfo=now.tzinfo).timestamp() * 1000)
+        frame = fetch_af_history(symbol, period, page_size, adjust, end_ms, **options)
+        if frame is None or frame.empty:
+            return frame, False
+        frame = frame.loc[retention:end]
+        if cursor not in frame.index and not frame.empty and frame.index[0] > cursor and end > cursor + timedelta(days=1):
+            # 数据源单页实际条数小于区间所需时，缩小区间再试，保留可校验的接缝。
+            span = max((end - cursor) / 2, timedelta(days=1))
+            end = cursor + span
+            continue
+        if cursor not in frame.index or frame.index[-1] > cursor or end >= latest:
+            return frame, end < latest
+        end = min(latest, end + span)
+    raise ValueError("未能在上游分页范围内定位后续行情")
+
+
+def _segment_page_response(symbol, period, adjust):
+    before = "segment_before" in request.args
+    after = "segment_after" in request.args
+    if before == after or period not in SEGMENT_PERIODS.values():
+        return _error("无效的下钻补页方向或周期")
+    fmt = "%Y-%m-%d" if period == "1d" else "%Y-%m-%d %H:%M"
+    value = request.args["segment_before" if before else "segment_after"]
+    try:
+        cursor = datetime.strptime(value, fmt)
+        anchor_close = float(request.args.get("anchor_close", ""))
+        if cursor.strftime(fmt) != value or not np.isfinite(anchor_close):
+            raise ValueError
+    except ValueError:
+        return _error("无效的下钻行情游标")
+
+    now, retention = _segment_clock(symbol, period)
+    latest = now.replace(tzinfo=None)
+    payload = {"symbol": symbol, "period": period, "meta": {"adjust": adjust},
+               "fields": ["date", *(field for field, _ in _BAR_FIELDS)], "rows": [], "has_more": False}
+    if cursor.date() > latest.date():
+        return _error("下钻行情游标超出已交易日期")
+    if retention is not None and cursor < retention:
+        if after:
+            return _error(f"已加载的分钟行情超出 AlphaFeed 最近 {MINUTE_HISTORY_DAYS} 天的范围，请重新下钻", 422)
+        return _json(payload, compact=True)
+    if after and cursor >= latest:
+        return _json(payload, compact=True)
+
+    try:
+        frame, more_after = _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, now, retention)
+        if frame is None or cursor not in frame.index or not _history_close_matches(frame.at[cursor, "close"], anchor_close):
+            return _error("补页行情与已加载的 K 线无法对齐", 409)
+        index = int(frame.index.get_loc(cursor))
+        if before:
+            start, stop = max(0, index - SEGMENT_PAGE_SIZE), index
+            first = frame.index[start]
+            floor = retention.date() if retention is not None else _listing_day(symbol)
+            more = start > 0 or (stop > start and (floor is None or first.date() > floor))
+        else:
+            start, stop = index + 1, min(len(frame), index + 1 + SEGMENT_PAGE_SIZE)
+            more = stop < len(frame) or more_after
+        if start == stop:
+            return _json(payload, compact=True)
+        seed = max(0, (start if before else index) - SEGMENT_WARMUP_BARS)
+        computed, _ = compute_all_indicators(frame.iloc[seed:max(stop, index + 1)], period, serialize=False)
+        return _json({**payload, "has_more": more,
+                      "rows": serialize_bars(computed.iloc[start - seed:stop - seed], period, packed=True),
+                      "anchor_obv": _safe_float(computed["obv"].iloc[index - seed]),
+                      "warmup_closes": [_short_chart_price(float(close)) for close in frame["close"].iloc[seed:start]]
+                      if before else []}, compact=True)
+    except kline_source.SourceBusy:
+        return _error("AlphaFeed 行情额度暂忙，请稍后重试", 429)
+    except Exception as exc:
+        log.warning("下钻窗口补页失败 %s %s: %s", symbol, period, _sanitize_error(exc))
+        if getattr(exc, "status_code", None) == 429:
+            return _error("AlphaFeed 行情额度暂忙，请稍后重试", 429)
+        return _error("历史行情暂时无法加载，请重试", 503)
+
+
 def _segment_kline_response(symbol, period, adjust):
     source = request.args.get("source_period")
     if SEGMENT_PERIODS.get(source) != period:
@@ -535,13 +652,9 @@ def _segment_kline_response(symbol, period, adjust):
             source, request.args.get("segment_start", ""), request.args.get("segment_end", ""))
     except (ValueError, OverflowError):
         return _error("无效的线段日期")
-    zone = {"us": "America/New_York", "hk": "Asia/Hong_Kong"}.get(_symbol_market(symbol), "Asia/Shanghai")
-    now = market_hours.now().replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(ZoneInfo(zone))
-    retention = None
-    if period in MINUTE_PERIODS:
-        retention = datetime.combine(now.date() - timedelta(days=MINUTE_HISTORY_DAYS), clock_time.min)
-        if lower < retention:
-            return _error(f"所选区间超出 AlphaFeed 最近 {MINUTE_HISTORY_DAYS} 天的分钟行情范围", 422)
+    now, retention = _segment_clock(symbol, period)
+    if retention is not None and lower < retention:
+        return _error(f"所选区间超出 AlphaFeed 最近 {MINUTE_HISTORY_DAYS} 天的分钟行情范围", 422)
     last_bucket_start = last.date() - timedelta(days=6 if source == "1w" else 0)
     if last_bucket_start > now.date():
         return _error("所选线段超出已交易的日期", 422)
@@ -565,12 +678,13 @@ def _segment_kline_response(symbol, period, adjust):
         if frame is None or not covered(frame.loc[lower:upper]):
             return _error("目标周期行情未覆盖线段的两端", 404)
 
-        left, right = frame.index.searchsorted([lower, upper], side="left")
+        left, right = map(int, frame.index.searchsorted([lower, upper], side="left"))
         right += int(right < len(frame) and frame.index[right] == upper)
-        pad = max(1, (right - left + 4) // 5)
+        pad = max(SEGMENT_CONTEXT_BARS, (right - left + 4) // 5)
         start = max(0, left - pad)
         stop = min(len(frame), right + pad)
-        computed, indicators = compute_all_indicators(frame.iloc[max(0, start - 249):stop], period, serialize=False)
+        seed = max(0, start - SEGMENT_WARMUP_BARS)
+        computed, indicators = compute_all_indicators(frame.iloc[seed:stop], period, serialize=False)
         rows = serialize_bars(computed.tail(stop - start), period, packed=True)
         inst_meta = peek_instrument_meta(symbol) or {}
         is_etf = _is_etf(symbol)
@@ -579,7 +693,10 @@ def _segment_kline_response(symbol, period, adjust):
             "count": len(rows), "has_more": False, "is_etf": is_etf, "is_index": _is_index_symbol(symbol),
             "fields": ["date", *(field for field, _ in _BAR_FIELDS)], "rows": rows,
             "segment_window": {"first": rows[left - start][0], "last": rows[right - start - 1][0]},
-            "warmup_closes": [_short_chart_price(float(close)) for close in frame["close"].iloc[max(0, start - 249):start]],
+            "segment_more": {"before": start > 0 or retention is None or frame.index[0].date() > retention.date(),
+                             "after": stop < len(frame) or frame.index[-1].date() < now.date()
+                             or period in MINUTE_PERIODS and frame.index[-1] < now.replace(tzinfo=None)},
+            "warmup_closes": [_short_chart_price(float(close)) for close in frame["close"].iloc[seed:start]],
             "macd_params": indicators.get("macd", {}).get("params"),
             "meta": {**_session_meta(), "source": vendor, "adjust": adjust,
                      "deferred": ["premium"] if is_etf and period == "1d" else [],
@@ -605,6 +722,8 @@ def _kline_body(timing):
     adjust = kline_source.normalize_adjust(request.args.get("adjust"))
     if period in MINUTE_PERIODS:
         adjust = kline_source.ADJUST_FORWARD
+    if "segment_before" in request.args or "segment_after" in request.args:
+        return _segment_page_response(symbol, period, adjust)
     if "source_period" in request.args or "segment_start" in request.args or "segment_end" in request.args:
         return _segment_kline_response(symbol, period, adjust)
     # 日K: 3年可见 + RSI 收敛 warmup (DAILY_COUNT 模块常量, tail 接口须同 count)
