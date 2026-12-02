@@ -25,6 +25,68 @@ class ChartTransportTest(unittest.TestCase):
     def setUp(self):
         self.app = Flask(__name__)
 
+    def test_midday_snapshot_repairs_daily_and_aggregate_charts(self):
+        day, symbol = "2026-12-02", "600900.SH"
+        morning_end = datetime.fromisoformat(day + " 11:30:01").replace(tzinfo=quote_snapshots.CST)
+        row = {"symbol": symbol, "timestamp": morning_end.timestamp(), "last_price": 11,
+               "prev_close": 10, "open": 10, "high": 12, "low": 9, "volume": 500}
+        client = Mock()
+        client.quotes.get.return_value = [row]
+        worker = quote_snapshots.SnapshotWorker(client)
+        daily = pd.DataFrame({"open": 10., "high": 11., "low": 9., "close": 10.,
+                              "volume": 100, "amount": 1000.},
+                             index=pd.bdate_range(end="2026-12-01", periods=220))
+
+        def full(period):
+            with self.app.test_request_context(f"/api/kline?symbol={symbol}&period={period}&format=rows"):
+                return kline.kline().get_json()
+
+        with patch("market_hours.now", return_value=datetime.fromisoformat(day + " 12:00")), \
+             patch.object(quote_snapshots, "current", return_value=worker), \
+             patch.object(worker.budget, "acquire", return_value=True), \
+             patch.object(market, "fetch_quotes", return_value={}), \
+             patch.object(market, "_lookup_name", return_value="长江电力"), \
+             patch("daily_chart_store.daily_frame", side_effect=lambda *a, **kw: daily.copy()), \
+             patch("daily_chart_store.observe_alignment"), \
+             patch.object(kline, "_is_etf", return_value=False), \
+             patch.object(kline, "_is_index_symbol", return_value=False), \
+             patch.object(kline, "kline_cache_long", market.TTLCache()), \
+             patch.object(kline, "_tail_cache", market.TTLCache(ttl_seconds=60)):
+            periods = (("1d", kline.DAILY_COUNT), ("1w", 200), ("1M", 200))
+            for period, count in periods:
+                self.assertEqual(full(period)["rows"][-1][0], "2026-12-01")
+                self.assertEqual(kline.build_kline_tail(symbol, period, count, "forward")["bars"][-1]["date"],
+                                 "2026-12-01")
+
+            worker.morning_latest["CN_ETF"] = morning_end
+            worker._recover_midday(day)
+            worker._recover_midday(day)
+            client.quotes.get.assert_called_once_with(universes="CN_Stock", to_dataframe=False)
+            self.assertEqual(worker.midday_keys["CN_Stock"], day)
+            for period, count in periods:
+                with self.subTest(period=period):
+                    chart = full(period)
+                    tail = kline.build_kline_tail(symbol, period, count, "forward")["bars"][-1]
+                    self.assertEqual(chart["rows"][-1][0], day)
+                    self.assertEqual(tail["date"], day)
+                    self.assertEqual(tail["close"], 11)
+
+            # 同一天的周/月末柱已存在。收盘确认须覆盖午休时缓存的聚合价和量。
+            with patch("market_hours.now", return_value=datetime.fromisoformat(day + " 15:05")):
+                entry = worker.pools["CN_Stock"][symbol]
+                worker.pools["CN_Stock"][symbol] = {
+                    **entry, "quote_status": "close_confirmed", "_revision": entry["_revision"] + 1,
+                    "timestamp": datetime.fromisoformat(day + " 15:00").replace(tzinfo=quote_snapshots.CST).timestamp(),
+                    "last_price": 12, "volume": 900,
+                }
+                for period, count in periods:
+                    with self.subTest(period=period):
+                        result = kline.build_kline_tail(symbol, period, count, "forward")
+                        tail = result["bars"][-1]
+                        self.assertEqual(tail["date"], day)
+                        self.assertEqual(tail["close"], 12)
+                        self.assertEqual(result["meta"]["today_quote_revision"], entry["_revision"] + 1)
+
     def test_intraday_delta_revises_older_minutes_and_resets_across_days(self):
         def get(day, bars, since=""):
             with self.app.test_request_context(f"/?since={since}"):
@@ -265,8 +327,12 @@ class SnapshotWorkerTest(unittest.TestCase):
             worker._recover_midday(day)
             worker._recover_midday(day)
         fetch.assert_called_once_with("CN_Stock", day, require_today=True)
-        quote, _ = worker.lookup(symbol, datetime(2026, 11, 25, 12))
-        self.assertEqual(quote["quote_status"], "last_quote")
+        for stamp, status in (("09:20:00", "last_quote"), ("11:30:59", "midday"), ("11:31:00", "last_quote")):
+            with self.subTest(stamp=stamp):
+                worker.pools["CN_Stock"][symbol]["timestamp"] = datetime.fromisoformat(
+                    f"{day} {stamp}").replace(tzinfo=cst).timestamp()
+                quote, _ = worker.lookup(symbol, datetime(2026, 11, 25, 12))
+                self.assertEqual(quote["quote_status"], status)
 
     def test_confirmed_close_accepts_same_timestamp_correction_and_persists(self):
         day = "2026-11-25"

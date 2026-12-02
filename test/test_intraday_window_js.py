@@ -83,6 +83,107 @@ class IntradayWindowTest(unittest.TestCase):
     def _run(self, body, payload):
         return json.loads(run_node(self.fns + "\n" + body, json.dumps(payload)))
 
+    def test_a_share_minute_view_refreshes_at_session_boundaries(self):
+        names = ("minuteViewSessionKey", "beginMinuteViewRequest", "finishMinuteViewRequest",
+                 "refreshMinuteView")
+        fns = "\n".join(_extract_fn(self.src, name) for name in names)
+        constants = "\n".join(re.search(r"^const " + name + r" = .*;$", self.src, re.M).group()
+                              for name in ("MINUTE_PERIODS", "MINUTE_REFRESH_MS", "INTRADAY_REFRESH_MS"))
+        run_node(constants + "\n" + fns + """
+const assert = require('node:assert/strict');
+const document = {hidden: false};
+const today = '2026-12-02', symbol = '600900.SH';
+const marketClock = {state: {}};
+const STATE = {symbol, _marketLoadedSymbol: symbol};
+const canAutoRefresh = () => marketClock.state.phase === 'trading';
+let now = 100000, calls = 0, response;
+Date.now = () => now;
+function request() {
+  const attempt = beginMinuteViewRequest();
+  STATE._lastBarAt = now;
+  calls++;
+  if (response) {
+    const [date, time] = response.split(' ');
+    const data = STATE.period === 'intraday' ? {date, bars: [{time}]} : {klines: [{date: response}]};
+    finishMinuteViewRequest(attempt, data);
+  }
+}
+function fetchData(opts) { assert.equal(opts.silent, true); request(); }
+function fetchIntraday() { request(); }
+function phase(phase, target) {
+  marketClock.state = {phase, minuteChartTarget: target + ':00'};
+}
+function tick(expected, elapsed = 0) {
+  now += elapsed;
+  const before = calls;
+  refreshMinuteView();
+  refreshMinuteView();
+  assert.equal(calls - before, expected, STATE.period + ' ' + JSON.stringify(marketClock.state));
+}
+
+for (const period of [...MINUTE_PERIODS, 'intraday']) {
+  STATE.period = period;
+  phase('auction', '2026-12-01 15:00');
+  response = '2026-12-01 15:00';
+  request(); // 首次打开，直接显示前一交易日完整行情。
+  tick(0);
+  phase('trading', today + ' 09:30');
+  tick(1);
+  response = today + ' 09:31';
+  tick(1, 60000);
+  assert.equal(STATE._minuteViewAttempt.complete, true);
+
+  phase('break', today + ' 11:30');
+  response = today + ' 11:25';
+  tick(1);
+  response = today + ' 11:30';
+  tick(1, 60000);
+  tick(0, 60000);
+
+  phase('trading', today + ' 13:00');
+  response = null; // 复市请求失败，不能因上一响应是上午而退回长周期频率。
+  tick(1);
+  response = today + ' 13:01';
+  tick(1, 60000);
+  assert.equal(STATE._minuteViewAttempt.complete, true);
+
+  phase('closed', today + ' 15:00');
+  response = today + ' 14:55';
+  tick(1);
+  response = today + ' 15:00';
+  tick(1, 60000);
+  tick(0, 60000);
+
+  // 周五盘中隐藏，跳过收盘切换；周末恢复后补取周五的最终柱。
+  phase('trading', '2026-12-04 13:00');
+  response = '2026-12-04 14:55';
+  tick(1);
+  document.hidden = true;
+  phase('non_trading', '2026-12-04 15:00');
+  tick(0);
+  document.hidden = false;
+  response = '2026-12-04 15:00';
+  tick(1);
+  tick(0, 60000);
+  phase('pre', '2026-12-04 15:00');
+  tick(0, 60000);
+}
+
+// 停牌或持续无数据时，盘外重试有次数上限。
+phase('closed', '2026-12-07 15:00');
+response = null;
+tick(1);
+for (let n = 0; n < 5; n++) tick(1, 60000);
+tick(0, 60000);
+
+// 左端标签的分时最后一根为 14:59，同样算完整。
+phase('closed', '2026-12-08 15:00');
+STATE.intradayAxis = {slots: ['14:59']};
+response = '2026-12-08 14:59';
+tick(1);
+tick(0, 60000);
+""")
+
     def test_slots_cover_the_whole_session(self):
         """240 个槽、无重复、午休是 11:30 → 13:01 的跳变 (末相位, AlphaFeed 实测口径)。"""
         out = self._run("""
@@ -348,13 +449,15 @@ process.stdout.write(JSON.stringify({
     def test_switch_period_renders_cached_intraday_while_update_is_pending(self):
         functions = ("switchPeriod", "klineRenderKey", "sameKlineBars", "renderFetchedKline", "renderIntraday",
                      "intradaySessionSlots", "intradayPad", "intradayAvgLabel",
-                     "fetchIntraday", "unpackChartRows")
+                     "fetchIntraday", "unpackChartRows", "minuteViewSessionKey",
+                     "beginMinuteViewRequest", "finishMinuteViewRequest")
         script = "\n".join(_extract_fn(self.src, name) for name in functions) + """
 const noop = () => {}, closePriceInput = noop, flushPendingSave = noop, leaveDrawingView = noop, syncSymbolUrl = noop,
       ensureQuoteStream = noop, applySidePanels = noop, markFirstChart = noop,
       redrawDrawings = noop, cacheGridRects = noop, refreshPriceTagLayout = noop,
       fetchDepth = noop, _cleanLocalStorage = noop, showToast = message => { throw Error(message); };
 const STATE = {symbol: '000001.SH', period: '1d'}, ALL_PERIODS = ['1d', 'intraday'];
+const marketClock = {state: {phase: 'trading', today: '2026-11-25'}};
 const daily = {symbol: STATE.symbol, period: '1d', klines: [{date:'2026-11-25', close:3476}]};
 const minute = {symbol: STATE.symbol, date:'2026-11-25', is_index: true, version:'v1',
                 bars: [{time:'09:31', close:3500, avg_price:3500}]};

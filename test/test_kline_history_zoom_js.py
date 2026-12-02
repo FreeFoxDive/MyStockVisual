@@ -111,7 +111,7 @@ async function probe(period, position, panels = []) {
     const initialCount = position === 'resetNearLeft' ? 245 : 300;
     const data = { symbol, period, meta, klines: all.slice(-initialCount), request_count: 900, has_more: true };
     Object.assign(STATE, { chart, symbol, period, adjust: 'forward', klineData: data,
-      draw: { autoLines: position === 'future' || position === 'resetFuture' }, _periodSwitching: true, _initResized: true,
+      draw: { autoLines: ['future', 'resetFuture', 'liveAppendFuture'].includes(position) }, _periodSwitching: true, _initResized: true,
       _drawnKlineWindow: null, _klineZoomRevision: 0 });
     let deliver, requests = 0;
     globalThis.fetch = async url => {
@@ -128,6 +128,17 @@ async function probe(period, position, panels = []) {
       // 让主页的真实 dblclick / dataZoom 监听器绑定到这个 SSR 图表。
       globalThis.echarts = { init: () => chart };
       initChart();
+    }
+    if (position.startsWith('liveAppend')) {
+      data.klines.pop(); // 先显示昨收，再收到开盘首柱。
+      renderFetchedKline(data);
+      if (position === 'liveAppendHistory') chart.dispatchAction({ type: 'dataZoom', startValue: 50, endValue: 129 });
+      const before = viewport();
+      data.klines.push({ ...all.at(-1), macd_dif: 0.8, kdj_k: 75 });
+      requestBarPatchDraw();
+      await nextFrame();
+      const point = name => chart.getModel().getSeriesByName(name)[0].option.data.at(-1);
+      return {before, after: viewport(), today: all.at(-1).date, dif: point('DIF'), k: point('K')};
     }
     if (position === 'indicatorRefresh') {
       // Node 默认跳过动画，打开浏览器动画路径以便观察 ZRender 的实际线段。
@@ -330,7 +341,11 @@ async function probe(period, position, panels = []) {
   const indicators = await probe('1d', 'indicatorRefresh', ['kdj', 'rsi', 'wr', 'cci', 'macd', 'obv', 'bias', 'premium']);
   const correction = await probe('1d', 'indicatorCorrection', ['kdj']);
   const polyHistory = await probe('30m', 'polyHistory');
-  console.log(JSON.stringify({ pages: results, roundTrips, resets, nearLeft, gestureReset, indicators, correction, polyHistory }));
+  const liveAppend = {};
+  for (const pos of ['liveAppend', 'liveAppendFuture', 'liveAppendHistory']) {
+    liveAppend[pos] = await probe('1d', pos, ['macd', 'kdj']);
+  }
+  console.log(JSON.stringify({ pages: results, roundTrips, resets, nearLeft, gestureReset, indicators, correction, polyHistory, liveAppend }));
 })().catch(error => { console.error(error.stack); process.exit(1); });
 """
 
@@ -354,6 +369,19 @@ class KlineHistoryZoomTest(unittest.TestCase):
             "duplicate": False, "patched": {"k": 79, "tooltipMatches": True},
             "corrected": True, "restored": {"k": 65, "tooltipMatches": True}, "repeated": False,
         })
+
+    def test_live_daily_bar_follows_right_edge_and_keeps_history_view(self):
+        for case, frame in self.results["liveAppend"].items():
+            with self.subTest(case=case):
+                before, after = frame["before"], frame["after"]
+                self.assertEqual(frame["dif"], 0.8)
+                self.assertEqual(frame["k"], 75)
+                if case == "liveAppendHistory":
+                    self.assertEqual(after, before)
+                else:
+                    self.assertEqual(after["last"], frame["today"])
+                    self.assertEqual(after["slots"], before["slots"])
+                    self.assertEqual(after["future"], before["future"])
 
     def test_older_pages_preserve_window_and_candle_width(self):
         for case, pages in self.results["pages"].items():

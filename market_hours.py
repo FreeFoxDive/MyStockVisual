@@ -334,6 +334,25 @@ def current_minute_bar_end(now: datetime, minutes: int) -> datetime | None:
     return min(close, start + ((now - start) // interval + 1) * interval)
 
 
+def minute_chart_phase(now: datetime) -> str:
+    """分钟图缓存跨相位失效，上午与下午各自计算。"""
+    phase = session_phase(now)
+    if phase == "trading":
+        return "afternoon" if now.time() >= wall_time(*_PM_START) else "morning"
+    return phase
+
+
+def minute_chart_target(now: datetime) -> datetime | None:
+    """分钟图在当前时段应至少加载到的北京时间。"""
+    phase = minute_chart_phase(now)
+    hour_minute = {"morning": _AM_START, "break": _AM_END,
+                   "afternoon": _PM_START, "closed": _PM_END}.get(phase)
+    if hour_minute:
+        return _at(now, hour_minute)
+    day = now.date() - timedelta(days=phase in ("pre", "auction"))
+    return _at(last_trading_day(day), _PM_END)
+
+
 def next_session_open(now: datetime | None = None) -> datetime | None:
     """下一个连续竞价开盘时刻: 今日 09:30 / 今日 13:00 / 次交易日 09:30。
 
@@ -429,6 +448,7 @@ def market_status(now: datetime | None = None) -> dict:
         "is_trading_day": is_trading_day(now),
         "in_session": in_session(now),
         "session_phase": phase,
+        "minute_chart_target": _fmt_dt(minute_chart_target(now)),
         "is_auction": phase == "auction",
         "quote_live": live,
         "stream_allowed": stream_ok,

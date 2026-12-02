@@ -369,7 +369,7 @@ const liveQuotes = {get: () => null};
 const document = {getElementById: () => ({})};
 const localStorage = {setItem() {}};
 const noOp = () => {};
-const cancelPremium = noOp, gapsEnabledForPeriod = noOp, markClosedDailyBar = noOp,
+const cancelPremium = noOp, gapsEnabledForPeriod = noOp, markClosedDailyBar = noOp, finishMinuteViewRequest = noOp,
   syncAdjustMeta = noOp, ensureQuoteStream = noOp, adoptKlineQuoteStamp = noOp,
   applyPremiumToKlines = noOp, reconcileLiveBars = noOp, _cleanLocalStorage = noOp,
   updateInfo = noOp, fetchPremium = noOp;

@@ -29,6 +29,7 @@ CLOSE_CHECKS = (wall_time(15, 1), wall_time(15, 2), wall_time(15, 5))
 CLOSE_TIME = wall_time(15)
 MORNING_START = wall_time(9, 30)
 MORNING_END = wall_time(11, 30)
+MORNING_END_EXCLUSIVE = wall_time(11, 31)  # Keep exchange snapshots stamped within the 11:30 minute.
 CLOSE_FIELDS = ("open", "high", "low", "last_price", "prev_close", "volume", "amount")
 CST = timezone(timedelta(hours=8))
 ARCHIVE = Path(__file__).resolve().parent / ".cache" / "quote_close.json.gz"
@@ -101,7 +102,7 @@ class SnapshotWorker:
             status = "live" if fresh else "last_quote"
         elif phase == "break":
             exchange_time = datetime.fromtimestamp(quote["timestamp"], CST).time()
-            status = ("midday" if quote["quote_trade_date"] == day and MORNING_START <= exchange_time <= MORNING_END
+            status = ("midday" if quote["quote_trade_date"] == day and MORNING_START <= exchange_time < MORNING_END_EXCLUSIVE
                       else "last_quote")
         elif phase == "closed":
             if quote["quote_trade_date"] != day or status != "close_confirmed":
@@ -150,7 +151,7 @@ class SnapshotWorker:
                 if day == expected_day:
                     if after_close and exchange_clock >= CLOSE_TIME:
                         matched += 1
-                    if MORNING_START <= exchange_clock <= MORNING_END:
+                    if MORNING_START <= exchange_clock < MORNING_END_EXCLUSIVE:
                         morning_latest = max(morning_latest or exchange_time, exchange_time)
                 old = rows.get(symbol)
                 if old and timestamp < old["timestamp"]:
@@ -275,7 +276,7 @@ class SnapshotWorker:
             if self.midday_keys.get(pool) == day:
                 continue
             latest = self.morning_latest.get(pool)
-            if ((latest is not None and cutoff <= latest <= morning_end)
+            if ((latest is not None and cutoff <= latest < morning_end + timedelta(minutes=1))
                     or self._fetch(pool, day, require_today=True)):
                 self.midday_keys[pool] = day
 

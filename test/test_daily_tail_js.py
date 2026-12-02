@@ -43,7 +43,7 @@ class DailyTailJsTest(unittest.TestCase):
         self.assertIsNotNone(const, "缺少 BAR_OHLCV_KEYS")
         names = (
             "extractBarQuoteStamp", "isSnapshotNewerThanTail", "quoteStampFromQuote",
-            "isQuoteFreshForDailyBar",
+            "isQuoteFreshForDailyBar", "matchBarIndex",
         )
         return const.group(0) + "\n" + "\n".join(self._extract(n) for n in names) + "\n"
 
@@ -95,6 +95,99 @@ class DailyTailJsTest(unittest.TestCase):
         self.assertEqual(last["close"], 11.0)
         self.assertEqual(last["ma5"], 10.7)
         self.assertEqual(last["premium"], 1.23, "合并不得丢掉服务端未提供的原字段")
+
+    def test_update_aggregate_date_in_place_until_next_period(self):
+        for period, last, today, next_period in (
+            ("1w", "2026-12-01", "2026-12-02", "2026-12-07"),
+            ("1M", "2026-12-01", "2026-12-02", "2027-01-04"),
+            ("1w", "2026-12-30", "2027-01-01", "2027-01-04"),
+        ):
+            with self.subTest(period=period, last=last):
+                bars = [{"date": today, "close": 11}, {"date": next_period, "close": 12}]
+                out = self._run_apply([{"date": last, "close": 10}], bars, period=period)
+                self.assertEqual(out["klines"], bars)
+
+    def test_off_session_recovery_polls_tail_when_same_day_snapshot_arrives(self):
+        names = ("refreshSessionKline", "refreshHeldQuote", "sessionKlineQuoteTime", "extractBarQuoteStamp",
+                 "isSnapshotNewerThanTail", "quoteStampFromQuote")
+        js = "\n".join(map(self._extract, names)) + """
+const assert = require('node:assert/strict');
+const document = {hidden: false};
+const day = '2026-12-02', symbol = '600900.SH';
+const timestamp = (time, date = day) => Date.parse(date + 'T' + time + '+08:00') / 1000;
+const VisualMarketStore = {stamp: v => Number(v || 0) * 1000};
+const marketClock = {state: {phase: 'break', today: day}};
+const chartWindowKey = data => [data.symbol, data.period, data.meta.adjust].join(':');
+const calls = [];
+let quote, now = 10000;
+Date.now = () => now;
+const liveQuotes = {get: () => quote, poll: (...args) => calls.push(args)};
+const STATE = {symbol, _marketLoadedSymbol: symbol, period: '1d', adjust: 'forward', klineData: {
+    symbol, period: '1d', meta: {adjust: 'forward', source: 'daily_chart'}, klines: [{date: '2026-12-01'}],
+}};
+const data = STATE.klineData;
+function setPhase(phase) { marketClock.state.phase = phase; }
+function expectPolls(count) {
+  const before = calls.length;
+  refreshSessionKline();
+  refreshSessionKline();
+  assert.equal(calls.length - before, count);
+  if (count) assert.deepEqual(calls.at(-1), ['bars', [symbol], true]);
+}
+expectPolls(0);
+quote = {quote_status: 'last_quote', quote_trade_date: day, timestamp: timestamp('11:30:01'), volume: 500};
+expectPolls(0);
+quote.quote_status = 'midday';
+expectPolls(1);
+
+// 逐标的快照先到达旧交易日、集合竞价或异常午休时间，再到达当天有效报价。
+STATE._sessionBarAttempt = null;
+for (const ts of [timestamp('15:00:00', '2026-12-01'), timestamp('09:25:00'), timestamp('12:00:00')]) {
+  quote = {timestamp: ts, volume: 500};
+  expectPolls(0);
+}
+quote.timestamp = timestamp('11:30:01');
+expectPolls(1);
+setPhase('closed');
+quote.timestamp = timestamp('15:00:00');
+expectPolls(1);
+
+now += 60000;
+quote = {timestamp: timestamp('14:57:00'), volume: 500};
+const before = calls.length;
+refreshHeldQuote();
+refreshHeldQuote();
+assert.equal(calls.length, before + 1);
+assert.deepEqual(calls.at(-1), ['quote', [symbol], true, true]);
+quote.timestamp = timestamp('15:00:00');
+now += 60000;
+refreshHeldQuote();
+assert.equal(calls.length, before + 1);
+
+for (const period of ['1w', '1M']) {
+  STATE.period = data.period = period;
+  data.klines = [{date: day}];
+  setPhase('break');
+  data._lastTailQuoteStamp = {date: day, ts: timestamp('11:15:00'), rev: 1};
+  quote = {quote_status: 'midday', quote_trade_date: day, timestamp: timestamp('11:30:01'), volume: 600, _revision: 2};
+  expectPolls(1);
+  data._lastTailQuoteStamp = quoteStampFromQuote(quote, day);
+  now += 60000;
+  expectPolls(0);
+
+  setPhase('closed');
+  quote = {quote_status: 'close_confirmed', quote_trade_date: day, timestamp: timestamp('15:00:00'), volume: 900, _revision: 4};
+  data._lastTailQuoteStamp = {...quoteStampFromQuote(quote, day), rev: 3};
+  expectPolls(1);
+  data._lastTailQuoteStamp = extractBarQuoteStamp({source: 'daily_chart', session_phase: 'closed', server_time: day}, day);
+  now += 60000;
+  expectPolls(0);
+  setPhase('non_trading');
+  data._lastTailQuoteStamp = null;
+  expectPolls(0);
+}
+"""
+        run_node(js)
 
     def test_non_trading_day_same_last_bar_is_noop(self):
         # 非交易日: 后端返回的末根 == 图表末根 (最近交易日) → 无变化, 不多一根
@@ -334,6 +427,10 @@ class DailyTailJsTest(unittest.TestCase):
         quote["session_phase"] = "trading"
         import calendar
         from datetime import datetime, timezone
+        quote["timestamp"] = calendar.timegm(datetime(2026, 9, 30, 1, 25, tzinfo=timezone.utc).utctimetuple())
+        out = self._run_patch(state, quote)
+        self.assertFalse(out["changed"], "开盘后转发的集合竞价快照也不能改柱")
+
         later = calendar.timegm(datetime(2026, 9, 30, 2, 0, tzinfo=timezone.utc).utctimetuple())
         state["klineData"]["_lastQuoteStamp"] = {"date": "2026-09-30", "ts": later, "rev": 50}
         quote["timestamp"] = later - 60

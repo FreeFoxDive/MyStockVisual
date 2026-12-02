@@ -115,6 +115,7 @@ def _market_frame() -> str:
     # 前端只有一套解析逻辑, 不因通道不同而出两套口径。
     payload = {
         "session_phase": st["session_phase"],
+        "minute_chart_target": st["minute_chart_target"],
         "time": st["time"],
         "quote_live": st["quote_live"],
         "stream_allowed": st["stream_allowed"],

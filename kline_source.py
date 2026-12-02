@@ -474,7 +474,12 @@ def _minute_fresh(df, *, symbol="", period="1m", intraday=False):
             return (market == "cn"
                     and stamp == market_hours.current_minute_bar_end(now, int(period[:-1])))
         if market == "cn":
-            day = now.date() - timedelta(days=(now.hour, now.minute) < (9, 30))
+            if not market_hours.in_session(stamp, strict=True):
+                return False
+            clock = (now.hour, now.minute)
+            # 首根分时柱可能要到 09:31 才到达。此前允许保留完整的上一交易日。
+            waiting_for_open = intraday and clock == (9, 30) and stamp.date() < now.date()
+            day = now.date() - timedelta(days=clock < (9, 30) or waiting_for_open)
             session = market_hours.last_trading_day(day)
             if session is None:
                 return False
@@ -496,6 +501,8 @@ def _minute_fresh(df, *, symbol="", period="1m", intraday=False):
             if market == "hk" and row["break_start"] <= now < row["break_end"]:
                 end = row["break_start"].tz_convert(zone)
         if not intraday:
+            if market == "cn":
+                return stamp.date() in (earliest, day) and stamp <= end
             return earliest <= stamp.date() <= now.date()
         # During lunch/overnight compare against the previous close instead of wall time.
         tolerance = timedelta(minutes=max(5, int(period[:-1]) + 2))

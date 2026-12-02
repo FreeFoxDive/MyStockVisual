@@ -211,7 +211,7 @@ class QuoteSseTest(unittest.TestCase):
         with mock.patch.object(self.stream.market, "fetch_quotes", return_value={}):
             _resp, frames = self._frames(f"/api/stream/quotes?symbols={SYM}", n=2)
         payload = json.loads(frames[1][len("event: market\ndata: "):])
-        for key in ("session_phase", "quote_live", "in_session", "is_trading_day",
+        for key in ("session_phase", "minute_chart_target", "quote_live", "in_session", "is_trading_day",
                     "next_open_at", "next_open_in_sec", "next_live_at", "next_live_in_sec",
                     "stream_allowed", "calendar_source"):
             self.assertIn(key, payload, f"相位帧应带 {key} (与 /api/ping 同一份口径)")

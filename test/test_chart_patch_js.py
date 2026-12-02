@@ -18,32 +18,6 @@ function buildMacdHistPoint(k, colors) {
   };
 }
 
-function appendIndicatorSeriesPatches(seriesPatch, klines, panels) {
-  panels.forEach((p) => {
-    if (p === 'macd') {
-      seriesPatch.push(
-        { name: 'DIF', data: klines.map((k) => k.macd_dif) },
-        { name: 'DEA', data: klines.map((k) => k.macd_dea) },
-        { name: 'MACD柱', data: klines.map((k) => buildMacdHistPoint(k, input.colors)) },
-      );
-    } else if (p === 'kdj') {
-      seriesPatch.push(
-        { name: 'K', data: klines.map((k) => k.kdj_k) },
-        { name: 'D', data: klines.map((k) => k.kdj_d) },
-        { name: 'J', data: klines.map((k) => k.kdj_j) },
-      );
-    } else if (p === 'rsi') {
-      seriesPatch.push(
-        { name: 'RSI1', data: klines.map((k) => k.rsi6) },
-        { name: 'RSI2', data: klines.map((k) => k.rsi12) },
-        { name: 'RSI3', data: klines.map((k) => k.rsi24) },
-      );
-    } else if (p === 'atr') {
-      seriesPatch.push({ name: 'ATR(14)', data: klines.map((k) => k.atr14) });
-    }
-  });
-}
-
 function patchIndicatorLastPoints(seriesPatch, k, lastIdx, seriesByName, klines, panels, channelEnabled) {
   const copyLast = (name, point) => {
     const s = seriesByName[name];
@@ -75,10 +49,6 @@ const colors = input.colors;
 let result;
 if (mode === 'hist') {
   result = buildMacdHistPoint(k, colors);
-} else if (mode === 'append') {
-  const sp = [];
-  appendIndicatorSeriesPatches(sp, klines, panels);
-  result = sp;
 } else if (mode === 'patchLast') {
   const sp = [];
   patchIndicatorLastPoints(sp, k, klines.length - 1, seriesByName, klines, panels, channelEnabled);
@@ -123,24 +93,6 @@ class TestChartPatchJs(unittest.TestCase):
             "k": {"macd_hist": -0.3},
         })
         self.assertEqual(out["itemStyle"]["color"], self.COLORS["down"])
-
-    def test_append_indicator_series_macd_kdj(self):
-        klines = [
-            {"macd_dif": 1, "macd_dea": 0.5, "macd_hist": 0.2, "kdj_k": 50, "kdj_d": 48, "kdj_j": 54},
-            {"macd_dif": 1.1, "macd_dea": 0.6, "macd_hist": -0.1, "kdj_k": 51, "kdj_d": 49, "kdj_j": 55},
-        ]
-        out = _run_chart_patch({
-            "mode": "append",
-            "colors": self.COLORS,
-            "klines": klines,
-            "panels": ["macd", "kdj"],
-        })
-        names = [s["name"] for s in out]
-        self.assertIn("DIF", names)
-        self.assertIn("MACD柱", names)
-        self.assertIn("K", names)
-        dif = next(s for s in out if s["name"] == "DIF")
-        self.assertEqual(len(dif["data"]), 2)
 
     def test_patch_indicator_last_points(self):
         klines = [

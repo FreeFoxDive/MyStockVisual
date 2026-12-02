@@ -1910,10 +1910,15 @@ function refreshHeldQuote(force = false) {
   const quote = liveQuotes.get(symbol);
   const awaitingPool = quote?.snapshot_received_at || !quote ||
     ['close_pending', 'last_quote'].includes(quote.quote_status);
-  const needsUpdate = awaitingPool && (
+  // 逐标的模式只含交易所时间。即使已拿到当天的旧快照，也要读缓存等尾盘更新。
+  const legacyTail = !quote?.quote_status && /\.(SH|SZ|BJ)$/.test(symbol)
+    && ['1d', '1w', '1M'].includes(STATE.period)
+    && (phase === 'break' || phase === 'closed')
+    && sessionKlineQuoteTime(quote, today).slice(11, 16) < (phase === 'break' ? '11:30' : '15:00');
+  const needsUpdate = legacyTail || (awaitingPool && (
     (phase === 'closed' && (quote?.quote_status !== 'close_confirmed' || quote?.quote_trade_date !== today)) ||
     (phase === 'break' && quote?.quote_status !== 'midday')
-  );
+  ));
   if (!force && (!needsUpdate || Date.now() - (STATE._heldQuoteAt || 0) < 60000)) return;
   STATE._heldQuoteAt = Date.now();
   liveQuotes.poll('quote', [symbol], true, !force);
@@ -1948,6 +1953,93 @@ function refreshClosedDailyBar() {
   if (STATE._closeBarAttempt?.key === key && Date.now() - STATE._closeBarAttempt.at < 60e3) return;
   STATE._closeBarAttempt = { key, at: Date.now() };
   fetchData({ silent: true });
+}
+
+function sessionKlineQuoteTime(quote, day) {
+  const ms = VisualMarketStore.stamp(quote?.timestamp);
+  if (!ms || (quote.quote_trade_date && quote.quote_trade_date !== day)) return '';
+  const time = new Date(ms + 8 * 3600000).toISOString().slice(0, 16);
+  return time.slice(0, 10) === day ? time : '';
+}
+
+function refreshSessionKline() {
+  const { phase, today } = marketClock.state;
+  const data = STATE.klineData;
+  const symbol = STATE.symbol;
+  if (!['break', 'closed'].includes(phase) || !/\.(SH|SZ|BJ)$/.test(symbol)
+      || document.hidden || STATE._foregroundLoading
+      || data?.symbol !== symbol || data.period !== STATE.period || data.meta?.adjust !== STATE.adjust
+      || STATE.adjust === 'hfq' || (data.period !== '1d' && data.meta.source !== 'daily_chart')) return;
+  const quote = liveQuotes.get(symbol);
+  const statuses = phase === 'break' ? ['midday']
+    : (data.period === '1d' ? ['close_pending'] : ['close_pending', 'close_confirmed']);
+  if (!(quote?.volume > 0) || (quote.quote_status && !statuses.includes(quote.quote_status))) return;
+  const time = sessionKlineQuoteTime(quote, today).slice(11, 16);
+  if (time < '09:30' || (phase === 'break' && time > '11:30')) return;
+  const lastDate = data.klines.at(-1)?.date;
+  if (!lastDate || lastDate > today) return;
+  // 日K快照可先补 OHLCV，指标仍以服务端尾柱所用的快照为准。
+  const used = data._lastTailQuoteStamp;
+  if (lastDate === today && (used?.final ||
+      (used?.ts && !isSnapshotNewerThanTail(quoteStampFromQuote(quote, today), used)))) return;
+  const key = chartWindowKey(data) + ':' + today + ':' + phase;
+  const now = Date.now();
+  if (STATE._sessionBarAttempt?.key === key && now - STATE._sessionBarAttempt.at < 60e3) return;
+  STATE._sessionBarAttempt = { key, at: now };
+  liveQuotes.poll('bars', [symbol], true);
+}
+
+function minuteViewSessionKey() {
+  const { minuteChartTarget } = marketClock.state;
+  return minuteChartTarget && /\.(SH|SZ|BJ)$/.test(STATE.symbol)
+    ? `${STATE.symbol}:${STATE.period}:${minuteChartTarget}` : null;
+}
+
+function beginMinuteViewRequest() {
+  const key = minuteViewSessionKey();
+  if (!key) return null;
+  const previous = STATE._minuteViewAttempt;
+  const sameSession = previous?.key === key;
+  const attempt = {
+    key, target: marketClock.state.minuteChartTarget,
+    count: sameSession ? previous.count + 1 : 1, complete: sameSession && previous.complete,
+  };
+  STATE._minuteViewAttempt = attempt;
+  return attempt;
+}
+
+function finishMinuteViewRequest(attempt, data) {
+  if (!attempt || attempt !== STATE._minuteViewAttempt) return;
+  let last = data.klines?.at(-1)?.date;
+  let target = attempt.target.slice(0, 16);
+  if (data.bars) {
+    last = data.date + ' ' + data.bars.at(-1)?.time;
+    // 分时同时支持左端标签，全天槽位判定与绘图使用同一份结果。
+    if (STATE.intradayAxis?.slots.at(-1) === '14:59') {
+      target = target.replace(/ (11:30|15:00)$/, (_, time) => time === '11:30' ? ' 11:29' : ' 14:59');
+    }
+  }
+  if (last) attempt.complete = last.slice(0, 16) >= target;
+}
+
+function refreshMinuteView() {
+  const { period, symbol } = STATE;
+  const intraday = period === 'intraday';
+  if ((!intraday && !MINUTE_PERIODS.includes(period)) || document.hidden || STATE._foregroundLoading
+      || STATE._intradayLoading || STATE._marketLoadedSymbol !== symbol) return;
+  const key = minuteViewSessionKey();
+  const attempt = STATE._minuteViewAttempt;
+  const trading = key ? marketClock.state.phase === 'trading' : canAutoRefresh();
+  const elapsed = Date.now() - (STATE._lastBarAt || 0);
+  const sessionChanged = key && attempt?.key !== key;
+  // 时段切换先取一次。成功覆盖该时段之前，每分钟重试；盘外最多六次。
+  if (!sessionChanged && key && !attempt.complete) {
+    if (elapsed < INTRADAY_REFRESH_MS || (!trading && attempt.count >= 6)) return;
+  } else if (!sessionChanged && (!trading || elapsed < (intraday ? INTRADAY_REFRESH_MS : MINUTE_REFRESH_MS[period]))) {
+    return;
+  }
+  if (intraday) fetchIntraday();
+  else fetchData({ silent: true });
 }
 
 /** 该不该自动刷新行情 (服务端时段口径优先, 浏览器时钟只作兜底)。 */
@@ -2999,6 +3091,7 @@ async function fetchData(opts) {
     ? closeBarQuoteKey(liveQuotes.get(symbol), today) : null;
   const fetchTs = ++STATE._requestSeq; STATE._fetchTs = fetchTs;
   STATE._lastBarAt = Date.now();
+  const minuteAttempt = MINUTE_PERIODS.includes(period) ? beginMinuteViewRequest() : null;
   if (!silent) STATE._foregroundLoading = true;
   cancelPremium();
   const chipsView = symbol + ':' + period;
@@ -3097,6 +3190,7 @@ async function fetchData(opts) {
     syncAdjustMeta(data);
     ensureQuoteStream();
     STATE.klineData = data;
+    finishMinuteViewRequest(minuteAttempt, data);
     adoptKlineQuoteStamp(STATE.klineData);
     const liveQ = liveQuotes.get(data.symbol, 'quote');
     if (liveQ) patchTodayBarOhlcv(liveQ, data.symbol);
@@ -4268,10 +4362,13 @@ function extractBarQuoteStamp(meta, barDate, fallbackRev) {
   const revRaw = (m.today_quote_revision != null && m.today_quote_revision !== '')
     ? m.today_quote_revision : fallbackRev;
   const rev = Number(revRaw);
+  const day = barDate ? String(barDate).slice(0, 10) : '';
   return {
-    date: barDate ? String(barDate).slice(0, 10) : '',
+    date: day,
     ts: Number.isFinite(ts) && ts > 0 ? ts : 0,
     rev: Number.isFinite(rev) && rev > 0 ? rev : 0,
+    ...(m.source === 'daily_chart' && m.session_phase === 'closed' && !ts
+        && day && day === m.server_time?.slice(0, 10) ? {final: true} : {}),
   };
 }
 
@@ -4317,7 +4414,7 @@ function isQuoteFreshForDailyBar(q, meta) {
 function adoptKlineQuoteStamp(data) {
   if (!data || !Array.isArray(data.klines) || !data.klines.length) return;
   const last = data.klines[data.klines.length - 1];
-  data._lastQuoteStamp = extractBarQuoteStamp(data.meta, last.date, data._revision);
+  data._lastQuoteStamp = data._lastTailQuoteStamp = extractBarQuoteStamp(data.meta, last.date, data._revision);
 }
 
 /** 用同日快照刷新后端已经产出的当日 bar 的 OHLCV。
@@ -4337,6 +4434,7 @@ function patchTodayBarOhlcv(q, symbol = STATE.symbol) {
   if (Number.isFinite(ts) && ts > 0) {
     const ms = ts > 1e12 ? ts : ts * 1000;
     const d = new Date(ms + 8 * 3600 * 1000);
+    if (d.getUTCHours() * 60 + d.getUTCMinutes() < 9 * 60 + 30) return false;
     const p = (n) => String(n).padStart(2, '0');
     day = d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate());
   } else {
@@ -4460,15 +4558,18 @@ function applyServerBars(bars, frame) {
     const last = klines[klines.length - 1];
     const lastDate = String(last.date).slice(0, 10);
     const tailStamp = extractBarQuoteStamp(meta, d, frame && frame._revision);
-    if (d > lastDate) {
+    // 周/月柱按期内末个交易日标记，日期前进时仍可能是同一根柱。
+    if (d > lastDate && matchBarIndex([d], lastDate, STATE.period) < 0) {
       klines.push(stitched ? { ...bar } : bar);
       if (stitched) updateHistoryObv(klines, klines.length - 1);
       changed = true;
-      if (STATE.period === '1d') STATE.klineData._lastQuoteStamp = tailStamp;
-    } else if (d === lastDate) {
+      STATE.klineData._lastQuoteStamp = tailStamp;
+      STATE.klineData._lastTailQuoteStamp = tailStamp;
+    } else if (d >= lastDate) {
       const protect = STATE.period === '1d' && adjust !== 'hfq'
         && isSnapshotNewerThanTail(STATE.klineData._lastQuoteStamp, tailStamp);
       const before = JSON.stringify(last);
+      STATE.klineData._lastTailQuoteStamp = tailStamp;
       if (protect) {
         const keep = {};
         BAR_OHLCV_KEYS.forEach((k) => { keep[k] = last[k]; });
@@ -4476,7 +4577,7 @@ function applyServerBars(bars, frame) {
         BAR_OHLCV_KEYS.forEach((k) => { if (keep[k] !== undefined) last[k] = keep[k]; });
       } else {
         Object.assign(last, bar);
-        if (STATE.period === '1d') STATE.klineData._lastQuoteStamp = tailStamp;
+        STATE.klineData._lastQuoteStamp = tailStamp;
       }
       if (stitched) updateHistoryObv(klines, klines.length - 1);
       if (JSON.stringify(last) !== before) changed = true;
@@ -4500,65 +4601,6 @@ function buildMacdHistPoint(k) {
     value: k.macd_hist,
     itemStyle: { color: (k.macd_hist || 0) >= 0 ? C().up : C().down },
   };
-}
-
-function appendChannelSeriesPatches(seriesPatch, klines) {
-  if (!STATE.channelEnabled || !isElderPeriod(STATE.period)) return;
-  const ema13Arr = klines.map((k) => k.ema13);
-  const atrArr = klines.map((k) => k.atr14);
-  [1, 2, 3].forEach((mult) => {
-    const upper = klines.map((k, i) => (ema13Arr[i] != null && atrArr[i] != null ? ema13Arr[i] + mult * atrArr[i] : null));
-    const lower = klines.map((k, i) => (ema13Arr[i] != null && atrArr[i] != null ? ema13Arr[i] - mult * atrArr[i] : null));
-    seriesPatch.push({ name: `+${mult}ATR`, data: upper });
-    seriesPatch.push({ name: `-${mult}ATR`, data: lower });
-  });
-}
-
-function appendIndicatorSeriesPatches(seriesPatch, klines, panels) {
-  panels.forEach((p) => {
-    if (p === 'macd') {
-      seriesPatch.push(
-        { name: 'DIF', data: klines.map((k) => k.macd_dif) },
-        { name: 'DEA', data: klines.map((k) => k.macd_dea) },
-        { name: 'MACD柱', data: klines.map((k) => buildMacdHistPoint(k)) },
-      );
-    } else if (p === 'kdj') {
-      seriesPatch.push(
-        { name: 'K', data: klines.map((k) => k.kdj_k) },
-        { name: 'D', data: klines.map((k) => k.kdj_d) },
-        { name: 'J', data: klines.map((k) => k.kdj_j) },
-      );
-    } else if (p === 'rsi') {
-      seriesPatch.push(
-        { name: 'RSI1', data: klines.map((k) => k.rsi6) },
-        { name: 'RSI2', data: klines.map((k) => k.rsi12) },
-        { name: 'RSI3', data: klines.map((k) => k.rsi24) },
-      );
-    } else if (p === 'atr') {
-      seriesPatch.push({ name: 'ATR(14)', data: klines.map((k) => k.atr14) });
-    } else if (p === 'obv') {
-      seriesPatch.push(
-        { name: 'OBV', data: klines.map((k) => k.obv) },
-        { name: 'MAOBV', data: klines.map((k) => k.maobv) },
-      );
-    } else if (p === 'wr') {
-      seriesPatch.push({ name: 'WR14', data: klines.map((k) => k.wr14) });
-    } else if (p === 'cci') {
-      seriesPatch.push({ name: 'CCI14', data: klines.map((k) => k.cci14) });
-    } else if (p === 'bias') {
-      seriesPatch.push(
-        { name: 'BIAS6', data: klines.map((k) => k.bias6) },
-        { name: 'BIAS12', data: klines.map((k) => k.bias12) },
-        { name: 'BIAS24', data: klines.map((k) => k.bias24) },
-      );
-    } else if (p === 'dmi') {
-      seriesPatch.push(
-        { name: '+DI', data: klines.map((k) => k.dmi_pdi) },
-        { name: '-DI', data: klines.map((k) => k.dmi_mdi) },
-        { name: 'ADX', data: klines.map((k) => k.dmi_adx) },
-      );
-    }
-  });
 }
 
 function patchIndicatorLastPoints(seriesPatch, k, lastIdx, seriesByName, klines) {
@@ -4646,6 +4688,8 @@ function patchLastBarOnChart() {
       || (data.meta?.adjust || STATE.adjust) !== STATE.adjust || STATE._drawnKlineWindow?.key !== chartWindowKey(data)
       || !data.klines?.length) return false;
   const klines = data.klines;
+  // 新交易日改变横轴。沿用完整重绘的视窗逻辑，贴右时跟上新柱，回看时保留原日期。
+  if (STATE._drawnKlineWindow.dates.length !== klines.length) return updateChart(false);
   const lastIdx = klines.length - 1;
   const k = klines[lastIdx];
   const impulseOn = STATE.impulseEnabled && isElderPeriod(STATE.period);
@@ -4657,41 +4701,11 @@ function patchLastBarOnChart() {
   const klineS = seriesByName['K线'];
   if (!klineS || !klineS.data) return false;
 
-  const curLen = klineS.data.length;
-  if (curLen > klines.length) return false;
+  if (klineS.data.length !== klines.length) return false;
 
   const patchOpts = { lazyUpdate: true, silent: true };
   layoutPriceTagSlots(klines);
   const markLine = buildKlineMarkLines(klines);
-
-  if (curLen < klines.length) {
-    const dates = klines.map((x) => x.date);
-    const xAxisPatch = (opt.xAxis || []).map(() => ({ data: dates }));
-    const panels = getIndicatorPanels();
-    const klinePatch = { name: 'K线', data: klines.map((kk) => buildOhlcPoint(kk, impulseOn)) };
-    const gapMark = buildGapMarkArea(klines, dates);
-    klinePatch.markArea = gapMark || { data: [] };
-    klinePatch.markLine = markLine;
-    const eff = effectiveMaBoll(klines);
-    const seriesPatch = [
-      klinePatch,
-      ...eff.ma.map((arr, i) => ({ name: `MA${STATE.maPeriods[i]}`, data: arr })),
-    ];
-    appendChannelSeriesPatches(seriesPatch, klines);
-    if (document.getElementById('chk-boll').checked) {
-      [['BOLL中轨', eff.boll.mid], ['BOLL上轨', eff.boll.up], ['BOLL下轨', eff.boll.low]]
-        .forEach(([name, arr]) => { if (seriesByName[name]) seriesPatch.push({ name, data: arr }); });
-    }
-    if (seriesByName['成交量']) {
-      seriesPatch.push({ name: '成交量', data: klines.map((kk) => buildVolPoint(kk)) });
-      seriesPatch.push({ name: 'VOL MA5', data: klines.map((kk) => kk.vol_ma5) });
-      seriesPatch.push({ name: 'VOL MA10', data: klines.map((kk) => kk.vol_ma10) });
-      seriesPatch.push({ name: 'VOL MA20', data: klines.map((kk) => kk.vol_ma20) });
-    }
-    appendIndicatorSeriesPatches(seriesPatch, klines, panels);
-    chart.setOption({ animation: false, xAxis: xAxisPatch, series: seriesPatch }, patchOpts);
-    return true;
-  }
 
   const copyLast = (name, point) => {
     const s = seriesByName[name];
@@ -5529,6 +5543,7 @@ async function fetchIntraday(opts) {
   const fetchTs = (STATE._intraFetchTs || 0) + 1; STATE._intraFetchTs = fetchTs;
   STATE._intradayLoading = true;
   STATE._lastBarAt = Date.now();
+  const minuteAttempt = beginMinuteViewRequest();
 
   if (!mem) {
     try {
@@ -5562,7 +5577,10 @@ async function fetchIntraday(opts) {
     const packed = unpackChartRows(id);
     if (packed) {
       if (id.delta && (!base || base.date !== id.date)) return;
-      if (id.delta && !packed.length) return;
+      if (id.delta && !packed.length) {
+        finishMinuteViewRequest(minuteAttempt, base);
+        return;
+      }
       const bars = new Map((id.delta ? base.bars : []).map(bar => [bar.time, bar]));
       packed.forEach(bar => bars.set(bar.time, bar));
       id.bars = [...bars.values()].sort((a, b) => a.time.localeCompare(b.time));
@@ -5575,6 +5593,7 @@ async function fetchIntraday(opts) {
     else if (base?.date === id.date) id.prev_close ??= base.prev_close;
     STATE.intradayData = id;
     renderIntraday(STATE.intradayData);
+    finishMinuteViewRequest(minuteAttempt, id);
     fetchDepth();  // 五档初始拉取
     // 保存到 localStorage
     try {
@@ -11207,19 +11226,15 @@ document.addEventListener('DOMContentLoaded', () => {
     maybeRefreshHalfKelly();
     refreshChandelierSnapshot();
     refreshRiskDailyAnchor();
+    refreshMinuteView();
     if (!canAutoRefresh()) {
       refreshHeldQuote();
+      refreshSessionKline();
       refreshClosedDailyBar();
       return;
     }
     const now = Date.now();
     ensureQuoteStream();
-    if (STATE.period === 'intraday') {
-      if (now - (STATE._lastBarAt || 0) >= INTRADAY_REFRESH_MS) fetchIntraday();
-    } else if (MINUTE_PERIODS.includes(STATE.period)) {
-      const iv = MINUTE_REFRESH_MS[STATE.period] || 60e3;
-      if (now - (STATE._lastBarAt || 0) >= iv) fetchData({ silent: true });
-    }
     // 筹码分布: 盘中约 60s 重取一次; 成本分布不按 1.25s 快照逐笔重算
     if (isChipPeriod(STATE.period) && document.getElementById('chk-chip').checked
         && now - (STATE._lastChipsAt || 0) >= 60e3) {

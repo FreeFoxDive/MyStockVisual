@@ -184,6 +184,7 @@ class TestDefaultRouting(KlineSourceTestBase):
         mr.assert_called_once_with("600519.SH", "1d", 100, adjust="forward")
 
     def test_minute_defaults_to_alphafeed(self):
+        self.enterContext(mock.patch.object(market.market_hours, "now", return_value=pd.Timestamp("2026-12-02 10:00")))
         with _no_kline_env(), mock.patch.object(
                 market, "_fetch_minute_kline", return_value=_minute_df()) as af:
             _df, src = kline_source.fetch_kline_df("minute", "600519.SH", "1m", 100)
@@ -322,6 +323,7 @@ class TestEnvSwitch(KlineSourceTestBase):
         self.assertEqual(len(df), 10)
 
     def test_minute_period_converted_to_em_format(self):
+        self.enterContext(mock.patch.object(market.market_hours, "now", return_value=pd.Timestamp("2026-12-02 10:00")))
         fake = _fake_akshare(stock_min=_cn_minute_df())
         with _no_kline_env(KLINE_SOURCE_MINUTE="akshare"), \
              mock.patch.dict(sys.modules, {"akshare": fake}):
@@ -422,6 +424,7 @@ class TestFailover(KlineSourceTestBase):
 
     def test_mairui_not_used_for_1m(self):
         # 麦蕊 fsjy 不支持 1m (实测 HTTP 422), 1m 应直接落到 alphafeed
+        self.enterContext(mock.patch.object(market.market_hours, "now", return_value=pd.Timestamp("2026-12-02 10:00")))
         with _no_kline_env(KLINE_SOURCE_MINUTE="mairui,alphafeed"), \
              mock.patch.object(market, "_fetch_mr_minute_kline") as mr, \
              mock.patch.object(market, "_fetch_minute_kline", return_value=_minute_df()):
@@ -569,6 +572,32 @@ class TestMinuteStalenessGuard(KlineSourceTestBase):
         with mock.patch.object(market.market_hours, "now", return_value=datetime(2026, 10, 12, 11)):
             self.assertFalse(kline_source._minute_fresh(df, symbol="600519.SH", intraday=True))
 
+    def test_cn_minute_chart_session_dates_and_opening_grace(self):
+        cases = (
+            ("2026-12-02 09:25", "2026-12-01 15:00", False, True),
+            ("2026-12-02 09:25", "2026-12-02 09:24", False, False),
+            ("2026-12-02 09:30:05", "2026-12-01 15:00", True, True),
+            ("2026-12-02 09:30:05", "2026-12-02 09:31", True, True),
+            ("2026-12-02 09:31", "2026-12-01 15:00", True, False),
+            ("2026-12-02 11:31", "2026-12-02 11:30", True, True),
+            ("2026-12-02 12:00", "2026-12-02 11:45", False, False),
+            ("2026-12-02 10:00", "2026-12-02 09:12", False, False),
+            ("2026-12-02 14:00", "2026-12-02 12:36", False, False),
+            ("2026-12-02 15:30", "2026-12-02 15:10", False, False),
+            ("2026-12-05 12:00", "2026-12-04 12:30", False, False),
+            ("2026-12-02 13:01", "2026-12-02 13:01", True, True),
+            ("2026-12-02 15:01", "2026-12-02 15:00", True, True),
+            ("2026-12-05 12:00", "2026-12-04 15:00", True, True),
+            ("2026-12-05 12:00", "2026-12-05 10:00", False, False),
+            ("2026-10-02 12:00", "2026-09-30 15:00", True, True),
+            ("2026-10-02 12:00", "2026-10-01 15:00", False, False),
+        )
+        for now, stamp, intraday, expected in cases:
+            with self.subTest(now=now, stamp=stamp, intraday=intraday), \
+                 mock.patch.object(market.market_hours, "now", return_value=pd.Timestamp(now)):
+                self.assertEqual(kline_source._minute_fresh(
+                    _minute_df(end=stamp), symbol="600900.SH", intraday=intraday), expected)
+
     def test_normalize_rejects_missing_prices_and_deduplicates_before_count(self):
         df = _minute_df(end="2026-09-30 15:00")
         self.assertIsNone(market._normalize(df[["close"]], prefer_time=True))
@@ -580,6 +609,17 @@ class TestMinuteStalenessGuard(KlineSourceTestBase):
         self.assertTrue(result.index.is_monotonic_increasing)
         self.assertTrue(result.index.is_unique)
         self.assertEqual(result["volume"].iloc[-1], 123.0)
+
+    def test_out_of_session_minute_bar_uses_fallback_source(self):
+        with (
+            _no_kline_env(),
+            mock.patch.object(market.market_hours, "now", return_value=pd.Timestamp("2026-12-02 14:00")),
+            mock.patch.object(market, "_fetch_minute_kline", return_value=_minute_df(end="2026-12-02 12:36")),
+            mock.patch.object(kline_source.AkshareSource, "fetch", return_value=_minute_df(end="2026-12-02 14:00")),
+        ):
+            df, source = kline_source.fetch_kline_df("minute", "600900.SH", "5m", 100)
+        self.assertEqual(source, "akshare")
+        self.assertEqual(df.index[-1], pd.Timestamp("2026-12-02 14:00"))
 
     def test_normalize_repairs_ohlc_float_noise_but_rejects_real_inversions(self):
         times = pd.date_range("2026-12-02 09:32", periods=5, freq="min")
@@ -615,8 +655,9 @@ class TestMinuteStalenessGuard(KlineSourceTestBase):
         self.assertTrue(any("过旧" in line for line in logs.output))
 
     def test_fresh_minute_data_accepted(self):
-        fresh_end = (market.market_hours.now() - pd.Timedelta(days=1)).strftime("%Y-%m-%d %H:%M")
+        fresh_end = "2026-12-01 15:00"
         with _no_kline_env(), \
+             mock.patch.object(market.market_hours, "now", return_value=pd.Timestamp("2026-12-02 10:00")), \
              mock.patch.object(market, "_fetch_minute_kline",
                                return_value=_minute_df(end=fresh_end)) as af, \
              mock.patch.object(kline_source.AkshareSource, "fetch", return_value=None) as ak:

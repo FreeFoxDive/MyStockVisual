@@ -101,13 +101,6 @@ def _today_quote_fields(df):
     return {"today_quote_timestamp": ts, "today_quote_revision": rev}
 
 
-def _tail_omits_today_bar(df, period, adjust):
-    """盘中日K (非后复权) 没拼出今日 bar 时, 不要把这份残缺结果冻进 tail 缓存。"""
-    if period != "1d" or adjust == kline_source.ADJUST_HFQ or df is None:
-        return False
-    return bool(getattr(df, "attrs", {}).get("today_bar_missing"))
-
-
 def _attach_quote(resp, symbol):
     """给 kline 响应挂实时快照; 失败静默, quote 缺席即可。
 
@@ -482,17 +475,23 @@ def _kline_body(timing):
         cache_key += f":rows:{limit}:{before or ''}:{int(with_gap_seed)}:{warmup}"
         if history_cursor:
             cache_key += f":history:{history}:{anchor_close}"
-    skip_1d_cache = period == "1d" and market_hours.is_trading_day(
+    trading_day = period in HISTORY_PERIODS and market_hours.is_trading_day(
         market_hours.now().date().isoformat()
     )
+    skip_1d_cache = trading_day and period == "1d"
+    # 本地周/月K由实时日K聚合，主图不能在行情补齐后继续返回旧聚合。
+    live_aggregate = trading_day and period in ("1w", "1M") and not before
     if period in MINUTE_PERIODS:
         cache = kline_cache_minute
+        if _symbol_market(symbol) == "cn":
+            now = market_hours.now()
+            cache_key += f":{now.date()}:{market_hours.minute_chart_phase(now)}"
     elif period in ("1w", "1M"):
         cache = kline_cache_long
     else:
         cache = kline_cache
     cached = None if skip_1d_cache else cache.get(cache_key)
-    if cached:
+    if cached and not (live_aggregate and cached["meta"]["source"] == "daily_chart"):
         if timing is not None:
             timing["disk"] = "mem"
         resp = cached.copy()
@@ -630,8 +629,10 @@ def _kline_body(timing):
     # 让后续命中拿到最长 TTL 前的旧快照。改为存副本 (不含 quote), 每次返回前现挂。
     with perf.Span(timing, "attach_quote_ms"):
         _attach_quote(resp, symbol)
-    if not skip_1d_cache and not adjust_fallback:
-        cache.set(cache_key, {k: v for k, v in resp.items() if k != "quote"})
+    if not (skip_1d_cache or adjust_fallback or (live_aggregate and source == "daily_chart")):
+        # 分钟视图的重试以请求开始计时，回源耗时不能延长旧柱的缓存周期。
+        fetched_at = revision / 1_000_000 if cache is kline_cache_minute else None
+        cache.set(cache_key, {k: v for k, v in resp.items() if k != "quote"}, fetched_at=fetched_at)
 
     with perf.Span(timing, "json_ms"):
         return _json(resp, compact=packed)
@@ -678,12 +679,13 @@ def kline_tail():
 def build_kline_tail(symbol, period, count, adjust, n=2, quote_fresh=True):
     # n 不进 key: 缓存末 _TAIL_CACHE_BARS 根, 不同 n / 多客户端共用一次计算。
     # legacy 模式的 HTTP tail 可强刷，SSE 继续复用短缓存。全池按快照版本共享指标。
-    cache_key = f"{symbol}:{period}:{count}:{kline_source.adjust_tag(adjust)}"
+    phase = market_hours.session_phase()
+    cache_key = f"{symbol}:{period}:{count}:{kline_source.adjust_tag(adjust)}:{phase}"
     if quote_snapshots.current() and period == "1d" and adjust != kline_source.ADJUST_HFQ:
         quotes, missing = display_quote_cache([symbol], live_info=False)
         if not missing and symbol in quotes:
             quote = quotes[symbol]
-            cache_key = (cache_key, quote["_revision"], market_hours.session_phase())
+            cache_key = (cache_key, quote["_revision"])
             with _tail_locks[hash(cache_key) % len(_tail_locks)]:
                 return _build_kline_tail(symbol, period, count, adjust, n, False, cache_key, _tail_version_cache)
     return _build_kline_tail(symbol, period, count, adjust, n, quote_fresh, cache_key, _tail_cache)
@@ -718,7 +720,8 @@ def _build_kline_tail(symbol, period, count, adjust, n, quote_fresh, cache_key, 
     if df is None:
         raise LookupError(f"无法获取 {symbol} 的K线数据")
     quote_fields = _today_quote_fields(df)
-    omit_cache = _tail_omits_today_bar(df, period, adjust)
+    # 日K或其周/月聚合缺今日快照时，下一次 tail 可以立即补齐。
+    omit_cache = bool(df.attrs.get("today_bar_missing"))
     try:
         df, _ind = compute_all_indicators(df, period, serialize=False)
     except Exception as e:

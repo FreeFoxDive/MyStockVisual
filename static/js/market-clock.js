@@ -139,7 +139,7 @@
       ? options.doc
       : (typeof document !== 'undefined' ? document : null);
     this.state = {
-      phase: null, live: null, inSession: null, isTradingDay: null,
+      phase: null, live: null, inSession: null, isTradingDay: null, minuteChartTarget: null,
       nextLiveAt: null, nextLiveInSec: null, nextOpenAt: null, nextOpenInSec: null,
       streamAllowed: null, calendar: null, today: null, at: null, source: null,
     };
@@ -230,6 +230,7 @@
       streamAllowed: typeof d.stream_allowed === 'boolean' ? d.stream_allowed : prev.streamAllowed,
       calendar: typeof d.calendar_source === 'string' ? d.calendar_source : prev.calendar,
       today: typeof d.time === 'string' ? d.time.slice(0, 10) : prev.today,
+      minuteChartTarget: d.minute_chart_target || null,
       at: this.now(),          // 同步时刻: 倒计时以它为基准按本地已过时间递减
       source: source || null,
     };

@@ -572,10 +572,11 @@ class DiskCache:
 
     def get(self, symbol, period, count, ttl_seconds, adjust="forward", chain_tag=""):
         fp = self._key(symbol, period, count, adjust, chain_tag)
-        if not fp.exists():
+        try:
+            mtime = fp.stat().st_mtime
+        except OSError:
             return None
-        age = time.time() - fp.stat().st_mtime
-        if age > ttl_seconds:
+        if time.time() - mtime > ttl_seconds:
             return None
         try:
             with gzip.open(fp, "rt", encoding="utf-8") as f:
@@ -583,8 +584,16 @@ class DiskCache:
             if period == "1d":
                 # 旧缓存也按实际写入日期校验，防止跨日遗漏被剥离的昨日 bar。
                 written_day = payload.get("generated_date") or dt_mod.datetime.fromtimestamp(
-                    fp.stat().st_mtime, tz=dt_mod.timezone(dt_mod.timedelta(hours=8))).date().isoformat()
+                    mtime, tz=dt_mod.timezone(dt_mod.timedelta(hours=8))).date().isoformat()
                 if written_day != market_hours.now().date().isoformat():
+                    return None
+            elif period in MINUTE_PERIODS and _symbol_market(symbol) == "cn":
+                # 午休/收盘后的第一次读取要拿到完成柱，开盘也不能复用盘前结果。
+                now = market_hours.now()
+                written = dt_mod.datetime.fromtimestamp(mtime, tz=dt_mod.timezone(dt_mod.timedelta(hours=8)))
+                written_day = payload.get("generated_date") or written.date().isoformat()
+                written_phase = payload.get("generated_phase") or market_hours.minute_chart_phase(written)
+                if written_day != now.date().isoformat() or written_phase != market_hours.minute_chart_phase(now):
                     return None
             return payload
         except Exception:
@@ -1495,6 +1504,7 @@ def _serve_chart_store(symbol, period, count, adj, timing, quote_fresh, append_t
         if bars is None or len(bars) < 5:
             return None
         out = bars.tail(count)
+        out.attrs.update(base.attrs)
     if timing is not None:
         timing["disk"] = "chart"
         timing["source"] = "daily_chart"
@@ -1592,6 +1602,14 @@ def fetch_kline_ex(symbol, period, count, adjust="forward", timing=None,
 
     # 存入磁盘缓存 (日K 当日 bar 不写入，默认 dirty)
     cache_df = _strip_today_bar_df(df) if quote_patch else df
+    if category == "minute":
+        target = market_hours.minute_chart_target(now)
+        last = df.index[-1]
+        if last.tzinfo is not None:
+            last = last.tz_convert("Asia/Shanghai").tz_localize(None)
+        if target and last < target:
+            # 开盘/复市的首柱或午休/盘后的尾柱还没到。允许图表显示上次行情，下一次再补取。
+            cache_df = None
     if cache_df is not None and len(cache_df) > 0:
         out = cache_df.reset_index()
         if period in MINUTE_PERIODS:
@@ -1608,6 +1626,8 @@ def fetch_kline_ex(symbol, period, count, adjust="forward", timing=None,
             "source": source,
             "data": json.loads(out.to_json(orient="records", date_format="iso")),
         }
+        if period in MINUTE_PERIODS and category == "minute":
+            cache_data["generated_phase"] = market_hours.minute_chart_phase(now)
         try:
             _disk_cache.set(symbol, period, count, cache_data, adjust=adj, chain_tag=ct)
         except Exception:
@@ -3137,8 +3157,6 @@ def _daily_bar_from_quote(symbol, target, timing=None, fresh=True, for_trade=Fal
     成交校验等对「当天终值」敏感的调用方 (market.get_daily_bar) 必须保持
     fresh=True —— 当日 bar 不准曾导致买入价被误拒 (见 docs/known-issues.md #1)。
     """
-    from datetime import date as _date
-
     def unavailable(reason):
         if for_trade:
             log.warning("成交当日快照不可用 symbol=%s date=%s reason=%s",
@@ -3181,13 +3199,15 @@ def _daily_bar_from_quote(symbol, target, timing=None, fresh=True, for_trade=Fal
         return unavailable("无上午连续竞价快照")
     if ts is not None:
         try:
-            ts_date = dt_mod.datetime.fromtimestamp(
+            exchange_time = dt_mod.datetime.fromtimestamp(
                 float(ts), dt_mod.timezone(dt_mod.timedelta(hours=8))
-            ).date()
+            )
         except (TypeError, ValueError, OSError, OverflowError):
-            ts_date = None
-        if ts_date is not None and ts_date != today:
-            return unavailable(f"快照日期为{ts_date.isoformat()}")
+            return unavailable("快照时间无效")
+        if exchange_time.date() != today:
+            return unavailable(f"快照日期为{exchange_time.date().isoformat()}")
+        if not for_trade and market_hours.session_phase(exchange_time) not in market_hours.BAR_READY_PHASES:
+            return unavailable("快照早于连续竞价开盘")
     high = _safe_float(q.get("high"))
     low = _safe_float(q.get("low"))
     if high is None or low is None:

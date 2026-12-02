@@ -110,6 +110,104 @@ class KlineCacheTest(unittest.TestCase):
     def _get(self, period="1w"):
         return self.client.get(f"/api/kline?symbol={self.SYMBOL}&period={period}")
 
+    def test_600900_chart_views_at_session_boundaries(self):
+        import market_hours
+
+        history = _kline_df(365)
+        history.index = pd.date_range(end="2026-12-01", periods=len(history), freq="D")
+        history = history.loc[[market_hours.is_trading_day(day) for day in history.index]]
+        self._exercise_600900_views(history)
+
+    def _exercise_600900_views(self, history):
+        import daily_chart_store
+        import market
+        import market_hours
+        import quote_snapshots
+
+        symbol = "600900.SH"
+        cases = (
+            ("2026-12-02 09:10", "pre", "2026-12-01 15:00", "2026-12-01", None),
+            ("2026-12-02 09:25", "auction", "2026-12-01 15:00", "2026-12-01", None),
+            ("2026-12-02 09:30:05", "trading", "2026-12-02 09:30", "2026-12-01", "09:25:00"),
+            ("2026-12-02 10:07", "trading", "2026-12-02 09:30", "2026-12-02", "10:07:00"),
+            ("2026-12-02 12:00", "break", "2026-12-02 11:30", "2026-12-02", "11:30:01"),
+            ("2026-12-02 13:08", "trading", "2026-12-02 13:00", "2026-12-02", "13:08:00"),
+            ("2026-12-02 15:01", "closed", "2026-12-02 15:00", "2026-12-02", "15:00:00"),
+            ("2026-12-02 20:30", "closed", "2026-12-02 15:00", "2026-12-02", "15:00:00"),
+            ("2026-11-28 12:00", "non_trading", "2026-11-27 15:00", "2026-11-27", None),
+            ("2026-10-02 12:00", "non_trading", "2026-09-30 15:00", "2026-09-30", None),
+        )
+        for revision, (clock, phase, target, daily_date, stamp) in enumerate(cases, 1):
+            now = pd.Timestamp(clock)
+            today = now.strftime("%Y-%m-%d")
+            daily = history.loc[history.index < now.normalize()]
+            quote = {}
+            if stamp:
+                quote = {"timestamp": pd.Timestamp(f"{today} {stamp}", tz="Asia/Shanghai").timestamp(),
+                         "volume": revision * 10000, "amount": revision * 270000,
+                         "open": 27, "high": 28, "low": 26, "last_price": 27 + revision / 10,
+                         "quote_trade_date": today, "_revision": revision,
+                         "quote_status": {"break": "midday", "closed": "close_confirmed"}.get(phase, "live")}
+
+            def last_minute(period):
+                if phase != "trading" or stamp == "09:25:00":
+                    return daily_date + (" 11:30" if phase == "break" else " 15:00")
+                return market_hours.current_minute_bar_end(now, int(period[:-1])).strftime("%Y-%m-%d %H:%M")
+
+            def fetch_minutes(requested_symbol, period, count, adjust):
+                self.assertEqual(requested_symbol, symbol)
+                end = pd.Timestamp(last_minute(period))
+                prior = market_hours.last_trading_day(end.date() - pd.Timedelta(days=1))
+                times = []
+                step = pd.Timedelta(minutes=int(period[:-1]))
+                for day in (pd.Timestamp(prior), end.normalize()):
+                    for opening, closing in ((9.5, 11.5), (13, 15)):
+                        start = day + pd.Timedelta(hours=opening)
+                        stop = min(end, day + pd.Timedelta(hours=closing))
+                        times.extend(pd.date_range(start + step, stop, freq=step))
+                return pd.DataFrame({"open": 27., "high": 28., "low": 26., "close": 27.5,
+                                     "volume": 10000., "amount": 270000.}, index=pd.DatetimeIndex(times[-count:]))
+
+            for cache in (market.kline_cache, market.kline_cache_long, market.kline_cache_minute):
+                cache.clear()
+            with (
+                self.subTest(clock=clock),
+                tempfile.TemporaryDirectory() as cache_dir,
+                mock.patch("app.check_rate_limit", return_value=True),
+                mock.patch.object(market, "CACHE_DIR", Path(cache_dir)),
+                mock.patch.object(market_hours, "_now", return_value=now),
+                mock.patch.object(market_hours, "now", return_value=now),
+                mock.patch.object(quote_snapshots, "current", return_value=True),
+                mock.patch.object(market, "fetch_display_quotes", return_value={symbol: quote}),
+                mock.patch.object(self.api, "display_quote_cache", return_value=({symbol: quote}, [])),
+                mock.patch.object(self.api, "peek_instrument_meta", return_value={"type": "stock"}),
+                mock.patch.object(market, "_lookup_name", return_value="长江电力"),
+                mock.patch.object(market, "_fetch_minute_kline", side_effect=fetch_minutes),
+                mock.patch.object(market, "_fetch_intraday_kline", side_effect=fetch_minutes),
+                mock.patch.object(daily_chart_store, "daily_frame", return_value=daily),
+                mock.patch.object(daily_chart_store, "observe_alignment"),
+            ):
+                clock_data = self.client.get("/api/ping").get_json()
+                self.assertEqual(clock_data["session_phase"], phase)
+                self.assertEqual(clock_data["minute_chart_target"], target + ":00")
+                for period in ("1d", "1w", "1M", "1m", "5m", "15m", "30m", "60m", "intraday"):
+                    with self.subTest(period=period):
+                        endpoint = "/api/intraday" if period == "intraday" else "/api/kline"
+                        params = "period=1m&count=241" if period == "intraday" else f"period={period}&count=200"
+                        response = self.client.get(f"{endpoint}?symbol={symbol}&{params}&format=rows")
+                        self.assertEqual(response.status_code, 200, response.get_json())
+                        payload = response.get_json()
+                        last = payload["rows"][-1]
+                        if period == "intraday":
+                            self.assertEqual(payload["date"] + " " + last[0], last_minute("1m"))
+                        elif period in market.MINUTE_PERIODS:
+                            self.assertEqual(last[0], last_minute(period))
+                        else:
+                            self.assertEqual(last[0], daily_date)
+                            if daily_date == today:
+                                self.assertAlmostEqual(last[payload["fields"].index("close")], quote["last_price"])
+                                self.assertEqual(payload["meta"]["today_quote_revision"], revision)
+
     def test_history_indicator_post_uses_existing_csrf_and_compression(self):
         rows = [[close, close, close, close, 100] for close in range(1, 65)]
         data = {"period": "1d", "warmup": 20, "rows": rows}
@@ -166,6 +264,76 @@ class KlineCacheTest(unittest.TestCase):
         self.assertTrue(b2["meta"]["cached"])
         self.assertNotIn("quote", b2)
         self.assertEqual(len(b2["klines"]), 30)
+
+    def test_minute_api_and_disk_caches_follow_cn_session_boundaries(self):
+        import market
+
+        frame = _kline_df()
+        url = "/api/kline?symbol=600900.SH&period=60m&count=10"
+        cases = (
+            ("09:29:55", "2026-12-01 15:00", 0.0),
+            ("09:30:05", "2026-12-02 10:30", 0.1),
+            ("11:30:50", "2026-12-02 11:30", 0.2),
+            ("11:31:00", "2026-12-02 11:30", 0.3),
+            ("13:00:05", "2026-12-02 14:00", 0.4),
+            ("15:01:00", "2026-12-02 15:00", 0.5),
+        )
+        with tempfile.TemporaryDirectory() as path, \
+             mock.patch.object(market, "CACHE_DIR", Path(path)), \
+             mock.patch.object(market, "_lookup_name", return_value="长江电力"), \
+             mock.patch.object(self.api, "_is_etf", return_value=False), \
+             mock.patch.object(self.api, "_is_index_symbol", return_value=False), \
+             mock.patch.object(self.api, "_attach_quote"), \
+             mock.patch.object(market.kline_source, "fetch_kline_df") as source:
+            for clock, tail, delta in cases:
+                if clock == "11:30:50":
+                    # 距开盘足够久，上一份交易时段缓存已经正常过期。
+                    self.api.kline_cache_minute.clear()
+                    for file in Path(path).glob("*.json.gz"):
+                        os.utime(file, (0, 0))
+                with self.subTest(clock=clock), \
+                     mock.patch("market_hours.now", return_value=pd.Timestamp(f"2026-12-02 {clock}")):
+                    window = frame.copy()
+                    window.index = pd.date_range(end=tail, periods=len(window), freq="h")
+                    window["close"] += delta * 0.1
+                    source.return_value = (window, "alphafeed")
+                    body = self.client.get(url).get_json()
+                    self.assertEqual(body["klines"][-1]["date"], tail)
+                    self.assertAlmostEqual(body["klines"][-1]["close"], frame["close"].iloc[-1] + delta * 0.1)
+                    self.assertTrue(self.client.get(url).get_json()["meta"]["cached"])
+            self.assertEqual(source.call_count, len(cases))
+
+    def test_incomplete_minute_tail_is_retried_after_one_minute(self):
+        import market
+
+        url = "/api/kline?symbol=600900.SH&period=5m&count=10"
+        stale, complete = _kline_df(5), _kline_df(5)
+        for frame, end in ((stale, "14:55"), (complete, "15:00")):
+            frame.index = pd.date_range(end=f"2026-12-02 {end}", periods=len(frame), freq="5min")
+        epoch = pd.Timestamp("2026-12-02 15:01", tz="Asia/Shanghai").timestamp()
+        with (
+            tempfile.TemporaryDirectory() as path,
+            mock.patch.object(market, "CACHE_DIR", Path(path)),
+            mock.patch.object(market, "_lookup_name", return_value="长江电力"),
+            mock.patch.object(self.api, "_attach_quote"),
+            mock.patch.object(self.api, "time", wraps=self.api.time) as request_clock,
+            mock.patch.object(market, "time", wraps=market.time) as cache_clock,
+            mock.patch("market_hours.now", return_value=pd.Timestamp("2026-12-02 15:01")),
+            mock.patch.object(market.kline_source, "fetch_kline_df",
+                              side_effect=[(stale, "alphafeed"), (complete, "alphafeed")]) as source,
+        ):
+            request_clock.time_ns.return_value = int(epoch * 1e9)
+            cache_clock.time.return_value = epoch + 2
+            first = self.client.get(url).get_json()
+            self.assertEqual(first["klines"][-1]["date"], "2026-12-02 14:55")
+            self.assertEqual(list(Path(path).glob("*.json.gz")), [])
+            self.assertTrue(self.client.get(url).get_json()["meta"]["cached"])
+            cache_clock.time.return_value = epoch + 60
+            request_clock.time_ns.return_value = int((epoch + 60) * 1e9)
+            next_minute = self.client.get(url).get_json()
+            self.assertEqual(next_minute["klines"][-1]["date"], "2026-12-02 15:00")
+            self.assertEqual(len(list(Path(path).glob("*.json.gz"))), 1)
+            self.assertEqual(source.call_count, 2)
 
     def test_server_timing_includes_final_quote_and_json_on_both_cache_paths(self):
         p1, p2, p3, p4 = self._patches()

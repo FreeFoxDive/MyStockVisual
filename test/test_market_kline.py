@@ -243,6 +243,16 @@ class TestDailyBarFromQuoteFreshness(unittest.TestCase):
         fq.assert_not_called()
         self.assertIsNone(out)
 
+    def test_opening_uses_exchange_time_to_reject_a_late_auction_snapshot(self):
+        now = dt.datetime(2026, 12, 2, 9, 30, 5)
+        with mock.patch("market_hours.now", return_value=now):
+            for minute, valid in ((25, False), (30, True)):
+                with self.subTest(minute=minute):
+                    ts = now.replace(minute=minute, second=0, tzinfo=_CST).timestamp()
+                    quote = {**self._quote(ts), "quote_status": "live"}
+                    out = market_mod._daily_bar_from_quote("600900.SH", now.date(), quote=quote)
+                    self.assertEqual(out is not None, valid)
+
 
 class TestDailyDiskCacheRoundtrip(unittest.TestCase):
     """日K 磁盘缓存读写：concat 后索引名丢失不应导致日期列无法还原。"""
