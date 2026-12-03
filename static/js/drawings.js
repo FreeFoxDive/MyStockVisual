@@ -29,11 +29,15 @@
     return 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   }
 
+  function newPolyNode(point) {
+    return { ...point, nodeId: uid() };
+  }
+
   function createDrawing(type, points, extra) {
     var d = {
       id: uid(),
       type: TYPES.indexOf(type) >= 0 ? type : 'trend',
-      points: points,
+      points: type === 'poly' ? points.map(newPolyNode) : points,
       style: { color: PALETTE[0], width: 1, dash: false },
       extendRight: false,
       createdAt: Date.now(),
@@ -58,6 +62,9 @@
         p: p.p,
         off: (typeof p.off === 'number' && isFinite(p.off)) ? p.off : 0,
       });
+      if (d.type === 'poly') {
+        pts[i].nodeId = (typeof p.nodeId === 'string' && p.nodeId) ? p.nodeId : 'legacy-' + i;
+      }
       if (d.type === 'poly' && pts[i].t && typeof p.subBar === 'number' && p.subBar > 0 && p.subBar < 1) {
         pts[i].subBar = p.subBar;
       }
@@ -629,29 +636,6 @@
     return [Math.floor(Math.min(ai, bi)), Math.ceil(Math.max(ai, bi))];
   }
 
-  function polyDrillSource(d, index, ctx) {
-    const a = d.points[index], b = d.points[index + 1];
-    const range = polyDrillRange(a, b, ctx);
-    const keyOf = (start, end) => {
-      const key = [start.t, start.p, end.t, end.p];
-      if (start.subBar || end.subBar) key.push(start.subBar || 0, end.subBar || 0);
-      return JSON.stringify(key);
-    };
-    let segmentKey = keyOf(a, b);
-    let uniqueInterval = true;
-    for (let i = 1; i < d.points.length; i++) {
-      if (i - 1 === index || !range) continue;
-      const start = d.points[i - 1], end = d.points[i];
-      const other = polyDrillRange(start, end, ctx);
-      if (other && other[0] === range[0] && other[1] === range[1]) {
-        uniqueInterval = false;
-        // 相同锚点按同一方向重复连接时，单靠锚点无法追踪原段。
-        if (keyOf(start, end) === keyOf(a, b)) segmentKey = null;
-      }
-    }
-    return { segmentKey, uniqueInterval };
-  }
-
   function drawingAnchorIdx(pt, ctx) {
     // off 相对于最新行情保存，在截取的历史窗口里不能用于有日期的锚点。
     return ctx.historicalWindow ? polyAnchorIdx(pt, ctx) : resolveIdx(pt, ctx.dateMap, ctx.n);
@@ -1090,7 +1074,7 @@
     zhongshuRegions: zhongshuRegions,
     zhongshuSegments: zhongshuSegments,
     polyAnchorIdx: polyAnchorIdx,
-    polyDrillSource: polyDrillSource,
+    newPolyNode: newPolyNode,
     polyDrillRange: polyDrillRange,
     rrOf: rrOf,
     geom: geom,

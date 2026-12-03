@@ -370,13 +370,17 @@ class DrawSaveKeyTest(unittest.TestCase):
     """
 
     HARNESS = r"""
-const STATE = { symbol: 'A.SZ', period: '1d', draw: { _loadedUserId: 8, _loadedKey: 'A.SZ:1d', drawings: [{ id: 'd1' }] } };
+const STATE = { symbol: 'A.SZ', period: '1d', draw: { _loadedUserId: 8, _loadedKey: 'A.SZ:1d',
+  _drawingVersion: { revision: 0 }, drawings: [{ id: 'd1' }] } };
 const drawingWrites = new Map();
 const drawingDrafts = new Map();
 const calls = [];
 let seq = 0;
 const timers = new Map();
-globalThis.fetch = async (url, opts) => { calls.push(JSON.parse(opts.body)); return { ok: true }; };
+globalThis.fetch = async (url, opts) => {
+  calls.push(JSON.parse(opts.body));
+  return { ok: true, json: async () => ({ revision: calls.length }) };
+};
 globalThis.setTimeout = (fn) => { timers.set(++seq, fn); return seq; };
 globalThis.clearTimeout = (id) => { timers.delete(id); };
 const actions = {
@@ -412,6 +416,7 @@ const actions = {
             + _extract_fn(self.src, "scheduleSave") + "\n"
             + _extract_fn(self.src, "flushPendingSave") + "\n"
             + _extract_fn(self.src, "saveDrawings") + "\n"
+            + _extract_fn(self.src, "pendingDrawingWrites") + "\n"
             + _extract_fn(self.src, "writeDrawingDraft") + "\n"
             + self.HARNESS
         )

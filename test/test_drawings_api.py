@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 _VISUAL_DIR = Path(__file__).resolve().parents[1]
@@ -150,17 +151,160 @@ class DrawingsApiTest(unittest.TestCase):
             "symbol": self.SYMBOL, "period": "1d", "drawings": ["x"],
         }), content_type="application/json", headers=self._csrf(self.client))
         self.assertEqual(r.status_code, 400)
-        # 缺参数
         self.assertEqual(self.client.get("/api/drawings?symbol=x").status_code, 400)
-        self.assertEqual(
-            self.client.put("/api/drawings", data=json.dumps({"drawings": []}),
-                            content_type="application/json",
-                            headers=self._csrf(self.client)).status_code, 400)
-        # 无效 JSON
-        r = self.client.put("/api/drawings", data="not json",
-                            content_type="application/json",
+        self.assertEqual(self.client.put("/api/drawings", json={"drawings": []},
+                                         headers=self._csrf(self.client)).status_code, 400)
+        r = self.client.put("/api/drawings", data="not json", content_type="application/json",
                             headers=self._csrf(self.client))
         self.assertEqual(r.status_code, 400)
+
+    def test_drill_reuses_edited_rectangle_and_restores_it_after_parent_undo(self):
+        symbol = "600004.SH"
+        headers = self._csrf(self.client)
+        first, last = "2026-10-08 10:00", "2026-10-12 15:00"
+        a = {"nodeId": "a", "t": "2026-10-08", "p": 10}
+        b = {"nodeId": "b", "t": "2026-10-12", "p": 12}
+        c = {"nodeId": "c", "t": "2026-10-13", "p": 13}
+        parent = {"type": "poly", "id": "parent", "points": [a, b, c]}
+        shared = {**parent, "id": "other", "points": [a, b]}
+        manual = {"type": "rect", "rectKind": "zhongshu", "id": "manual",
+                  "points": [{"t": last, "p": 12}, {"t": "2026-10-13 15:00", "p": 9}]}
+
+        def read(period):
+            return self.client.get(f"/api/drawings?symbol={symbol}&period={period}").get_json()
+
+        def write(period, drawings, revision=None, expected=200):
+            if revision is None:
+                revision = read(period)["revision"]
+            response = self.client.put("/api/drawings", headers=headers, json={
+                "symbol": symbol, "period": period, "drawings": drawings, "revision": revision,
+            })
+            self.assertEqual(response.status_code, expected, response.get_json())
+
+        write("1d", [parent, shared])
+        write("30m", [manual])
+
+        def params(drawing_id="parent", start_id="a", end_id="b"):
+            state = read("1d")
+            return {"symbol": symbol, "source_period": "1d", "user_id": state["user_id"],
+                    "revision": state["revision"], "drawing_id": drawing_id,
+                    "start_id": start_id, "end_id": end_id}
+
+        def bind(body, start=first, end=last):
+            response = self.client.post("/api/drawings/drill", headers=headers, json={
+                **body, "first": start, "last": end, "high": 14, "low": 8, "direction": 1, "segment_number": 1,
+            })
+            self.assertEqual(response.status_code, 200, response.get_json())
+            return response.get_json()
+
+        main = bind(params())["rectangle"]
+        self.assertEqual(bind(params("other"))["rectangle"]["id"], main["id"])
+        self.assertEqual(bind(params(start_id="b", end_id="c"), last, "2026-10-13 15:00"),
+                         {"rectangle": manual, "created": False})
+        moved = {**main, "rectKind": "zhongshu", "style": {"color": "#409eff"},
+                 "points": [{"t": "2026-10-14 10:00", "p": 17}, {"t": "2026-10-14 15:00", "p": 12}]}
+        write("30m", [manual, moved])
+        moved_parent = {**parent, "points": [{**a, "p": 11}, b, c]}
+        write("1d", [moved_parent, shared])
+        url = "/api/drawings/drill"
+        self.assertEqual(self.client.get(url, query_string=params()).get_json()["rectangle"], moved)
+        self.assertEqual(bind({**params(), "existing_id": moved["id"]})["rectangle"], moved)
+        self.assertEqual(self.client.get(url, query_string={**params(), "user_id": -1}).status_code, 409)
+        self.assertEqual(self.client.get(url, query_string={**params(), "symbol": "600099.SH"}).status_code, 409)
+
+        split = {**moved_parent, "points": [moved_parent["points"][0], {**a, "nodeId": "inserted"}, b, c]}
+        write("1d", [split, shared])
+        self.assertEqual(read("30m")["drawings"], [manual, moved])
+        stale = read("30m")["revision"]
+        write("1d", [split])
+        self.assertEqual(read("30m")["drawings"], [manual])
+        write("30m", [manual, moved], stale, expected=409)
+        stale_legacy = self.client.put("/api/drawings", headers=headers, json={
+            "symbol": symbol, "period": "30m", "drawings": [manual, moved],
+        })
+        self.assertEqual(stale_legacy.status_code, 409)
+        write("1d", [moved_parent])
+        self.assertEqual(read("30m")["drawings"], [manual, moved])
+
+        response = self.client.delete("/api/drawings", headers=headers, query_string={
+            "symbol": symbol, "period": "1d", "revision": read("1d")["revision"],
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(read("30m")["drawings"], [manual])
+        write("1d", [moved_parent])
+        self.assertEqual(read("30m")["drawings"], [manual, moved])
+        write("30m", [manual])
+        self.assertIsNone(self.client.get(url, query_string=params()).get_json()["rectangle"])
+        # Undo a saved deletion of an edited automatic rectangle and a moved manual rectangle.
+        moved_manual = {**manual, "points": [{**manual["points"][0], "t": "2026-10-14 15:00"}, manual["points"][1]]}
+        write("30m", [moved_manual])
+        write("30m", [])
+        manual_segment = params(start_id="b", end_id="c")
+        self.assertIsNone(self.client.get(url, query_string=manual_segment).get_json()["rectangle"])
+        write("30m", [moved_manual, moved])
+        for source, rectangle in ((params(), moved), (manual_segment, moved_manual)):
+            self.assertEqual(self.client.get(url, query_string=source).get_json()["rectangle"], rectangle)
+            self.assertEqual(bind(source), {"rectangle": rectangle, "created": False})
+        self.assertEqual(read("30m")["drawings"], [moved_manual, moved])
+
+        # A new drill while the rectangle remains deleted can bind a replacement.
+        write("30m", [moved_manual])
+        replacement = bind(params())
+        self.assertTrue(replacement["created"])
+        self.assertNotEqual(replacement["rectangle"]["id"], moved["id"])
+        self.assertEqual(bind(params())["rectangle"], replacement["rectangle"])
+
+    def test_concurrent_drill_and_legacy_rectangles(self):
+        import trades
+        uid = self.client.get("/api/drawings?symbol=600005.SH&period=1d").get_json()["user_id"]
+        period, child = "1d", "30m"
+        symbol = "600005.SH"
+        a, b = "2026-10-08", "2026-10-12"
+        parent = {"type": "poly", "id": "old", "points": [{"t": a, "p": 10}, {"t": b, "p": 20}]}
+        trades.save_chart_drawings(uid, symbol, period, [parent])
+        _, revision = trades.get_chart_drawing_snapshot(uid, symbol, period)
+        key = ("old", "legacy-0", "legacy-1")
+        first, last = a + " 10:00", b + " 15:00"
+
+        def drill(_):
+            return trades.save_drawing_drill(uid, symbol, period, key, revision, first, last, 13, 9, 1, None,
+                                            segment_number=1)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(drill, range(6)))
+        self.assertEqual(sum(created for _, created in results), 1)
+        self.assertEqual(len({rectangle["id"] for rectangle, _ in results}), 1)
+
+        legacy_symbol = "600006.SH"
+        trades.save_chart_drawings(uid, legacy_symbol, period, [parent])
+        _, legacy_revision = trades.get_chart_drawing_snapshot(uid, legacy_symbol, period)
+        moved = {"id": "moved", "type": "rect", "rectKind": "zhongshu", "coverBars": True,
+                 "sourceDrawingId": "old", "sourceSegmentKey": json.dumps([a, 10, b, 20]),
+                 "points": [{"t": "2026-10-15 10:00", "p": 13}, {"t": "2026-10-15 15:00", "p": 9}]}
+        ambiguous = {**moved, "id": "unknown", "sourceSegmentKey": None}
+        trades.save_chart_drawings(uid, legacy_symbol, child, [moved, ambiguous])
+        self.assertEqual(trades.get_drawing_drill(uid, legacy_symbol, period, key, legacy_revision), moved)
+        # 未再次下钻的旧关联也随父线删除。
+        trades.delete_chart_drawings(uid, legacy_symbol, period)
+        self.assertEqual(trades.get_chart_drawings(uid, legacy_symbol, child), [ambiguous])
+
+        fresh_symbol = "600007.SH"
+        trades.save_chart_drawings(uid, fresh_symbol, period, [parent])
+        trades.save_chart_drawings(uid, fresh_symbol, child, [moved])
+        _, fresh_revision = trades.get_chart_drawing_snapshot(uid, fresh_symbol, period)
+        prepended = {**parent, "points": [{"t": "2026-10-07", "p": 11}, *parent["points"]]}
+        payload = {"symbol": fresh_symbol, "period": period, "drawings": [prepended]}
+        headers = self._csrf(self.client)
+        old_save = self.client.put("/api/drawings", json=payload, headers=headers)
+        self.assertEqual(old_save.status_code, 409)
+        self.assertEqual(trades.get_chart_drawings(uid, fresh_symbol, period), [parent])
+        prepended["points"] = [{**point, "nodeId": node_id} for point, node_id in
+                               zip(prepended["points"], ("new-node", "legacy-0", "legacy-1"))]
+        modern_save = self.client.put("/api/drawings", json={**payload, "revision": fresh_revision}, headers=headers)
+        self.assertEqual(modern_save.status_code, 200)
+        new_revision = modern_save.get_json()["revision"]
+        self.assertEqual(trades.get_drawing_drill(uid, fresh_symbol, period, key, new_revision), moved)
+        self.assertIsNone(trades.get_drawing_drill(uid, fresh_symbol, period, ("old", "new-node", "legacy-0"), new_revision))
 
     def test_unauthorized_401(self):
         # app 层 before_request: 未登录 GET /api/* 返回 401

@@ -275,9 +275,29 @@ CREATE TABLE IF NOT EXISTS chart_drawings (
     period     TEXT NOT NULL,
     drawings   TEXT NOT NULL,           -- JSON 数组 (前端 drawings.js 结构)
     updated_at TEXT NOT NULL,
+    revision   INTEGER NOT NULL DEFAULT 0,
+    version_required INTEGER NOT NULL DEFAULT 0,
     UNIQUE(user_id, symbol, period),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS chart_drawing_links (
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    symbol        TEXT NOT NULL,
+    parent_period TEXT NOT NULL,
+    parent_id     TEXT NOT NULL,
+    start_id      TEXT NOT NULL,
+    end_id        TEXT NOT NULL,
+    child_period  TEXT NOT NULL,
+    child_id      TEXT NOT NULL,
+    automatic     INTEGER NOT NULL,
+    primary_link  INTEGER NOT NULL,
+    active        INTEGER NOT NULL DEFAULT 1,
+    parked        TEXT,
+    PRIMARY KEY (user_id, symbol, parent_period, parent_id, start_id, end_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chart_drawing_links_child
+    ON chart_drawing_links(user_id, symbol, child_period, child_id);
 
 -- 趋势线监控触发状态 (仅记 last_fired_at, 配置挂在 chart_drawings 的 JSON 内)
 CREATE TABLE IF NOT EXISTS trendline_monitor_state (
@@ -361,6 +381,10 @@ def init_db(db_path=None):
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.executescript(SCHEMA)
+        drawing_cols = {row[1] for row in conn.execute("PRAGMA table_info(chart_drawings)")}
+        for column in ("revision", "version_required"):
+            if column not in drawing_cols:
+                conn.execute(f"ALTER TABLE chart_drawings ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
         # 迁移: 旧库 users 表补 is_admin 列 (CREATE TABLE IF NOT EXISTS 不会加列)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
         if "is_admin" not in cols:
@@ -3615,32 +3639,42 @@ def list_recent_screener_runs(limit=20):
 
 CHART_DRAWINGS_MAX = 500          # 单 (symbol, period) 画线数量上限
 _CHART_DRAWINGS_BYTES = 512 * 1024  # JSON 序列化大小上限
+DRAWING_DRILL_PERIODS = {"1w": "1d", "1d": "30m", "30m": "5m"}
+_DRILL_LABELS = {"1w": "周K", "1d": "日K", "30m": "30 分钟"}
 
 
-def get_chart_drawings(user_id, symbol, period):
-    """该用户在 (symbol, period) 下的画线数组; 无记录返回 []。"""
-    conn = get_conn()
-    try:
-        row = conn.execute(
-            "SELECT drawings FROM chart_drawings WHERE user_id=? AND symbol=? AND period=?",
-            (user_id, symbol, period),
-        ).fetchone()
-    finally:
-        conn.close()
-    if not row or not row["drawings"]:
-        return []
+class DrawingConflict(ValueError):
+    """画线版本过期，或请求所指的父线段已消失。"""
+
+
+def _read_drawings(conn, scope):
+    row = conn.execute(
+        "SELECT drawings, revision, version_required FROM chart_drawings WHERE user_id=? AND symbol=? AND period=?",
+        scope,
+    ).fetchone()
+    if not row:
+        return [], 0, False
     try:
         data = json.loads(row["drawings"])
     except (TypeError, json.JSONDecodeError):
-        return []
-    return data if isinstance(data, list) else []
+        data = []
+    return (data if isinstance(data, list) else []), row["revision"], bool(row["version_required"])
 
 
-def save_chart_drawings(user_id, symbol, period, drawings):
-    """整体 upsert 该 (user, symbol, period) 的画线数组, 返回保存条数。
+def get_chart_drawing_snapshot(user_id, symbol, period):
+    conn = get_conn()
+    try:
+        drawings, revision, _ = _read_drawings(conn, (user_id, symbol, period))
+        return drawings, revision
+    finally:
+        conn.close()
 
-    结构由前端 drawings.js 保证; 后端只做基础校验 (list[dict]、数量与体积上限)。
-    """
+
+def get_chart_drawings(user_id, symbol, period):
+    return get_chart_drawing_snapshot(user_id, symbol, period)[0]
+
+
+def _drawing_payload(drawings):
     if not isinstance(drawings, list) or any(not isinstance(d, dict) for d in drawings):
         raise ValueError("drawings 必须为对象数组")
     if len(drawings) > CHART_DRAWINGS_MAX:
@@ -3648,19 +3682,182 @@ def save_chart_drawings(user_id, symbol, period, drawings):
     payload = json.dumps(drawings, ensure_ascii=False, separators=(",", ":"))
     if len(payload.encode("utf-8")) > _CHART_DRAWINGS_BYTES:
         raise ValueError("画线数据过大")
+    return payload
+
+
+def _write_drawings(conn, scope, drawings, version_required):
+    # 空列表也保留版本，防止延迟写入复活已经删除的画线。
+    row = conn.execute(
+        """INSERT INTO chart_drawings (user_id, symbol, period, drawings, updated_at, revision, version_required)
+           VALUES (?, ?, ?, ?, ?, 1, ?)
+           ON CONFLICT(user_id, symbol, period) DO UPDATE SET drawings=excluded.drawings,
+               updated_at=excluded.updated_at, revision=chart_drawings.revision + 1,
+               version_required=MAX(chart_drawings.version_required, excluded.version_required)
+           RETURNING revision""",
+        (*scope, _drawing_payload(drawings), _now_iso(), version_required),
+    ).fetchone()
+    return row["revision"]
+
+
+def _drawing_ids(drawings):
+    return {d["id"]: d for d in drawings if isinstance(d, dict) and isinstance(d.get("id"), str)}
+
+
+def _poly_segments(drawings):
+    segments = {}
+    for drawing_id, drawing in _drawing_ids(drawings).items():
+        points = drawing.get("points")
+        if drawing.get("type") != "poly" or not isinstance(points, list):
+            continue
+        for index, (a, b) in enumerate(zip(points, points[1:])):
+            if isinstance(a, dict) and isinstance(b, dict):
+                start = a.get("nodeId") or f"legacy-{index}"
+                end = b.get("nodeId") or f"legacy-{index + 1}"
+                if isinstance(start, str) and isinstance(end, str):
+                    segments[drawing_id, start, end] = (a, b)
+    return segments
+
+
+def _legacy_segment_key(segment):
+    a, b = segment
+    key = [a.get("t"), a.get("p"), b.get("t"), b.get("p")]
+    if a.get("subBar") or b.get("subBar"):
+        key += [a.get("subBar") or 0, b.get("subBar") or 0]
+    return key
+
+
+def _link_key(link):
+    return link["parent_id"], link["start_id"], link["end_id"]
+
+
+def _parent_links(conn, scope):
+    return conn.execute(
+        "SELECT rowid, * FROM chart_drawing_links WHERE user_id=? AND symbol=? AND parent_period=?", scope,
+    ).fetchall()
+
+
+def _child_links(conn, scope):
+    return conn.execute(
+        "SELECT rowid, * FROM chart_drawing_links WHERE user_id=? AND symbol=? AND child_period=?", scope,
+    ).fetchall()
+
+
+def _legacy_links(segments, children, linked_ids):
+    """旧框的端点可能已挪动，以保存的来源标识回接唯一线段。"""
+    for rectangle in _drawing_ids(children).values():
+        drawing_id = rectangle.get("sourceDrawingId")
+        stored_key = rectangle.get("sourceSegmentKey")
+        if (rectangle.get("type") != "rect" or not rectangle.get("coverBars")
+                or not isinstance(stored_key, str) or rectangle["id"] in linked_ids):
+            continue
+        try:
+            anchors = json.loads(stored_key)
+        except ValueError:
+            continue
+        matches = [key for key, segment in segments.items()
+                   if key[0] == drawing_id and _legacy_segment_key(segment) == anchors]
+        if len(matches) == 1:
+            yield matches[0], rectangle
+
+
+def _add_drawing_link(conn, scope, key, child_period, child_id, automatic, primary):
+    conn.execute(
+        """INSERT INTO chart_drawing_links
+           (user_id, symbol, parent_period, parent_id, start_id, end_id, child_period, child_id, automatic, primary_link)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(user_id, symbol, parent_period, parent_id, start_id, end_id) DO UPDATE SET
+               child_id=excluded.child_id, automatic=excluded.automatic, primary_link=excluded.primary_link,
+               active=1, parked=NULL""",
+        (*scope, *key, child_period, child_id, automatic, primary),
+    )
+    conn.executemany(
+        "UPDATE chart_drawings SET version_required=1 WHERE user_id=? AND symbol=? AND period=?",
+        (scope, (*scope[:2], child_period)),
+    )
+
+
+def _migrate_parent_links(conn, scope, child_scope, segments, children):
+    existing = {_link_key(link) for link in _parent_links(conn, scope)}
+    linked_ids = {link["child_id"] for link in _child_links(conn, child_scope)}
+    migrated = False
+    for key, rectangle in _legacy_links(segments, children, linked_ids):
+        if key not in existing:
+            _add_drawing_link(conn, scope, key, child_scope[2], rectangle["id"], True, True)
+            existing.add(key)
+            migrated = True
+    return migrated
+
+
+def _sync_parent_links(conn, scope, child_scope, before, after, *, unversioned=False):
+    children, _, _ = _read_drawings(conn, child_scope)
+    migrated = _migrate_parent_links(conn, scope, child_scope, _poly_segments(before), children)
+    if migrated and unversioned:
+        # 旧页面按数组位置识别节点，首端续画会让旧关联指向另一段。
+        raise DrawingConflict("旧画线需要重新加载后才能保存关联")
+    live_segments = _poly_segments(after)
+    changed_ids = set()
+    for link in _parent_links(conn, scope):
+        active = _link_key(link) in live_segments
+        if active != bool(link["active"]):
+            conn.execute("UPDATE chart_drawing_links SET active=? WHERE rowid=?", (active, link["rowid"]))
+            changed_ids.add(link["child_id"])
+    if not changed_ids:
+        return
+
+    # 停用的父段保留关联以供 Ctrl+Z。最后一条引用停用时保存当前子框快照。
+    links = _child_links(conn, child_scope)
+    removed, restored = set(), []
+    child_positions = {d["id"]: (i, d) for i, d in enumerate(children)
+                       if isinstance(d, dict) and isinstance(d.get("id"), str)}
+    for child_id in sorted(changed_ids):
+        related = [link for link in links if link["child_id"] == child_id]
+        active = any(link["active"] for link in related)
+        position = child_positions.get(child_id)
+        if not active and position is not None and related[0]["automatic"]:
+            snapshot = json.dumps(position, ensure_ascii=False)
+            removed.add(position[0])
+        elif active and position is None and related[0]["parked"]:
+            restored.append(json.loads(related[0]["parked"]))
+            snapshot = None
+        else:
+            continue
+        conn.execute(
+            "UPDATE chart_drawing_links SET parked=? WHERE user_id=? AND symbol=? AND child_period=? AND child_id=?",
+            (snapshot, *child_scope, child_id),
+        )
+    if removed or restored:
+        children = [drawing for i, drawing in enumerate(children) if i not in removed]
+        for index, rectangle in sorted(restored, key=lambda item: item[0]):
+            children.insert(index, rectangle)
+        _write_drawings(conn, child_scope, children, True)
+
+
+def update_chart_drawings(user_id, symbol, period, drawings, revision=None, *, check_revision=True):
+    scope = (user_id, symbol, period)
+    _drawing_payload(drawings)
     conn = get_conn()
     try:
-        conn.execute(
-            """INSERT INTO chart_drawings (user_id, symbol, period, drawings, updated_at)
-               VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(user_id, symbol, period)
-               DO UPDATE SET drawings=excluded.drawings, updated_at=excluded.updated_at""",
-            (user_id, symbol, period, payload, _now_iso()),
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        before, current_revision, version_required = _read_drawings(conn, scope)
+        stale = revision != current_revision if revision is not None else version_required
+        if check_revision and stale:
+            if revision is not None and drawings == before:
+                return current_revision
+            raise DrawingConflict("画线已在其他页面更新，请重新加载")
+        child_period = DRAWING_DRILL_PERIODS.get(period)
+        if child_period:
+            _sync_parent_links(conn, scope, (user_id, symbol, child_period), before, drawings,
+                               unversioned=check_revision and revision is None)
+        new_revision = _write_drawings(conn, scope, drawings, revision is not None)
         conn.commit()
     finally:
         conn.close()
     _drop_line_monitor_cache(user_id, symbol, period)
+    return new_revision
+
+
+def save_chart_drawings(user_id, symbol, period, drawings):
+    update_chart_drawings(user_id, symbol, period, drawings, check_revision=False)
     return len(drawings)
 
 
@@ -3674,20 +3871,95 @@ def _drop_line_monitor_cache(user_id, symbol, period):
 
 
 def delete_chart_drawings(user_id, symbol, period):
-    """删除该 (user, symbol, period) 的画线记录, 返回是否删除了记录。"""
-    conn = get_conn()
-    try:
-        cur = conn.execute(
-            "DELETE FROM chart_drawings WHERE user_id=? AND symbol=? AND period=?",
-            (user_id, symbol, period),
-        )
+    drawings, revision = get_chart_drawing_snapshot(user_id, symbol, period)
+    update_chart_drawings(user_id, symbol, period, [], check_revision=False)
+    return bool(drawings or revision)
+
+
+def _drill_state(conn, scope, key, revision, *, migrate=False):
+    parents, current_revision, _ = _read_drawings(conn, scope)
+    if revision != current_revision:
+        raise DrawingConflict("父周期画线已更新，请重新加载")
+    segments = _poly_segments(parents)
+    segment = segments.get(key)
+    if not segment:
+        raise DrawingConflict("父线段已不存在，请重新加载")
+    child_scope = (*scope[:2], DRAWING_DRILL_PERIODS[scope[2]])
+    children, _, _ = _read_drawings(conn, child_scope)
+    if migrate:
+        _migrate_parent_links(conn, scope, child_scope, segments, children)
+    links = _child_links(conn, child_scope)
+    link = next((link for link in links if link["active"] and _link_key(link) == key), None)
+    if link:
+        rectangle = _drawing_ids(children).get(link["child_id"])
+        # 手动删除后保留原引用。撤销恢复同一矩形 ID 时，关联随即恢复。
+        if rectangle and rectangle.get("type") == "rect":
+            return child_scope, children, links, link, rectangle, segment
+        return child_scope, children, links, None, None, segment
+    linked_ids = {link["child_id"] for link in links}
+    legacy = None if migrate else next((rect for source, rect in _legacy_links(segments, children, linked_ids)
+                                        if source == key), None)
+    return child_scope, children, links, None, legacy, segment
+
+
+def get_drawing_drill(user_id, symbol, source_period, key, revision):
+    with closing(get_conn()) as conn:
+        conn.execute("BEGIN")
+        return _drill_state(conn, (user_id, symbol, source_period), key, revision)[4]
+
+
+def _rect_window(drawing):
+    points = drawing.get("points")
+    if drawing.get("type") != "rect" or not isinstance(points, list) or len(points) < 2:
+        return None
+    dates = [point.get("t") if isinstance(point, dict) else None for point in points[:2]]
+    if all(isinstance(stamp, str) and stamp for stamp in dates):
+        return sorted(dates)
+    return None
+
+
+def save_drawing_drill(user_id, symbol, source_period, key, revision, first, last, high, low, direction, existing_id,
+                       *, segment_number):
+    scope = (user_id, symbol, source_period)
+    with closing(get_conn()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        child_scope, children, links, link, rectangle, segment = _drill_state(conn, scope, key, revision, migrate=True)
+        if existing_id and (not rectangle or rectangle["id"] != existing_id):
+            raise DrawingConflict("子周期矩形已更新，请重新下钻")
+        prefix = _DRILL_LABELS[source_period] + " 第 "
+        title = f"{prefix}{segment_number} 段"
+        created = False
+        changed = False
+        if not link:
+            automatic = primary = False
+            rectangle = next((d for d in _drawing_ids(children).values() if _rect_window(d) == [first, last]), None)
+            if rectangle:
+                automatic = any(other["automatic"] and other["child_id"] == rectangle["id"] for other in links)
+            if rectangle is None and direction:
+                rectangle = {
+                    "id": "d" + secrets.token_hex(12), "type": "rect", "rectKind": "normal", "coverBars": True,
+                    "points": [{"t": first, "p": high}, {"t": last, "p": low}],
+                    "text": title, "sourceDrawingId": key[0],
+                    "sourceSegmentKey": json.dumps(_legacy_segment_key(segment), separators=(",", ":")),
+                    "style": {"color": "#f56c6c" if direction > 0 else "#67c23a", "width": 2},
+                    "createdAt": int(datetime.now().timestamp() * 1000),
+                }
+                children.append(rectangle)
+                created = changed = automatic = primary = True
+            if rectangle:
+                _add_drawing_link(conn, scope, key, child_scope[2], rectangle["id"], automatic, primary)
+        else:
+            primary = bool(link["primary_link"])
+        if rectangle and primary:
+            text = rectangle.get("text", "")
+            if (isinstance(text, str) and text.startswith(prefix) and text.endswith(" 段")
+                    and text[len(prefix):-2].isdigit() and text != title):
+                rectangle["text"] = title
+                changed = True
+        if changed:
+            _write_drawings(conn, child_scope, children, True)
         conn.commit()
-        deleted = cur.rowcount > 0
-    finally:
-        conn.close()
-    if deleted:
-        _drop_line_monitor_cache(user_id, symbol, period)
-    return deleted
+        return rectangle, created
 
 
 # ── 趋势线监控 (配置存 chart_drawings JSON 的 monitor 字段, 这里只管状态) ──
@@ -3772,6 +4044,7 @@ def set_trendline_monitor_enabled(user_id, drawing_id, enabled):
         return False, None, None
     conn = get_conn()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
             "SELECT symbol, period, drawings, updated_at FROM chart_drawings WHERE user_id=?",
             (user_id,),
@@ -3802,7 +4075,7 @@ def set_trendline_monitor_enabled(user_id, drawing_id, enabled):
                 except (TypeError, ValueError):
                     updated_at = _now_iso()
             conn.execute(
-                "UPDATE chart_drawings SET drawings=?, updated_at=? "
+                "UPDATE chart_drawings SET drawings=?, updated_at=?, revision=revision+1 "
                 "WHERE user_id=? AND symbol=? AND period=?",
                 (json.dumps(data, ensure_ascii=False, separators=(",", ":")),
                  updated_at, user_id, row["symbol"], row["period"]),

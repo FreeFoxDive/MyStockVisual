@@ -25,10 +25,10 @@ class ChartTransportTest(unittest.TestCase):
     def setUp(self):
         self.app = Flask(__name__)
 
-    def segment_request(self, source, period, start, end, symbol="600002.SH"):
+    def segment_request(self, source, period, start, end, symbol="600002.SH", *, exact=False):
         with self.app.test_request_context("/api/kline", query_string={
             "symbol": symbol, "period": period, "source_period": source,
-            "segment_start": start, "segment_end": end,
+            "segment_start": start, "segment_end": end, "segment_exact": "1" if exact else "0",
         }):
             return kline.kline()
 
@@ -220,6 +220,18 @@ class ChartTransportTest(unittest.TestCase):
             self.assertEqual(self.segment_request(*args).status_code, 404)
             self.assertEqual(self.segment_request(*args).status_code, 404)
             self.assertEqual(self.segment_request(*args).status_code, 429)
+
+    def test_moved_rectangle_uses_exact_minute_endpoints(self):
+        stamps = ["2026-10-08 " + time for time in ("10:00", "10:30", "11:00", "11:30", "13:30")]
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.),
+                             index=pd.to_datetime(stamps))
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2)), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "_segment_history", side_effect=[frame, frame.iloc[:-2]]):
+            response = self.segment_request("1d", "30m", stamps[1], stamps[3], exact=True)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json()["segment_window"], {"first": stamps[1], "last": stamps[3]})
+            self.assertEqual(self.segment_request("1d", "30m", stamps[1], stamps[3], exact=True).status_code, 404)
 
     def test_segment_daily_to_minute_serializes_both_paging_flags_with_context(self):
         times = ("10:00", "10:30", "11:00", "11:30", "13:30", "14:00", "14:30", "15:00")

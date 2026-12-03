@@ -23,6 +23,7 @@ import market_hours
 import perf
 import premium
 import quote_snapshots
+from trades import DRAWING_DRILL_PERIODS as SEGMENT_PERIODS
 from api import api_bp
 from api.common import _error, _json
 from chips import get_chips
@@ -56,7 +57,6 @@ log = logging.getLogger("api")
 # 日K: 3年可见 (3×252) + RSI 收敛 warmup 250
 DAILY_COUNT = 3 * 252 + 250  # 1006
 HISTORY_PERIODS = ("1d", "1w", "1M")
-SEGMENT_PERIODS = {"1w": "1d", "1d": "30m", "30m": "5m"}
 SEGMENT_PAGE_SIZE = 300
 SEGMENT_CONTEXT_BARS = 120
 SEGMENT_WARMUP_BARS = 249
@@ -647,24 +647,34 @@ def _segment_kline_response(symbol, period, adjust):
     source = request.args.get("source_period")
     if SEGMENT_PERIODS.get(source) != period:
         return _error("不支持这个线段跳转周期")
+    exact = request.args.get("segment_exact") == "1"
     try:
-        lower, upper, first, last = _segment_bounds(
-            source, request.args.get("segment_start", ""), request.args.get("segment_end", ""))
+        if exact:
+            # 已绑定的矩形锚点就是目标周期柱，无需再展开成大周期的整根区间。
+            fmt = "%Y-%m-%d" if period == "1d" else "%Y-%m-%d %H:%M"
+            stamps = [request.args.get(name, "") for name in ("segment_start", "segment_end")]
+            first, last = (datetime.strptime(stamp, fmt) for stamp in stamps)
+            if [first.strftime(fmt), last.strftime(fmt)] != stamps or first > last:
+                raise ValueError("invalid destination range")
+            lower, upper = first, last
+        else:
+            lower, upper, first, last = _segment_bounds(
+                source, request.args.get("segment_start", ""), request.args.get("segment_end", ""))
     except (ValueError, OverflowError):
         return _error("无效的线段日期")
     now, retention = _segment_clock(symbol, period)
     if retention is not None and lower < retention:
         return _error(f"所选区间超出 AlphaFeed 最近 {MINUTE_HISTORY_DAYS} 天的分钟行情范围", 422)
-    last_bucket_start = last.date() - timedelta(days=6 if source == "1w" else 0)
+    last_bucket_start = last.date() - timedelta(days=6 if source == "1w" and not exact else 0)
     if last_bucket_start > now.date():
         return _error("所选线段超出已交易的日期", 422)
 
     def covered(bars):
-        stamps = bars.index.date if source == "1w" else bars.index
+        stamps = bars.index.date if source == "1w" and not exact else bars.index
         return expected.issubset(stamps)
 
     try:
-        expected = _segment_endpoint_bars(symbol, source, first, last, now)
+        expected = {first, last} if exact else _segment_endpoint_bars(symbol, source, first, last, now)
         if not expected:
             return _error("所选线段端点没有对应的交易时段", 404)
         if period in MINUTE_PERIODS and max(expected) > now.replace(tzinfo=None):

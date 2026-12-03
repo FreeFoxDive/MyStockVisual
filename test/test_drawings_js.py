@@ -211,14 +211,16 @@ class TestDrawingsGeom(unittest.TestCase):
           const a = point(3, 16), b = point(2, 4);
           const d = D.createDrawing('poly', [a, b]);
           const middle = D.polySegmentMidpoint(d, 0, P, ctx);
-          const reloaded = D.normalize(JSON.parse(JSON.stringify({{...d, points: [a, middle, b]}})));
+          const reloaded = D.normalize(JSON.parse(JSON.stringify({{...d,
+            points: [d.points[0], D.newPolyNode(middle), d.points[1]]}})));
           const p = reloaded.points[1];
           const wider = [{{date: '2025-12-31'}}, ...bars, {{date: '2026-01-11'}}];
           const rebased = {{n: wider.length, dateMap: D.buildDateIndexMap(wider, '1d'), bars: wider}};
           const hidden = {{...P, grid: {{...P.grid, left: P.x(2.75)}}}};
           const [stats] = D.polySegmentsAt(reloaded, 2, ctx);
           return {{p, idx: D.polyAnchorIdx(p, ctx), rebased: D.polyAnchorIdx(p, rebased),
-            range: D.polyDrillRange(a, p, ctx), source: D.polyDrillSource(reloaded, 0, ctx),
+            range: D.polyDrillRange(a, p, ctx),
+            originalIds: d.points.map(pt => pt.nodeId), ids: reloaded.points.map(pt => pt.nodeId),
             hidden: D.polySegmentMidpoint(d, 0, hidden, ctx), dif: stats.dif,
             numbers: D.geom(reloaded, P, ctx).segmentNumbers}};
         }})()""")
@@ -228,7 +230,8 @@ class TestDrawingsGeom(unittest.TestCase):
         self.assertEqual(out["idx"], 2.5)
         self.assertEqual(out["rebased"], 3.5)
         self.assertEqual(out["range"], [2, 3])
-        self.assertFalse(out["source"]["uniqueInterval"])
+        self.assertEqual(out["ids"][::2], out["originalIds"])
+        self.assertEqual(len(set(out["ids"])), 3)
         self.assertEqual(out["numbers"], [2, 1])
         self.assertEqual(out["dif"], 3)
         self.assertIsNone(out["hidden"])

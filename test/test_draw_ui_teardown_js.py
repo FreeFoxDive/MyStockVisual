@@ -48,7 +48,7 @@ _EXTRACT = [
     "_chromePts", "drawAvoidRect", "polyContinuationEndpoint", "polyContinuationPoints",
     "positionDrawMenu", "positionSuggestBox", "showDrawMenu", "selectDrawing", "clearSelectedSegment",
     "runSuggest", "deleteSelectedDrawing", "drawUndo", "onPaletteAction",
-    "adoptSuggest", "loadDrawings",
+    "adoptSuggest", "pendingDrawingWrites", "loadDrawings",
     # selectDrawing 会顺带重算拖拽平移锁 (真身, 别用桩: 见 test_draw_pan_lock_js.py)
     "drawPanLocked", "applyDrawPanLock",
     "cancelDrawGesture", "cancelHiddenPolyDrag", "onDrawMouseUp",
@@ -70,7 +70,7 @@ globalThis.document = {
   querySelectorAll: () => [],
 };
 globalThis.confirm = () => true;
-globalThis.fetch = async () => ({ ok: fetchOk, json: async () => ({ user_id: 8, drawings: reloaded }) });
+globalThis.fetch = async () => ({ ok: fetchOk, json: async () => ({ user_id: 8, drawings: reloaded, revision: 0 }) });
 let fetchOk = true, reloaded = [];
 const Drawings = {
   normalize: (d) => d,

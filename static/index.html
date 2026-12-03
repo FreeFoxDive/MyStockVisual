@@ -1178,6 +1178,7 @@ body {
     <span class="separator"></span>
     <button id="btn-refresh" class="icon-btn" onclick="refresh()" title="手动刷新数据 (盘中自动刷新)" aria-label="刷新"><svg class="ico-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
     <button id="btn-draw" class="icon-btn" onclick="toggleDrawMode()" title="画线模式: 趋势线/水平线/斐波那契/回归通道等"><svg class="ico-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg></button>
+    <button id="btn-draw-reload" type="button" onclick="loadDrawings(true)" hidden>重新加载画线</button>
     <button id="btn-poscalc" class="icon-btn" onclick="openPosCalcModal()" title="仓位计算: 按 ATR 止损反推股数" aria-label="仓位计算"><svg class="ico-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M8 6h8M8 11h.01M12 11h.01M16 11h.01M8 15h.01M12 15h.01M16 15h.01M8 19h.01M12 19h.01M16 19h.01"/></svg></button>
     <button id="btn-alerts" class="icon-btn" onclick="openAlertsModal()" title="价格预警 (现价/涨跌幅条件)">🔔</button>
     <button id="btn-cndata" class="icon-btn" onclick="toggleCnDrawer()" title="市场数据: 资金流/龙虎榜/分红/公告/交易所公告/主力净流入/股东变化/十大股东/十大流通股东/解禁限售">📊</button>
@@ -1658,6 +1659,7 @@ const STATE = {
     undo: [],
     _loadedKey: null,    // 最近一次从服务器加载的 symbol:period
     _loadedUserId: null, // 与画线数据一起返回的账号 ID
+    _drawingVersion: null,
     _autoLines: null,    // 自动建议线缓存
     _autoKey: null,
     _labels: [],         // updateChart 的面板标签 graphic (重绘时合并)
@@ -7655,7 +7657,7 @@ function switchPeriod(period, drill = null) {
       STATE._chipsPending = null;
       STATE.klineData = drill.data;
       syncAdjustMeta(drill.data);
-      STATE.draw._segmentMark = drill.direction ? drill : null;
+      STATE.draw._segmentArrival = drill.addedId ? drill : null;
       updateInfo(drill.data);
       renderFetchedKline(drill.data);
       fetchPremium(drill.data.symbol, period, drill.data.klines.length, STATE._fetchTs, true);
@@ -9566,7 +9568,7 @@ function onDrawMouseDown(e) {
     const next = snappedPoint(info);
     const point = Drawings.pointFromIdx(next.idx, next.price, info.ctx.dateMap, info.ctx.n);
     if (polyPointIsNear(idx, previous.p, Drawings.polyAnchorIdx(point, info.ctx), point.p, info.P)) return;
-    pts.push(point);
+    pts.push(Drawings.newPolyNode(point));
     redrawDrawings();
     return;
   }
@@ -9718,9 +9720,11 @@ function onDrawMouseMove(e) {
       if (cancelHiddenPolyDrag(d, info)) return;
       if (d.type === 'poly' && !dr.drag.moved && Math.hypot(info.px - dr.drag.x, info.py - dr.drag.y) < 3) return;
       dr.drag.moved = true;
-      d.points[dr.drag.ptIdx] = keepFraction
+      const next = keepFraction
         ? Drawings.polyPointFromIdx(Math.max(0, snapped.idx), snapped.price, info.ctx)
         : Drawings.pointFromIdx(snapped.idx, snapped.price, info.ctx.dateMap, info.ctx.n);
+      if (before?.nodeId) next.nodeId = before.nodeId;
+      d.points[dr.drag.ptIdx] = next;
       redrawDrawings();
     }
     return;
@@ -10203,6 +10207,43 @@ function minuteHistoryStart(symbol) {
   return new Date(Date.UTC(part('year'), part('month') - 1, part('day') - 365)).toISOString().slice(0, 10);
 }
 
+async function drawingDrillRequest(params, signal, save = null) {
+  const response = save
+    ? await fetch('/api/drawings/drill', { method: 'POST', signal,
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...params, ...save }) })
+    : await fetch('/api/drawings/drill?' + new URLSearchParams(params), { signal });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || result?.rectangle === undefined) throw new Error(result?.error || '无法读取子周期矩形');
+  return result;
+}
+
+function drillRectangleDates(rectangle) {
+  const [a, b] = rectangle.points || [];
+  if (!a?.t || !b?.t) throw new Error('子矩形端点位于预测区或缺少交易时间');
+  return [a.t, b.t].sort();
+}
+
+async function fetchSegmentKlines(symbol, period, adjust, source, dates, exact, signal) {
+  const [start, end] = dates;
+  const query = new URLSearchParams({ symbol, period, adjust, format: 'rows',
+    source_period: source, segment_start: start, segment_end: end });
+  if (exact) query.set('segment_exact', '1');
+  const response = await fetch('/api/kline?' + query, { signal });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(data?.error || (response.status === 429 ? '行情额度暂忙，请稍后重试' : '历史行情暂时无法加载'));
+  }
+  const klines = data && unpackChartRows(data);
+  if (data?.symbol !== symbol || data.period !== period || !data.segment_window
+      || !klines?.length || !segmentZoomWindow(klines.map(bar => bar.date), data.segment_window)) {
+    throw new Error('目标周期行情未覆盖线段的两端');
+  }
+  data.klines = klines;
+  delete data.rows;
+  delete data.fields;
+  return data;
+}
+
 async function drillIntoPolySegment() {
   const dr = STATE.draw, drawing = getSelected(), hit = dr.selectedSegment;
   const symbol = STATE.symbol, source = STATE.period, adjust = STATE.adjust;
@@ -10212,58 +10253,69 @@ async function drillIntoPolySegment() {
   const ctx = drawCtx();
   if (!ctx) return;
   const a = drawing.points[hit.segmentIndex], b = drawing.points[hit.segmentIndex + 1];
-  const fail = message => showToast(`无法跳到 ${target.label}：${message}`, { type: 'err' });
-  if (!a || !b || !a.t || !b.t) { fail('线段端点位于预测区或缺少交易时间'); return; }
-  const range = Drawings.polyDrillRange(a, b, ctx);
-  if (!range) { fail('无法定位线段端点的历史行情'); return; }
-  const ai = Drawings.polyAnchorIdx(a, ctx), bi = Drawings.polyAnchorIdx(b, ctx);
-  const start = ctx.dateMap.dates[range[0]], end = ctx.dateMap.dates[range[1]];
-  if (!start || !end) { fail('无法定位线段端点的历史行情'); return; }
-  if (target.period !== '1d') {
-    // 30 分钟柱以结束时间标记，校验需包含它的整根区间。
-    const lower = source === '30m'
-      ? new Date(Date.parse(start.replace(' ', 'T') + ':00Z') - 29 * 60000).toISOString().slice(0, 10)
-      : start;
-    if (lower < minuteHistoryStart(symbol)) {
-      fail('所选区间超出 AlphaFeed 最近 365 天的分钟行情范围');
-      return;
-    }
-  }
-
+  if (!a?.nodeId || !b?.nodeId) return;
+  const earliest = target.period === '1d' ? null : minuteHistoryStart(symbol);
   const request = new AbortController();
-  const ownerId = dr._loadedUserId;
-  const direction = Math.sign((b.p - a.p) * (bi - ai));
-  const points = drawing.points;
+  const ownerId = dr._loadedUserId, version = dr._drawingVersion;
+  const view = symbol + ':' + source, targetView = symbol + ':' + target.period;
   const current = () => dr._segmentRequest === request && !request.signal.aborted
     && STATE.symbol === symbol && STATE.period === source && STATE.adjust === adjust
-    && dr.selectedSegment === hit && drawing.points === points && dr._loadedUserId === ownerId;
+    && dr.selectedSegment === hit && drawing.points[hit.segmentIndex] === a
+    && drawing.points[hit.segmentIndex + 1] === b && dr._loadedUserId === ownerId;
   dr._segmentRequest = request;
   positionDrawMenu();
   try {
-    const query = new URLSearchParams({ symbol, period: target.period, adjust, format: 'rows',
-      source_period: source, segment_start: start, segment_end: end });
-    const response = await fetch('/api/kline?' + query, { signal: request.signal });
+    flushPendingSave();
+    await Promise.all(pendingDrawingWrites(symbol));
     if (!current()) return;
-    const data = await response.json().catch(() => null);
+    if (version.conflicted || drawingDrafts.has(ownerId + ':' + view) || drawingDrafts.has(ownerId + ':' + targetView)) {
+      throw new Error('画线尚未同步，请重新加载或重试保存');
+    }
+    const params = { user_id: ownerId, symbol, source_period: source, revision: version.revision,
+      drawing_id: drawing.id, start_id: a.nodeId, end_id: b.nodeId };
+    const { rectangle } = await drawingDrillRequest(params, request.signal);
     if (!current()) return;
-    if (!response.ok) {
-      throw new Error(data?.error || (response.status === 429 ? '行情额度暂忙，请稍后重试' : '历史行情暂时无法加载'));
+    let dates, direction = 0;
+    if (rectangle) {
+      dates = drillRectangleDates(rectangle);
+    } else {
+      if (!a.t || !b.t) throw new Error('线段端点位于预测区或缺少交易时间');
+      const range = Drawings.polyDrillRange(a, b, ctx);
+      if (!range) throw new Error('无法定位线段端点的历史行情');
+      dates = range.map(i => ctx.dateMap.dates[i]);
+      direction = Math.sign((b.p - a.p) * (Drawings.polyAnchorIdx(b, ctx) - Drawings.polyAnchorIdx(a, ctx)));
     }
-    const klines = data && unpackChartRows(data);
-    if (data?.symbol !== symbol || data.period !== target.period || !data.segment_window
-        || !klines?.length || !segmentZoomWindow(klines.map(bar => bar.date), data.segment_window)) {
-      throw new Error('目标周期行情未覆盖线段的两端');
+    // 30 分钟柱以结束时间标记，首次下钻需覆盖大周期柱的整个区间。
+    const lower = !rectangle && source === '30m'
+      ? new Date(Date.parse(dates[0].replace(' ', 'T') + ':00Z') - 29 * 60000).toISOString().slice(0, 10)
+      : dates[0].slice(0, 10);
+    if (earliest && lower < earliest) throw new Error('所选区间超出 AlphaFeed 最近 365 天的分钟行情范围');
+
+    let data = await fetchSegmentKlines(symbol, target.period, adjust, source, dates, !!rectangle, request.signal);
+    if (!current()) return;
+    const { first, last } = data.segment_window;
+    const bars = data.klines;
+    const left = bars.findIndex(bar => bar.date === first), right = bars.findIndex(bar => bar.date === last);
+    let high = -Infinity, low = Infinity;
+    for (let i = left; i <= right; i++) {
+      high = Math.max(high, bars[i].high);
+      low = Math.min(low, bars[i].low);
     }
-    data.klines = klines;
-    delete data.rows;
-    delete data.fields;
+    const saved = await drawingDrillRequest(params, request.signal,
+      { first, last, high, low, direction, segment_number: hit.segmentNumber, existing_id: rectangle?.id });
+    if (!current()) return;
+    if (saved.rectangle) {
+      const [savedFirst, savedLast] = drillRectangleDates(saved.rectangle);
+      if (savedFirst !== first || savedLast !== last) {
+        data = await fetchSegmentKlines(symbol, target.period, adjust, source,
+          [savedFirst, savedLast], true, request.signal);
+        if (!current()) return;
+      }
+    }
     dr._segmentRequest = null;
-    const sourceLabel = source === '30m' ? '30 分钟' : periodLabel(source) + 'K';
-    const title = `${sourceLabel} 第 ${hit.segmentNumber} 段`;
-    const { segmentKey, uniqueInterval } = Drawings.polyDrillSource(drawing, hit.segmentIndex, ctx);
-    switchPeriod(target.period, { data, ownerId, direction, title, sourceDrawingId: drawing.id, segmentKey, uniqueInterval });
+    switchPeriod(target.period, { data, ownerId, addedId: saved.created ? saved.rectangle.id : null });
   } catch (e) {
-    if (current()) fail(e.message || '历史行情暂时无法加载');
+    if (current()) showToast('无法跳到 ' + target.label + '：' + (e.message || '历史行情暂时无法加载'), { type: 'err' });
   } finally {
     if (dr._segmentRequest === request) {
       dr._segmentRequest = null;
@@ -10271,7 +10323,6 @@ async function drillIntoPolySegment() {
     }
   }
 }
-
 function insertPolyPoint() {
   const dr = STATE.draw, d = getSelected(), hit = dr.selectedSegment;
   if (!dr.enabled || !dr.visible || dr.tool !== 'select' || dr.draft || d?.type !== 'poly' || !hit) return;
@@ -10281,61 +10332,12 @@ function insertPolyPoint() {
   if (!point) return;
   const index = hit.segmentIndex + 1;
   rememberDrawPoints(d);
-  d.points = [...d.points.slice(0, index), point, ...d.points.slice(index)];
+  d.points = [...d.points.slice(0, index), Drawings.newPolyNode(point), ...d.points.slice(index)];
   clearSelectedSegment();
   dr.selectedPoint = index;
   positionDrawMenu();
   scheduleSave();
   redrawDrawings();
-}
-
-function markDrilledSegment({ data, ownerId, direction, title, sourceDrawingId, segmentKey, uniqueInterval }) {
-  const dr = STATE.draw;
-  dr._segmentMark = null;
-  if (data !== STATE.klineData) return;
-  if (ownerId !== dr._loadedUserId) {
-    showToast('已定位线段区间，登录账号已更换，未添加普通矩形', { type: 'err' });
-    return;
-  }
-  const { first, last } = data.segment_window;
-  const color = direction > 0 ? '#f56c6c' : '#67c23a';
-  const existing = dr.drawings.find(d => {
-    if (d.type !== 'rect' || d.rectKind !== 'normal' || d.points.length < 2) return false;
-    const [a, b] = d.points;
-    return (a.t === first && b.t === last) || (a.t === last && b.t === first);
-  });
-  if (existing) {
-    if (!existing.coverBars || !segmentKey) return;
-    const sameSegment = existing.sourceDrawingId === sourceDrawingId && existing.sourceSegmentKey === segmentKey;
-    // 旧框须匹配唯一线段、原有颜色和标题，才补记来源。
-    const canLinkLegacy = !existing.sourceSegmentKey && uniqueInterval && existing.style.color === color
-      && (!existing.sourceDrawingId || existing.sourceDrawingId === sourceDrawingId)
-      && (!existing.text || existing.text === title);
-    if (canLinkLegacy || (sameSegment && existing.text !== title)) {
-      existing.sourceDrawingId = sourceDrawingId;
-      existing.sourceSegmentKey = segmentKey;
-      existing.text = title;
-      scheduleSave();
-    }
-    return;
-  }
-  const bars = data.klines;
-  const left = bars.findIndex(bar => bar.date === first), right = bars.findIndex(bar => bar.date === last);
-  let high = -Infinity, low = Infinity;
-  for (let i = left; i <= right; i++) {
-    high = Math.max(high, bars[i].high);
-    low = Math.min(low, bars[i].low);
-  }
-  const points = [{ t: first, p: high, off: left - bars.length + 1 },
-    { t: last, p: low, off: right - bars.length + 1 }];
-  const rectangle = Drawings.createDrawing('rect', points, {
-    rectKind: 'normal', coverBars: true, text: title, sourceDrawingId, sourceSegmentKey: segmentKey,
-    style: { color, width: 2 },
-  });
-  if (!rectangle) return;
-  dr.drawings.push(rectangle);
-  dr.undo.push({ op: 'add', id: rectangle.id });
-  scheduleSave();
 }
 
 function buildDrawMenu() {
@@ -10980,6 +10982,12 @@ function onDrawEscape() {
 const drawingWrites = new Map();
 const drawingDrafts = new Map();
 
+function pendingDrawingWrites(symbol) {
+  // 父周期的保存可能级联改写子周期，两边的读取和写入都要等同标的先前的保存。
+  const prefix = symbol + ':';
+  return Array.from(drawingWrites).filter(([view]) => view.startsWith(prefix)).map(([, pending]) => pending);
+}
+
 function leaveDrawingView() {
   const dr = STATE.draw;
   if (dr._zhongshuPointer) clearZhongshuTooltip();
@@ -10987,13 +10995,15 @@ function leaveDrawingView() {
   dr._failedKey = null;
   dr._loadedKey = null;
   dr._loadedUserId = null;
-  dr._segmentMark = null;
+  dr._drawingVersion = null;
+  dr._segmentArrival = null;
   if (dr._input) dr._input.cancel();
   dr.drawings = [];
   dr.undo = [];
   dr.draft = null;
   dr.drag = null;
   dr._autoLines = null;
+  document.getElementById('btn-draw-reload').hidden = true;
   selectDrawing(null);
 }
 
@@ -11012,14 +11022,15 @@ async function loadDrawings(retry = false) {
   STATE.draw._failedKey = null;
   const current = () => STATE.draw._read === read && STATE.symbol + ':' + STATE.period === key;
   try {
-    const pending = drawingWrites.get(key);
-    if (pending) await pending;
+    const pending = pendingDrawingWrites(STATE.symbol);
+    if (pending.length) await Promise.all(pending);
     if (!current()) return;
     const resp = await fetch(`/api/drawings?symbol=${encodeURIComponent(STATE.symbol)}&period=${encodeURIComponent(STATE.period)}`);
     if (!resp.ok) throw new Error('drawings read failed');
     const data = await resp.json();
     if (!current()) return;
-    if (!Array.isArray(data.drawings) || !Number.isSafeInteger(data.user_id) || data.user_id < 1) {
+    if (!Array.isArray(data.drawings) || !Number.isSafeInteger(data.user_id) || data.user_id < 1
+        || !Number.isSafeInteger(data.revision) || data.revision < 0) {
       throw new Error('invalid drawings');
     }
     const draft = drawingDrafts.get(data.user_id + ':' + key);
@@ -11027,19 +11038,21 @@ async function loadDrawings(retry = false) {
     STATE.draw.drawings = drawings.map(d => Drawings.normalize(d)).filter(Boolean);
     STATE.draw._loadedUserId = data.user_id;
     STATE.draw._loadedKey = key;
+    STATE.draw._drawingVersion = draft?.version ?? { revision: data.revision };
+    document.getElementById('btn-draw-reload').hidden = true;
     STATE.draw.undo = [];
     STATE.draw._autoLines = null;
-    if (STATE.draw._segmentMark) markDrilledSegment(STATE.draw._segmentMark);
+    const arrival = STATE.draw._segmentArrival;
+    STATE.draw._segmentArrival = null;
+    if (arrival?.ownerId === data.user_id && STATE.draw.drawings.some(d => d.id === arrival.addedId)) {
+      STATE.draw.undo.push({ op: 'add', id: arrival.addedId });
+    }
     if (draft) writeDrawingDraft(draft);
     const first = STATE.klineData?.klines[0]?.date;
     if (first && STATE.draw.drawings.some(d => d.points.some(p => p.t && p.t < first))) loadOlderKlines(true);
   } catch (_) {
     if (!current()) return;
     STATE.draw._failedKey = key;
-    if (STATE.draw._segmentMark) {
-      STATE.draw._segmentMark = null;
-      showToast('已定位线段区间，画线读取失败，未添加普通矩形', { type: 'err' });
-    }
     showToast('画线读取失败，当前图表暂时无法编辑画线', {
       type: 'err', actionLabel: '重试', onAction: () => {
         if (STATE.symbol + ':' + STATE.period === key) loadDrawings(true);
@@ -11076,28 +11089,46 @@ async function saveDrawings() {
       || key.user_id !== STATE.draw._loadedUserId) return;
   if (key.symbol !== STATE.symbol || key.period !== STATE.period) return;   // 已换标的: 别写到新键上
   const view = key.symbol + ':' + key.period;
-  if (STATE.draw._loadedKey !== view) return;
-  const draft = { view, ownerKey: key.user_id + ':' + view,
+  const version = STATE.draw._drawingVersion;
+  if (STATE.draw._loadedKey !== view || !version || version.conflicted) return;
+  const draft = { view, symbol: key.symbol, ownerKey: key.user_id + ':' + view, version,
                   body: JSON.stringify({ ...key, drawings: STATE.draw.drawings }) };
   drawingDrafts.set(draft.ownerKey, draft);
   return writeDrawingDraft(draft);
 }
 
 async function writeDrawingDraft(draft) {
-  const { view, ownerKey, body } = draft;
+  const { view, symbol, ownerKey, body, version } = draft;
   if (drawingDrafts.get(ownerKey) !== draft || draft.pending) return;
-  const previous = drawingWrites.get(view);
+  const previous = pendingDrawingWrites(symbol);
   const write = async () => {
-    if (previous) await previous;
-    if (drawingDrafts.get(ownerKey) !== draft) return;
+    if (previous.length) await Promise.all(previous);
+    if (drawingDrafts.get(ownerKey) !== draft || version.conflicted) return;
     const resp = await fetch('/api/drawings', {
-      method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body,
+      method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...JSON.parse(body), revision: version.revision }),
     });
     if (!resp.ok && resp.status !== 409) throw new Error('drawings write failed');
-    if (drawingDrafts.get(ownerKey) === draft) drawingDrafts.delete(ownerKey);
+    const result = await resp.json();
     if (resp.status === 409) {
-      showToast('登录账号已更换，本次画线未保存，请刷新页面', { type: 'err' });
+      version.conflicted = true;
+      if (drawingDrafts.get(ownerKey)?.version === version) drawingDrafts.delete(ownerKey);
+      if (STATE.draw._drawingVersion === version) {
+        closePriceInput(true);
+        clearTimeout(_saveTimer);
+        _saveTimer = _saveKey = null;
+        leaveDrawingView();
+        STATE.draw._failedKey = view;
+        if (STATE.draw.enabled) toggleDrawMode();
+        document.getElementById('btn-draw-reload').hidden = false;
+      }
+      showToast(result.code === 'revision' ? '画线已在其他页面更新，本次修改未保存'
+        : '登录账号已更换，本次画线未保存，请重新加载画线', { type: 'err' });
+      return;
     }
+    if (!Number.isSafeInteger(result.revision)) throw new Error('invalid drawings revision');
+    version.revision = result.revision;
+    if (drawingDrafts.get(ownerKey) === draft) drawingDrafts.delete(ownerKey);
   };
   const pending = write().catch(() => {
     if (drawingDrafts.get(ownerKey) !== draft) return;

@@ -13,7 +13,7 @@ window.addEventListener('load', async () => {
     }
     throw Error('timeout: ' + label);
   }
-  if (window.top !== window) {
+  if (window.top !== window && !window.frameElement.dataset.drill) {
     await waitFor(() => pointDates(STATE.draw.drawings[0]?.points || []) === continuedDates.join()
       && STATE.draw.polyNumbers === false,
       'reload continued drawing and segment setting');
@@ -31,6 +31,23 @@ window.addEventListener('load', async () => {
   }
   function key(key, doc = document, options = {}) {
     doc.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options }));
+  }
+  function chartGesture(x, y, pointerType = 'mouse', afterDown, destination = null) {
+    const dom = STATE.chart.getDom(), box = dom.getBoundingClientRect();
+    const viewport = STATE.chart.getZr().painter.getViewportRoot();
+    const dispatch = (type, px, py) => viewport.dispatchEvent(new PointerEvent(type, {
+      clientX: box.left + px, clientY: box.top + py, bubbles: true, button: 0,
+      buttons: type === 'pointerup' ? 0 : 1, isPrimary: true, pointerType, pointerId: 1,
+    }));
+    dom.setPointerCapture = () => {};
+    try {
+      dispatch('pointerdown', x, y);
+      afterDown?.();
+      if (destination) dispatch('pointermove', ...destination);
+      dispatch('pointerup', ...(destination || [x, y]));
+    } finally {
+      delete dom.setPointerCapture;
+    }
   }
   function checkPeriodOrder(doc) {
     const buttons = [...doc.querySelectorAll('.period-group button')];
@@ -454,6 +471,27 @@ window.addEventListener('load', async () => {
     key('8', doc);
     assert(doc.getElementById('btn-30m').classList.contains('active'), '30 minute shortcut');
     frame.remove();
+
+    // Simulate a second tab saving a newer version while the current tab is still editing.
+    const latest = await (await fetch('/api/drawings?symbol=' + symbol + '&period=1d')).json();
+    latest.drawings[0].points[0].p += 0.25;
+    const newer = await fetch('/api/drawings', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(latest) });
+    assert(newer.ok, 'second tab writes a newer revision');
+    if (!STATE.draw.enabled) toggleDrawMode();
+    selectDrawing('saved-poly');
+    document.getElementById('dm-delete').click();
+    flushPendingSave();
+    await drawingWrites.get(symbol + ':1d');
+    const recovery = document.getElementById('btn-draw-reload');
+    assert(!STATE.draw.enabled && !STATE.draw._loadedKey && !recovery.hidden,
+      'a revision conflict locks editing and exposes recovery');
+    document.querySelector('#toast-box .err')?.remove();
+    assert(recovery.getBoundingClientRect().width > 0, 'recovery stays visible after the toast disappears');
+    recovery.click();
+    await waitFor(() => hasLine('saved-poly') && recovery.hidden, 'reload after the revision conflict');
+    assert(STATE.draw.drawings[0].points[0].p === latest.drawings[0].points[0].p,
+      'reload restores the server copy with the newer edit');
   }
   async function checkPolylineDrill() {
     const symbol = '510300.SH';
@@ -466,28 +504,15 @@ window.addEventListener('load', async () => {
     }
     const menu = document.getElementById('dm-poly-drill');
     const rectangles = () => STATE.draw.drawings.filter(d => d.type === 'rect' && d.rectKind === 'normal');
-    function clickChartAt(x, y, pointerType = 'mouse', afterDown) {
-      const dom = STATE.chart.getDom(), box = dom.getBoundingClientRect();
-      const viewport = STATE.chart.getZr().painter.getViewportRoot();
-      const pos = { clientX: box.left + x, clientY: box.top + y };
-      dom.setPointerCapture = () => {};
-      try {
-        for (const type of ['pointerdown', 'pointerup']) {
-          viewport.dispatchEvent(new PointerEvent(type, { ...pos, bubbles: true, button: 0,
-            isPrimary: true, pointerType, pointerId: 1 }));
-          if (type === 'pointerdown') afterDown?.();
-        }
-      } finally {
-        delete dom.setPointerCapture;
-      }
-    }
+    const clickChartAt = chartGesture;
     function selectSegment(pointerType, index = 0) {
       const g = Drawings.geom(STATE.draw.drawings[0], drawMapper(), drawCtx());
       assert(g.segmentIndexes.includes(index), 'requested polyline segment is visible');
-      const [x1, y1, x2, y2] = g.segments[g.segmentIndexes.indexOf(index)];
+      const indexInView = g.segmentIndexes.indexOf(index);
+      const [x1, y1, x2, y2] = g.segments[indexInView];
       clickChartAt((x1 + x2) / 2, (y1 + y2) / 2, pointerType);
       positionDrawMenu();
-      assert(!menu.hidden && menu.textContent.startsWith('第 ' + (index + 1) + ' 段'),
+      assert(!menu.hidden && menu.textContent.startsWith('第 ' + g.segmentNumbers[indexInView] + ' 段'),
         'selected segment has a numbered drill button');
     }
     function clickDrill(date = '2026-12-02') {
@@ -611,7 +636,9 @@ window.addEventListener('load', async () => {
     let release;
     window.fetch = async (url, ...args) => {
       const response = await normalFetch(url, ...args);
-      if (String(url).includes('source_period=1w')) await new Promise(resolve => { release = resolve; });
+      if (String(url).startsWith('/api/kline?') && String(url).includes('source_period=1w')) {
+        await new Promise(resolve => { release = resolve; });
+      }
       return response;
     };
     try {
@@ -632,7 +659,8 @@ window.addEventListener('load', async () => {
     premiumPanel.checked = true;
     clickDrill();
     await checkDestination('1d');
-    assert(rectangles().length === 1 && rectangles()[0].style.color === '#f56c6c', 'reverse-drawn rise creates red rectangle');
+    assert(rectangles().length === 1 && rectangles()[0].style.color === '#f56c6c',
+      'reverse-drawn rise creates red rectangle: ' + JSON.stringify(STATE.draw.drawings));
     const later = STATE.draw.drawings.find(d => d.id === 'later-vline');
     assert(later && !Drawings.geom(later, drawMapper(), drawCtx()), 'off-window dated drawing is not projected onto history');
     await waitFor(() => STATE.klineData.klines.at(-1).premium === 2.5, 'historical ETF premium loaded');
@@ -647,6 +675,7 @@ window.addEventListener('load', async () => {
     assert(Drawings.geom(later, drawMapper(), drawCtx()), 'dated drawing appears once its candle is loaded');
     selectSegment('mouse');
     clickDrill('2028-12-02');
+    await waitFor(() => document.getElementById('toast-box').textContent.includes('最近 365 天'), 'minute retention toast');
     assert(STATE.period === '1d' && document.getElementById('toast-box').textContent.includes('最近 365 天'), 'old minute range rejected');
     clickDrill();
     await checkDestination('30m');
@@ -657,11 +686,11 @@ window.addEventListener('load', async () => {
     selectSegment('mouse');
     clickDrill();
     await checkDestination('5m');
-    const [untitledRect, innerRect, outerRect] = rectangles();
-    assert(rectangles().length === 3 && untitledRect.id === 'existing-normal'
-      && outerRect.text === '30 分钟 第 1 段'
-      && STATE.draw.drawings.some(d => d.id === 'existing-zhongshu'),
-      'a partially overlapping normal rectangle and same-interval zhongshu allow a new normal rectangle');
+    const [untitledRect, innerRect] = rectangles();
+    const outerRect = STATE.draw.drawings.find(d => d.id === 'existing-zhongshu');
+    assert(rectangles().length === 2 && untitledRect.id === 'existing-normal'
+      && outerRect?.rectKind === 'zhongshu' && !outerRect.coverBars && !outerRect.text,
+      'a same-interval zhongshu is preserved without adding a normal rectangle');
     function selectRectangle(rect, fractionX, fractionY, pointerType = 'mouse') {
       const g = Drawings.geom(rect, drawMapper(), drawCtx());
       clickChartAt(g.x + g.w * fractionX, g.y + g.h * fractionY, pointerType);
@@ -706,8 +735,8 @@ window.addEventListener('load', async () => {
     assert(menuTitle.getBoundingClientRect().width > 0 && menuTitle.textContent === innerRect.text,
       'the edit menu displays the selected rectangle title');
     selectRectangle(outerRect, 0.5, 0.18);
-    assert(STATE.draw.selectedId === outerRect.id && menuTitle.textContent === outerRect.text,
-      'the edit menu updates the title when selecting the outer rectangle');
+    assert(STATE.draw.selectedId === outerRect.id && menuTitle.hidden && !menuTitle.textContent,
+      'selecting the untitled zhongshu clears the previous title');
     selectRectangle(untitledRect, 0.25, 0.5);
     assert(STATE.draw.selectedId === untitledRect.id && menuTitle.hidden && !menuTitle.textContent,
       'an untitled rectangle has no title row');
@@ -739,7 +768,7 @@ window.addEventListener('load', async () => {
     clickDrill();
     await checkDestination('1d');
     assert(rectangles().length === 1 && rectangles()[0].coverBars, 'returning to a marked interval creates no duplicate');
-    assert(rectangles()[0].text === '周K 第 1 段', 'daily rectangle keeps its source title after reload');
+    assert(rectangles()[0].text === '周K 第 2 段', 'daily rectangle uses the chronological number of the reversed segment');
 
     selectSegment('mouse', 2);
     clickDrill();
@@ -791,12 +820,133 @@ window.addEventListener('load', async () => {
     assert(rectangles().length === 2 && rectangles()[1].id === second.id
       && rectangles()[1].text === '日K 第 4 段' && rectangles()[1].style.color === '#f56c6c',
       'drilling the falling segment over the same interval preserves the original rising segment title and color');
+
+    const edited = rectangles()[1];
+    const originalDates = pointDates(edited.points);
+    const movedDates = ['2026-10-12 15:00', '2026-10-14 15:00'];
+    zoomToBars(3, STATE.klineData.klines.length - 2);
+    selectDrawing(edited.id);
+    STATE.draw.magnet = false;
+    for (const [index, stamp] of movedDates.entries()) {
+      const mapper = drawMapper(), ctx = drawCtx();
+      const handle = Drawings.handlesOf(edited, mapper, ctx)[index];
+      chartGesture(handle.x, handle.y, 'mouse', null, [mapper.x(ctx.dateMap.map[stamp]), handle.y]);
+    }
+    STATE.draw.magnet = magnet;
+    assert(pointDates(edited.points) === movedDates.join(), 'drag both rectangle handles outside the original interval');
+    flushPendingSave();
+    await drawingWrites.get(symbol + ':30m');
+    const frame = document.createElement('iframe');
+    frame.dataset.drill = JSON.stringify({ id: edited.id, points: edited.points, index: 3 });
+    frame.style.cssText = 'position:fixed; inset:0; width:1500px; height:850px; z-index:1000';
+    frame.src = '/?symbol=' + symbol + '&period=1d';
+    document.body.appendChild(frame);
+    try {
+      await waitFor(() => frame.dataset.drillReloaded, 'moved rectangle after opening a fresh chart');
+    } finally {
+      frame.remove();
+    }
+    key('z', document, { ctrlKey: true });
+    key('z', document, { ctrlKey: true });
+    assert(pointDates(rectangles()[1].points) === originalDates, 'undo restores both moved anchors');
+
+    async function switchDuringDrawingSave(from, to, action) {
+      const nativeFetch = window.fetch;
+      let release, readStarted = false;
+      const targetQuery = '/api/drawings?symbol=' + symbol + '&period=' + to;
+      window.fetch = async (url, opts) => {
+        if (url === '/api/drawings' && opts?.method === 'PUT' && JSON.parse(opts.body).period === from) {
+          await new Promise(resolve => { release = resolve; });
+        }
+        if (url === targetQuery) readStarted = true;
+        return nativeFetch(url, opts);
+      };
+      try {
+        action();
+        switchPeriod(to);
+        await waitFor(() => release && (STATE.draw._read?.key === symbol + ':' + to || readStarted),
+          'switch while a cross-period save is pending');
+        assert(!readStarted, 'target drawing read waits for the earlier ' + from + ' save');
+        release();
+        await waitFor(() => STATE.draw._loadedKey === symbol + ':' + to, 'load after the earlier save');
+        assert(readStarted, 'switch loads drawings after the save completes');
+      } finally {
+        release?.();
+        window.fetch = nativeFetch;
+      }
+    }
+
+    await switchDuringDrawingSave('30m', '1d', () => {});
+    const readChildren = async () => (await (await fetch('/api/drawings?symbol=' + symbol + '&period=30m')).json()).drawings;
+    async function checkCascade(action, label) {
+      action();
+      flushPendingSave();
+      await drawingWrites.get(symbol + ':1d');
+      assert(!(await readChildren()).some(d => d.type === 'rect'), label + ' removes child rectangles');
+      key('z', document, { ctrlKey: true });
+      flushPendingSave();
+      await drawingWrites.get(symbol + ':1d');
+      assert((await readChildren()).filter(d => d.type === 'rect').map(d => d.id).join() === [first.id, second.id].join(),
+        'undo restores both children in their original order after ' + label);
+    }
+    await checkCascade(() => {
+      selectDrawing(source.id);
+      document.getElementById('dm-delete').click();
+    }, 'deleting the source polyline');
+    await checkCascade(() => {
+      setDrawTool('box');
+      setDrawBoxSelection([source.id]);
+      document.getElementById('draw-box-delete').click();
+    }, 'deleting the box selection');
+    setDrawTool('select');
+    await checkCascade(() => {
+      const confirm = window.confirm;
+      window.confirm = () => true;
+      try { document.querySelector('button[data-act="clear"]').click(); } finally { window.confirm = confirm; }
+    }, 'clearing the parent chart');
+
+    const sourceUrl = '/api/drawings?symbol=' + symbol + '&period=1d';
+    const beforeDelete = await (await fetch(sourceUrl)).json();
+    await switchDuringDrawingSave('1d', '30m', () => {
+      selectDrawing(source.id);
+      document.getElementById('dm-delete').click();
+    });
+    assert(!rectangles().length, 'switching to the child chart reflects the parent cascade immediately');
+    const afterDelete = await (await fetch(sourceUrl)).json();
+    const restored = await fetch('/api/drawings', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...beforeDelete, revision: afterDelete.revision }) });
+    assert(restored.ok, 'restore parent fixture after switching charts');
     await changePeriod('1d');
     premiumPanel.checked = wasPremiumEnabled;
     toggleDrawMode();
   }
 
   try {
+    if (window.top !== window && window.frameElement.dataset.drill) {
+      const expected = JSON.parse(window.frameElement.dataset.drill);
+      await waitFor(() => STATE.draw._loadedKey === '510300.SH:1d' && drawMapper(), 'fresh parent chart');
+      if (!STATE.draw.enabled) toggleDrawMode();
+      const source = STATE.draw.drawings.find(d => d.id === 'drill-1d');
+      const geometry = Drawings.geom(source, drawMapper(), drawCtx());
+      const [x1, y1, x2, y2] = geometry.segments[geometry.segmentIndexes.indexOf(expected.index)];
+      chartGesture((x1 + x2) / 2, (y1 + y2) / 2);
+      const now = Date.now;
+      Date.now = () => Date.parse('2026-12-02T10:00:00Z');
+      try { document.getElementById('dm-poly-drill').click(); } finally { Date.now = now; }
+      await waitFor(() => STATE.draw._loadedKey === '510300.SH:30m', 'drill after reload');
+      const { first, last } = STATE.klineData.segment_window;
+      const rectangles = STATE.draw.drawings.filter(d => d.type === 'rect');
+      const edited = rectangles.find(d => d.id === expected.id);
+      assert(rectangles.length === 2 && JSON.stringify(edited?.points) === JSON.stringify(expected.points),
+        'reloaded drill reuses the exact edited rectangle');
+      const dates = STATE.klineData.klines.map(bar => bar.date);
+      const zoom = chartModel().getComponent('dataZoom', 0).option;
+      assert([first, last].join() === pointDates(expected.points)
+        && zoom.startValue + zoom.endValue === dates.indexOf(first) + dates.indexOf(last),
+      'drill centers on the moved time range');
+      window.frameElement.dataset.drillReloaded = 'true';
+      return;
+    }
     if (location.pathname === '/login.html') {
       if (stage === 'second') return; // The signed-in tab follows the bookmark via the login page's auth check.
       localStorage.setItem('visual_search_history', JSON.stringify([{symbol:'999999.SZ', name:'Legacy'}]));
