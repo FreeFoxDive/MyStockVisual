@@ -586,6 +586,12 @@ window.addEventListener('load', async () => {
         }
         zoomToBars(start, end);
         await waitFor(() => data.klines.length === previousCount + 1, period + ' loaded ' + side + ' page');
+        if (period === '1w' && side === 'after') {
+          expectedDates[1] = '2026-10-23';
+          assert(data.segment_window.last === '2026-10-23'
+            && !data.klines.some(bar => bar.date === '2026-10-22')
+            && data.klines.at(-2).close === 10.5, 'right page replaces the advanced weekly bar and moves the window endpoint');
+        }
         const { startValue, endValue } = chartModel().getComponent('dataZoom', 0).option;
         assert([data.klines[startValue].date, data.klines[endValue].date].join() === expectedDates.join(),
           period + ' keeps visible dates after ' + side + ' page');
@@ -645,7 +651,46 @@ window.addEventListener('load', async () => {
       window.fetch = normalFetch;
     }
 
-    await changePeriod('1w');
+    await changePeriod('1M');
+    selectSegment('mouse');
+    assert(menu.textContent === '第 1 段 → 周K', 'monthly segments offer a weekly drill');
+    document.querySelector('#toast-box .err')?.remove();
+    clickDrill('2028-12-02');
+    await waitFor(() => document.getElementById('toast-box').textContent.includes('测试用历史行情失败'), 'monthly drill failure toast');
+    assert(STATE.period === '1M' && location.search.includes('period=1M'), 'failed weekly history preserves the monthly chart');
+    clickDrill('2028-12-02');
+    await checkDestination('1w');
+    const [weeklyFrame] = rectangles();
+    assert(weeklyFrame?.text === '月K 第 1 段', 'auto rectangle uses the monthly label');
+    await checkSegmentPaging('1w');
+
+    const weeklyMagnet = STATE.draw.magnet;
+    STATE.draw.magnet = false;
+    const weeklyCtx = drawCtx(), weeklyMapper = drawMapper();
+    selectDrawing(weeklyFrame.id);
+    const [weeklyHandle] = Drawings.handlesOf(weeklyFrame, weeklyMapper, weeklyCtx);
+    chartGesture(weeklyHandle.x, weeklyHandle.y, 'mouse', null,
+      [weeklyMapper.x(weeklyCtx.dateMap.map['2026-09-25']), weeklyHandle.y]);
+    STATE.draw.magnet = weeklyMagnet;
+    const weeklyDates = pointDates(weeklyFrame.points);
+    assert(weeklyDates === '2026-09-25,2026-10-22', 'move a weekly frame endpoint');
+    await changePeriod('1M');
+    selectSegment('mouse');
+    document.getElementById('dm-delete').click();
+    flushPendingSave();
+    await drawingWrites.get(symbol + ':1M');
+    const weeklyDrawings = async () => (await (await fetch('/api/drawings?symbol=' + symbol + '&period=1w')).json()).drawings;
+    assert(!(await weeklyDrawings()).some(d => d.id === weeklyFrame.id), 'deleting the monthly parent removes the auto rectangle');
+    key('z', document, { ctrlKey: true });
+    selectSegment('mouse');
+    clickDrill('2028-12-02');
+    await checkDestination('1w');
+    assert(rectangles().length === 1 && rectangles()[0].id === weeklyFrame.id
+      && pointDates(rectangles()[0].points) === weeklyDates
+      && STATE.klineData.segment_window.first === '2026-09-25'
+      && STATE.klineData.segment_window.last === '2026-10-23',
+      'undo restores the moved rectangle and re-drilling uses its saved endpoint');
+
     selectSegment('touch');
     const premiumPanel = document.getElementById('chk-premium');
     const wasPremiumEnabled = premiumPanel.checked;

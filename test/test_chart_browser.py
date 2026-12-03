@@ -126,6 +126,7 @@ class ChartBrowserTest(unittest.TestCase):
         trades.save_chart_drawings(first, "600002.SH", "1d", [polyline])
         drill_symbol = "510300.SH"
         drill_ranges = {
+            "1w": ("2026-10-02", "2026-10-22"),
             "1d": ("2026-09-28", "2026-10-16"),
             "30m": ("2026-10-08 10:00", "2026-10-12 15:00"),
             "5m": ("2026-10-08 10:05", "2026-10-12 14:30"),
@@ -133,7 +134,8 @@ class ChartBrowserTest(unittest.TestCase):
         }
         second_minute_range = ("2026-10-15 10:00", "2026-10-16 15:00")
         drill_dates = {
-            "1w": ["2026-09-25", "2026-10-02", "2026-10-09", "2026-10-16", "2026-10-23"],
+            "1M": ["2026-08-31", "2026-09-30", "2026-10-30", "2026-11-30"],
+            "1w": ["2026-09-25", "2026-10-02", "2026-10-09", "2026-10-16", "2026-10-22"],
             "1d": ["2026-09-25", "2026-09-28", "2026-09-29", "2026-09-30", "2026-10-08", "2026-10-09",
                    "2026-10-12", "2026-10-13", "2026-10-14", "2026-10-15", "2026-10-16", "2026-10-19"],
             "30m": ["2026-10-07 15:00", "2026-10-08 10:00", "2026-10-08 10:30", "2026-10-08 11:00",
@@ -144,6 +146,7 @@ class ChartBrowserTest(unittest.TestCase):
                    for i in range(19)],
         }
         for period, anchors in {
+            "1M": [("2026-09-30", 9.4), ("2026-10-30", 10.6)],
             "1w": [("2026-10-16", 10.6), ("2026-10-02", 9.4), ("2026-09-25", 10)],
             "1d": [("2026-10-08", 10.6), ("2026-10-12", 9.4), ("2026-10-15", 9.6), ("2026-10-16", 10.5),
                    ("2026-10-15", 10.9)],
@@ -174,6 +177,7 @@ class ChartBrowserTest(unittest.TestCase):
         fail_save_once = {"600001.SH"}
         history_failures = []
         drill_queries = []
+        fail_drills_once = {"1M", "1w"}
         segment_pages = []
         premium_queries = []
         runner = Path(__file__).with_name("chart_browser.js").read_bytes()
@@ -246,7 +250,8 @@ class ChartBrowserTest(unittest.TestCase):
                     }
                     if source_period := request.args.get("source_period"):
                         drill_queries.append((source_period, period, request.args["segment_start"], request.args["segment_end"]))
-                        if len(drill_queries) == 1:
+                        if source_period in fail_drills_once:
+                            fail_drills_once.remove(source_period)
                             return jsonify(error="测试用历史行情失败"), 503
                         payload["segment_window"] = dict(zip(("first", "last"), drill_ranges[period]))
                         payload["segment_more"] = {"before": True, "after": True}
@@ -264,20 +269,30 @@ class ChartBrowserTest(unittest.TestCase):
                         if request.args.get("segment_exact") == "1":
                             payload["segment_window"] = {"first": request.args["segment_start"],
                                                          "last": request.args["segment_end"]}
+                            if period == "1w" and payload["segment_window"]["last"] == "2026-10-22":
+                                payload["segment_window"]["last"] = drill_dates["1w"][-1]
                         if period == "1d":
                             payload["rows"].pop()
                             payload["meta"]["deferred"] = ["premium"]
                     for side in ("before", "after"):
                         if cursor := request.args.get("segment_" + side):
                             segment_pages.append((period, side, cursor))
+                            if period == "1w" and side == "after" and cursor == "2026-10-22":
+                                assert request.args["anchor_prev_date"] == "2026-10-16"
+                                drill_dates["1w"][-1] = "2026-10-23"
+                                payload.update(anchor_row=["2026-10-23", 10, 10.5, 11, 8, 150, 1510],
+                                               rows=[["2026-10-30", 10.5, 10.6, 11, 9, 100, 1010]])
+                                break
                             stamp = datetime.fromisoformat(cursor)
                             if side == "after" and period == "5m":
                                 offset = timedelta(minutes=5)
                             elif period == "1m":
                                 offset = timedelta(minutes=-1 if side == "before" else 1)
+                            elif period == "1w":
+                                offset = timedelta(weeks=-1 if side == "before" else 1)
                             else:
                                 offset = timedelta(days=-1 if side == "before" else 3 if period == "1d" else 1)
-                            page_stamp = (stamp + offset).strftime("%Y-%m-%d" if period == "1d" else "%Y-%m-%d %H:%M")
+                            page_stamp = (stamp + offset).strftime("%Y-%m-%d" if period in ("1d", "1w") else "%Y-%m-%d %H:%M")
                             payload["rows"] = [[page_stamp, 10, 10.1, 11, 9, 100, 1010]]
                             break
                     return jsonify(payload)
@@ -338,6 +353,8 @@ class ChartBrowserTest(unittest.TestCase):
         self.assertEqual(edited_polyline["style"]["color"], polyline["style"]["color"])
         self.assertEqual([point["t"] for point in edited_polyline["points"]],
                          [f"2026-10-{day:02}" for day in (1, 2, 3, 6, 9, 11, 13)])
+        self.assertIn(("1M", "1w", "2026-09-30", "2026-10-30"), drill_queries)
+        self.assertEqual(drill_queries.count(("1M", "1w", "2026-09-25", "2026-10-22")), 1)
         self.assertIn(("1w", "1d", "2026-10-02", "2026-10-16"), drill_queries)
         self.assertIn(("1d", "30m", "2026-10-08", "2026-10-12"), drill_queries)
         self.assertEqual(drill_queries.count(("1d", "30m", "2026-10-15", "2026-10-16")), 2)
@@ -350,6 +367,7 @@ class ChartBrowserTest(unittest.TestCase):
                          ["2026-10-12 14:35", "2026-10-12 14:40"])
         self.assertIn(("2026-09-25", "2026-10-16"), premium_queries)
         for period, expected in (
+            ("1w", [("月K 第 1 段", "#f56c6c", ("2026-09-25", "2026-10-22"), (12, 8))]),
             ("1d", [("周K 第 2 段", "#f56c6c", drill_ranges["1d"], (12, 8))]),
             ("30m", [("日K 第 1 段", "#67c23a", drill_ranges["30m"], (12, 8)),
                      ("日K 第 4 段", "#f56c6c", second_minute_range, (11, 9))]),
@@ -361,7 +379,7 @@ class ChartBrowserTest(unittest.TestCase):
             for rectangle, (title, color, dates, prices) in zip(rectangles, expected):
                 self.assertEqual(rectangle["rectKind"], "normal")
                 self.assertEqual(rectangle["text"], title)
-                parent = {"1d": "1w", "30m": "1d", "5m": "30m", "1m": "5m"}[period]
+                parent = {"1w": "1M", "1d": "1w", "30m": "1d", "5m": "30m", "1m": "5m"}[period]
                 self.assertEqual(rectangle["sourceDrawingId"], "drill-" + parent)
                 self.assertEqual(len(json.loads(rectangle["sourceSegmentKey"])), 4)
                 self.assertEqual(rectangle["style"]["color"], color)

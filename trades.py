@@ -3651,8 +3651,8 @@ def list_recent_screener_runs(limit=20):
 
 CHART_DRAWINGS_MAX = 500          # 单 (symbol, period) 画线数量上限
 _CHART_DRAWINGS_BYTES = 512 * 1024  # JSON 序列化大小上限
-DRAWING_DRILL_PERIODS = {"1w": "1d", "1d": "30m", "30m": "5m", "5m": "1m"}
-_DRILL_LABELS = {"1w": "周K", "1d": "日K", "30m": "30 分钟", "5m": "5 分钟"}
+DRAWING_DRILL_PERIODS = {"1M": "1w", "1w": "1d", "1d": "30m", "30m": "5m", "5m": "1m"}
+_DRILL_LABELS = {"1M": "月K", "1w": "周K", "1d": "日K", "30m": "30 分钟", "5m": "5 分钟"}
 
 
 class DrawingConflict(ValueError):
@@ -3920,14 +3920,23 @@ def get_drawing_drill(user_id, symbol, source_period, key, revision):
         return _drill_state(conn, (user_id, symbol, source_period), key, revision)[4]
 
 
-def _rect_window(drawing):
+def _drill_window(dates, period):
+    if all(isinstance(stamp, str) and stamp for stamp in dates):
+        if period == "1w":
+            try:
+                days = [date.fromisoformat(stamp) for stamp in dates]
+            except ValueError:
+                return None
+            dates = [(day - timedelta(days=day.weekday())).isoformat() for day in days]
+        return sorted(dates)
+    return None
+
+
+def _rect_window(drawing, period):
     points = drawing.get("points")
     if drawing.get("type") != "rect" or not isinstance(points, list) or len(points) < 2:
         return None
-    dates = [point.get("t") if isinstance(point, dict) else None for point in points[:2]]
-    if all(isinstance(stamp, str) and stamp for stamp in dates):
-        return sorted(dates)
-    return None
+    return _drill_window([point.get("t") if isinstance(point, dict) else None for point in points[:2]], period)
 
 
 def save_drawing_drill(user_id, symbol, source_period, key, revision, first, last, high, low, direction, existing_id,
@@ -3944,7 +3953,10 @@ def save_drawing_drill(user_id, symbol, source_period, key, revision, first, las
         changed = False
         if not link:
             automatic = primary = False
-            rectangle = next((d for d in _drawing_ids(children).values() if _rect_window(d) == [first, last]), None)
+            child_period = child_scope[2]
+            window = _drill_window([first, last], child_period)
+            rectangle = next((d for d in _drawing_ids(children).values()
+                              if window is not None and _rect_window(d, child_period) == window), None)
             if rectangle:
                 automatic = any(other["automatic"] and other["child_id"] == rectangle["id"] for other in links)
             if rectangle is None and direction:

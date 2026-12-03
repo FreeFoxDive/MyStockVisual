@@ -348,6 +348,30 @@ class DrawingsApiTest(unittest.TestCase):
         write("5m", [parent])
         self.assertEqual(read("1m")["drawings"], [manual, moved])
 
+    def test_month_drill_reuses_existing_weekly_rectangle_with_an_older_date(self):
+        import trades
+
+        symbol = "600007.SH"
+        snapshot = self.client.get(f"/api/drawings?symbol={symbol}&period=1M").get_json()
+        uid = snapshot["user_id"]
+        parent = {"type": "poly", "id": "monthly", "points": [
+            {"nodeId": "a", "t": "2026-11-30", "p": 10}, {"nodeId": "b", "t": "2026-12-02", "p": 12},
+        ]}
+        rectangle = {"type": "rect", "rectKind": "zhongshu", "id": "weekly", "points": [
+            {"t": "2026-11-06", "p": 13}, {"t": "2026-12-01", "p": 9},
+        ]}
+        trades.save_chart_drawings(uid, symbol, "1M", [parent])
+        trades.save_chart_drawings(uid, symbol, "1w", [rectangle])
+        _, revision = trades.get_chart_drawing_snapshot(uid, symbol, "1M")
+        response = self.client.post("/api/drawings/drill", headers=self._csrf(self.client), json={
+            "symbol": symbol, "source_period": "1M", "user_id": uid, "revision": revision,
+            "drawing_id": "monthly", "start_id": "a", "end_id": "b", "first": "2026-11-06", "last": "2026-12-02",
+            "high": 14, "low": 8, "direction": 1, "segment_number": 1,
+        })
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json(), {"rectangle": rectangle, "created": False})
+        self.assertEqual(trades.get_chart_drawings(uid, symbol, "1w"), [rectangle])
+
     def test_concurrent_drill_and_legacy_rectangles(self):
         import trades
         uid = self.client.get("/api/drawings?symbol=600005.SH&period=1d").get_json()["user_id"]

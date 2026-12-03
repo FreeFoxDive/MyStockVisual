@@ -104,7 +104,7 @@ def drawings_drill():
             rectangle = trades.get_drawing_drill(owner, symbol, source, key, revision)
             return _json({"rectangle": rectangle})
         first, last = body.get("first"), body.get("last")
-        fmt = "%Y-%m-%d" if trades.DRAWING_DRILL_PERIODS[source] == "1d" else "%Y-%m-%d %H:%M"
+        fmt = "%Y-%m-%d" if trades.DRAWING_DRILL_PERIODS[source] in ("1d", "1w") else "%Y-%m-%d %H:%M"
         if not all(isinstance(stamp, str) and datetime.strptime(stamp, fmt).strftime(fmt) == stamp
                    for stamp in (first, last)) or first > last:
             return _error("无效的矩形区间")

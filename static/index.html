@@ -2884,7 +2884,7 @@ function canLoadSegmentAfter(data) {
 }
 
 function nextSegmentAfterCheck(period, requestedAt) {
-  if (period === '1d') return requestedAt + 60000;
+  if (!MINUTE_PERIODS.includes(period)) return requestedAt + 60000;
   const interval = parseInt(period, 10) * 60000;
   return requestedAt - requestedAt % interval + interval;
 }
@@ -2909,34 +2909,46 @@ async function loadSegmentKlinePage(side) {
   const task = { data: current, side, done: new Promise(resolve => { finish = resolve; }) };
   STATE._historyPending = task;
   const anchor = before ? current.klines[0] : current.klines.at(-1);
+  const previous = !before && current.period === '1w' ? current.klines.at(-2) : null;
   try {
     const requestedAt = Date.now();
     const query = new URLSearchParams({ symbol: current.symbol, period: current.period, adjust: current.meta.adjust,
       [before ? 'segment_before' : 'segment_after']: anchor.date, anchor_close: anchor.close });
+    if (previous) {
+      query.set('anchor_prev_date', previous.date);
+      query.set('anchor_prev_close', previous.close);
+    }
     const response = await fetch('/api/kline?' + query, { signal: controller?.signal });
     const page = await response.json();
     if (!stillCurrent()) return;
     if (!response.ok) throw new Error(page?.error || '历史行情暂时无法加载');
     const bars = unpackChartRows(page);
+    const replacement = page.anchor_row && unpackChartRows({ fields: page.fields, rows: [page.anchor_row] })?.[0];
+    const seam = replacement || anchor;
     if (chartWindowKey(page) !== chartWindowKey(current) || typeof page.has_more !== 'boolean'
-        || !bars || (!bars.length && page.has_more)
-        || bars.some((bar, i) => typeof bar.date !== 'string' || (before ? bar.date >= anchor.date : bar.date <= anchor.date)
+        || !bars || (!replacement && !bars.length && page.has_more)
+        || (page.anchor_row && (!replacement || before || current.period !== '1w'
+          || typeof replacement.date !== 'string' || replacement.date <= anchor.date
+          || Drawings.periodBucket(replacement.date, '1w') !== Drawings.periodBucket(anchor.date, '1w')))
+        || bars.some((bar, i) => typeof bar.date !== 'string' || (before ? bar.date >= seam.date : bar.date <= seam.date)
           || (i && bar.date <= bars[i - 1].date))) throw new Error('补页行情与当前图表无法对齐');
     current.segment_more[side] = page.has_more;
     if (!before && !page.has_more) current._segmentAfterCheckAt = nextSegmentAfterCheck(current.period, requestedAt);
-    if (!bars.length) {
+    if (!replacement && !bars.length) {
       if (!before) updateChart(false);
-      showToast(!before ? '已到最新行情' : current.period === '1d' ? '已到最早行情' : '已到可用分钟历史的最早行情');
+      showToast(!before ? '已到最新行情' : MINUTE_PERIODS.includes(current.period) ? '已到可用分钟历史的最早行情' : '已到最早行情');
       return;
     }
-    if (Number.isFinite(anchor.obv) && Number.isFinite(page.anchor_obv)) {
-      const shift = anchor.obv - page.anchor_obv;
-      for (const bar of bars) {
-        if (Number.isFinite(bar.obv)) bar.obv += shift;
-        if (Number.isFinite(bar.maobv)) bar.maobv += shift;
+    if (replacement) {
+      shiftSegmentObv([replacement, ...bars], previous?.obv, page.previous_obv);
+      current.klines = [...current.klines.slice(0, -1), replacement, ...bars];
+      for (const endpoint of ['first', 'last']) {
+        if (current.segment_window[endpoint] === anchor.date) current.segment_window[endpoint] = replacement.date;
       }
+    } else {
+      shiftSegmentObv(bars, anchor.obv, page.anchor_obv);
+      current.klines = before ? bars.concat(current.klines) : current.klines.concat(bars);
     }
-    current.klines = before ? bars.concat(current.klines) : current.klines.concat(bars);
     if (before) {
       current.warmup_closes = page.warmup_closes || [];
       rebaseDrawingDraft(bars.length);
@@ -2956,6 +2968,15 @@ async function loadSegmentKlinePage(side) {
   } finally {
     if (STATE._historyPending === task) STATE._historyPending = null;
     finish();
+  }
+}
+
+function shiftSegmentObv(bars, oldObv, newObv) {
+  if (!Number.isFinite(oldObv) || !Number.isFinite(newObv)) return;
+  const shift = oldObv - newObv;
+  for (const bar of bars) {
+    if (Number.isFinite(bar.obv)) bar.obv += shift;
+    if (Number.isFinite(bar.maobv)) bar.maobv += shift;
   }
 }
 
@@ -6887,9 +6908,14 @@ function klineZoomWindow(dates, futureBars, period, drawn, zoom, followTail = tr
     const addedBars = dates.length - drawn.dates.length;
     return [Math.max(0, Math.min(last, startValue + addedBars)), last];
   }
-  const locate = i => i > oldLastBar
-    ? Math.min(last, dates.length - 1 + i - oldLastBar)
-    : dates.indexOf(drawn.dates[i]);
+  const locate = i => {
+    if (i > oldLastBar) return Math.min(last, dates.length - 1 + i - oldLastBar);
+    const date = drawn.dates[i];
+    const index = dates.indexOf(date);
+    if (index >= 0 || period !== '1w' || !date || !window.Drawings) return index;
+    const week = Drawings.periodBucket(date, '1w');
+    return dates.findIndex(stamp => Drawings.periodBucket(stamp, '1w') === week);
+  };
   const start = locate(startValue), end = locate(endValue);
   if (start < 0 && end < 0) return initial;
   return [start < 0 ? Math.max(0, end - span) : start, end < 0 ? Math.min(last, start + span) : end];
@@ -10192,6 +10218,7 @@ function onPaletteAction(id, btn) {
 
 // ── 选中画线的迷你菜单 ──
 const POLY_DRILL_PERIODS = {
+  '1M': { period: '1w', label: '周K' },
   '1w': { period: '1d', label: '日K' },
   '1d': { period: '30m', label: '30 分钟' },
   '30m': { period: '5m', label: '5 分钟' },
@@ -10255,7 +10282,7 @@ async function drillIntoPolySegment() {
   if (!ctx) return;
   const a = drawing.points[hit.segmentIndex], b = drawing.points[hit.segmentIndex + 1];
   if (!a?.nodeId || !b?.nodeId) return;
-  const earliest = target.period === '1d' ? null : minuteHistoryStart(symbol);
+  const earliest = MINUTE_PERIODS.includes(target.period) ? minuteHistoryStart(symbol) : null;
   const request = new AbortController();
   const ownerId = dr._loadedUserId, version = dr._drawingVersion;
   const view = symbol + ':' + source, targetView = symbol + ':' + target.period;
@@ -10308,7 +10335,8 @@ async function drillIntoPolySegment() {
     if (!current()) return;
     if (saved.rectangle) {
       const [savedFirst, savedLast] = drillRectangleDates(saved.rectangle);
-      if (savedFirst !== first || savedLast !== last) {
+      const anchorKey = target.period === '1w' ? stamp => Drawings.periodBucket(stamp, '1w') : stamp => stamp;
+      if (anchorKey(savedFirst) !== anchorKey(first) || anchorKey(savedLast) !== anchorKey(last)) {
         data = await fetchSegmentKlines(symbol, target.period, adjust, source,
           [savedFirst, savedLast], true, request.signal);
         if (!current()) return;

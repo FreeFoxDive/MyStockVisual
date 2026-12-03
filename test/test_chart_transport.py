@@ -19,6 +19,7 @@ import market
 import quote_snapshots
 import trades
 from api import kline, market as market_api
+from daily_chart_store import resample_bars
 
 
 class ChartTransportTest(unittest.TestCase):
@@ -32,15 +33,16 @@ class ChartTransportTest(unittest.TestCase):
         }):
             return kline.kline()
 
-    def segment_page(self, period, side, cursor, close=11.):
+    def segment_page(self, period, side, cursor, close=11., **seam):
         with self.app.test_request_context("/api/kline", query_string={
-            "symbol": "588200.SH", "period": period, f"segment_{side}": cursor, "anchor_close": close,
+            "symbol": "588200.SH", "period": period, f"segment_{side}": cursor, "anchor_close": close, **seam,
         }):
             return kline.kline()
 
     def test_segment_pages_on_both_sides_of_the_loaded_window(self):
         for period, dates in (
             ("1d", pd.bdate_range("2026-01-05", periods=700)),
+            ("1w", pd.date_range("2010-01-08", periods=700, freq="W-FRI")),
             ("30m", pd.date_range("2026-01-05 10:00", periods=700, freq="30min")),
             ("5m", pd.date_range("2026-01-05 09:35", periods=700, freq="5min")),
             ("1m", pd.date_range("2026-01-05 09:31", periods=700, freq="min")),
@@ -49,20 +51,21 @@ class ChartTransportTest(unittest.TestCase):
                 frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.),
                                      index=dates)
                 cursor = dates[350]
-                fmt = "%Y-%m-%d" if period == "1d" else "%Y-%m-%d %H:%M"
+                fmt = "%Y-%m-%d %H:%M" if period in kline.MINUTE_PERIODS else "%Y-%m-%d"
                 now = dates[-1].to_pydatetime().replace(hour=23)  # Complete the last fixture day.
                 if period == "1m":
                     now += pd.Timedelta(days=10)
 
                 def provider(symbol, target, count, adjust, end_time, **options):
                     self.assertEqual((symbol, target, adjust), ("588200.SH", period, "forward"))
-                    self.assertEqual(options, {} if period == "1d" else {"minute_symbol": True})
+                    self.assertEqual(options, {"minute_symbol": True} if period in kline.MINUTE_PERIODS else {})
                     self.assertLessEqual(count, kline.MINUTE_SYMBOL_MAX_BARS)
                     end = pd.Timestamp(end_time, unit="ms", tz="Asia/Shanghai").tz_localize(None)
                     return frame.loc[:end].tail(count)
 
+                local = frame.tail(200) if period == "1w" else frame
                 with patch.object(kline.market_hours, "now", return_value=now), \
-                     patch.object(kline, "fetch_kline_ex", return_value=(frame, "ETF", "daily_chart")), \
+                     patch.object(kline, "fetch_kline_ex", return_value=(local, "ETF", "daily_chart")), \
                      patch.object(kline, "peek_instrument_meta", return_value=None), \
                      patch.object(kline, "fetch_af_history", side_effect=provider) as upstream:
                     before = self.segment_page(period, "before", cursor.strftime(fmt))
@@ -140,6 +143,147 @@ class ChartTransportTest(unittest.TestCase):
                 self.assertEqual(self.segment_page("1d", side, cursor.strftime("%Y-%m-%d"),
                                                    float(prices[cursor])).status_code, 200)
             self.assertEqual(upstream.call_count, 2)
+
+    def test_segment_month_covers_both_cross_month_weeks(self):
+        dates = pd.bdate_range("2026-06-01", "2026-12-02").difference(pd.bdate_range("2026-10-01", "2026-10-07"))
+        daily = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        frame = resample_bars(daily, "1w")
+        self.assertIn(pd.Timestamp("2026-09-30"), frame.index)  # National Day shortens this week.
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2, 16)), \
+             patch.object(kline, "fetch_kline_ex", return_value=(frame, "stock", "daily_chart")), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history") as upstream:
+            for start, end, first, last in (
+                ("2026-07-31", "2026-08-31", "2026-07-03", "2026-09-04"),
+                ("2026-08-31", "2026-09-30", "2026-08-07", "2026-09-30"),
+                ("2026-09-30", "2026-10-30", "2026-09-04", "2026-10-30"),
+                ("2026-11-30", "2026-12-02", "2026-11-06", "2026-12-02"),
+            ):
+                with self.subTest(start=start, end=end):
+                    response = self.segment_request("1M", "1w", start, end)
+                    self.assertEqual(response.status_code, 200, response.get_json())
+                    data = response.get_json()
+                    self.assertEqual(data["segment_window"], {"first": first, "last": last})
+                    rows = [row[0] for row in data["rows"]]
+                    self.assertEqual(rows, sorted(set(rows)))
+            response = self.segment_request("1M", "1w", "2026-09-30", "2026-10-09", exact=True)
+            self.assertEqual(response.status_code, 200, response.get_json())
+            self.assertEqual(response.get_json()["segment_window"], {"first": "2026-09-30", "last": "2026-10-09"})
+            self.assertEqual(self.segment_request("1M", "1w", "2026-11-30", "2027-01-31").status_code, 422)
+            upstream.assert_not_called()
+
+    def test_segment_month_reports_missing_week_and_shared_rate_limit(self):
+        dates = pd.bdate_range("2026-07-01", "2026-09-04")
+        daily = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        frame = resample_bars(daily, "1w")
+        truncated = frame.drop(pd.Timestamp("2026-09-04"))
+        busy = kline.kline_source.SourceBusy()
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2)), \
+             patch.object(kline, "fetch_kline_ex", return_value=(truncated, "stock", "daily_chart")), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history", side_effect=[truncated, None, frame, None, busy]) as upstream:
+            args = ("1M", "1w", "2026-07-31", "2026-08-31")
+            missing = self.segment_request(*args)
+            self.assertEqual(missing.status_code, 404)
+            self.assertIn("未覆盖线段的两端", missing.get_json()["error"])
+            loaded = self.segment_request(*args)
+            self.assertEqual(loaded.status_code, 200, loaded.get_json())
+            self.assertEqual(loaded.get_json()["segment_window"]["last"], "2026-09-04")
+            throttled = self.segment_request(*args)
+            self.assertEqual(throttled.status_code, 429)
+            self.assertIn("额度暂忙", throttled.get_json()["error"])
+            self.assertTrue(all(call.args[1] == "1w" and not call.kwargs for call in upstream.call_args_list))
+
+    def test_segment_month_refetches_week_older_than_the_monthly_endpoint(self):
+        dates = pd.bdate_range("2026-09-01", "2026-12-02")
+        daily = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        daily.loc["2026-12-02", "high"] = 15.
+        stale = resample_bars(daily.iloc[:-1], "1w")
+        fresh = resample_bars(daily, "1w")
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2, 16)), \
+             patch.object(kline, "fetch_kline_ex", return_value=(stale, "stock", "daily_chart")), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history", side_effect=[fresh, stale]) as upstream:
+            args = ("1M", "1w", "2026-11-30", "2026-12-02")
+            response = self.segment_request(*args)
+            self.assertEqual(response.status_code, 200, response.get_json())
+            data = response.get_json()
+            self.assertEqual(data["segment_window"]["last"], "2026-12-02")
+            self.assertEqual(data["rows"][-1][data["fields"].index("high")], 15.)
+            self.assertEqual(self.segment_request(*args).status_code, 404)
+            self.assertEqual(upstream.call_count, 2)
+
+    def test_segment_week_exact_remaps_saved_dates_to_the_same_week(self):
+        dates = pd.to_datetime(["2026-10-30", "2026-11-06", "2026-11-13", "2026-11-20", "2026-11-27", "2026-12-02"])
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2, 16)), \
+             patch.object(kline, "fetch_kline_ex", return_value=(frame, "stock", "daily_chart")), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history") as upstream:
+            response = self.segment_request("1M", "1w", "2026-11-06", "2026-12-01", exact=True)
+            self.assertEqual(response.status_code, 200, response.get_json())
+            self.assertEqual(response.get_json()["segment_window"], {"first": "2026-11-06", "last": "2026-12-02"})
+            upstream.assert_not_called()
+
+    def test_segment_week_right_page_replaces_advanced_seam_and_checks_previous_close(self):
+        dates = pd.to_datetime(["2026-11-20", "2026-11-27", "2026-12-04", "2026-12-11"])
+        closes = [10., 11., 13., 14.]
+        frame = pd.DataFrame(dict(open=10., high=14., low=9., close=closes, volume=100, amount=1100.), index=dates)
+        local = frame.copy()
+        local.loc["2026-11-27", "close"] = 9.5
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 11, 16)), \
+             patch.object(kline, "fetch_kline_ex", return_value=(local, "ETF", "daily_chart")), \
+             patch.object(kline, "fetch_af_history", side_effect=[frame, frame, frame.iloc[:-1]]) as upstream:
+            seam = {"anchor_prev_date": "2026-11-27", "anchor_prev_close": 11.}
+            response = self.segment_page("1w", "after", "2026-12-01", 12., **seam)
+            self.assertEqual(response.status_code, 200, response.get_json())
+            data = response.get_json()
+            self.assertEqual(data["anchor_row"][0], "2026-12-04")
+            self.assertEqual(data["anchor_row"][data["fields"].index("close")], 13.)
+            self.assertEqual([row[0] for row in data["rows"]], ["2026-12-11"])
+            self.assertIsNotNone(data["previous_obv"])
+            self.assertEqual(self.segment_page("1w", "after", "2026-12-01", 12.,
+                                               **{**seam, "anchor_prev_close": 99.}).status_code, 409)
+            response = self.segment_page("1w", "after", "2026-12-01", 12., **seam)
+            self.assertEqual(response.get_json()["anchor_row"][0], "2026-12-04")
+            self.assertEqual(response.get_json()["rows"], [])
+            self.assertFalse(response.get_json()["has_more"])
+            self.assertEqual(upstream.call_count, 3)
+
+    def test_segment_month_refetches_a_week_truncated_by_the_daily_store(self):
+        dates = pd.bdate_range("2026-05-25", "2026-09-11")
+        daily = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        daily.loc["2026-06-29", "high"] = 99.
+        local = resample_bars(daily.loc["2026-07-01":], "1w")
+        full = resample_bars(daily, "1w")
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2, 16)), \
+             patch.object(kline, "fetch_kline_ex", return_value=(local, "stock", "daily_chart")), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history", return_value=full) as upstream:
+            response = self.segment_request("1M", "1w", "2026-07-31", "2026-08-31")
+            self.assertEqual(response.status_code, 200, response.get_json())
+            data = response.get_json()
+            first = next(row for row in data["rows"] if row[0] == data["segment_window"]["first"])
+            self.assertEqual(first[0], "2026-07-03")
+            self.assertEqual(first[data["fields"].index("high")], 99.)
+            upstream.assert_called_once()
+
+    def test_segment_month_allows_a_full_week_of_symbol_suspension(self):
+        closed = pd.bdate_range("2026-07-13", "2026-07-17")
+        dates = pd.bdate_range("2026-06-22", "2026-09-11").difference(closed)
+        daily = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        frame = resample_bars(daily, "1w")
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2, 16)), \
+             patch.object(kline, "fetch_kline_ex", return_value=(frame, "stock", "daily_chart")), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history") as upstream:
+            response = self.segment_request("1M", "1w", "2026-07-31", "2026-08-31")
+            self.assertEqual(response.status_code, 200, response.get_json())
+            data = response.get_json()
+            self.assertEqual(data["segment_window"], {"first": "2026-07-03", "last": "2026-09-04"})
+            dates = [row[0] for row in data["rows"]]
+            self.assertEqual(dates[dates.index("2026-07-10") + 1], "2026-07-24")
+            upstream.assert_not_called()
 
     def test_segment_week_uses_actual_trading_days_in_both_endpoint_weeks(self):
         dates = pd.bdate_range("2026-09-25", "2026-10-26").difference(pd.bdate_range("2026-10-01", "2026-10-07"))

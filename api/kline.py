@@ -426,6 +426,10 @@ def _history_response(symbol, period, adjust, cursor, anchor_close, limit, warmu
         return _error("历史行情暂时无法加载，请重试", 503)
 
 
+def _segment_week(stamp):
+    return pd.Period(stamp, freq="W-SUN")
+
+
 def _segment_bounds(source, first, last):
     minute = source in MINUTE_PERIODS
     fmt = "%Y-%m-%d %H:%M" if minute else "%Y-%m-%d"
@@ -435,6 +439,10 @@ def _segment_bounds(source, first, last):
     if source == "1w":
         start -= timedelta(days=start.weekday())
         end += timedelta(days=6 - end.weekday())
+    if source == "1M":
+        lower = start.replace(day=1)
+        upper = datetime.combine(_segment_week(end).end_time.date(), clock_time.max)
+        return lower, upper, start, end
     if minute:
         # 分钟柱以结束时间标记，上一根大周期柱的结束时间在区间之外。
         return start - timedelta(minutes=int(source[:-1]) - 1), end, start, end
@@ -463,7 +471,11 @@ def _segment_history(symbol, period, adjust, lower, upper, retention, now):
         pages.append(page)
         if page.index[0] <= earliest:
             break
-        cursor = page.index[0].to_pydatetime() - timedelta(milliseconds=1)
+        earliest_bar = page.index[0]
+        if period == "1w":
+            # 倒取时跳过已加载的整周，避免上游再返回同周的部分行情。
+            earliest_bar = _segment_week(earliest_bar).start_time
+        cursor = earliest_bar.to_pydatetime() - timedelta(milliseconds=1)
     if not pages:
         return None
     frame = pd.concat(reversed(pages)).sort_index()
@@ -489,22 +501,25 @@ def _segment_sessions(market, day, zone, schedule_end):
     return ((local("market_open"), local("market_close")),)
 
 
+def _segment_trading_days(market, start, end, now, listing):
+    wall_now = now.replace(tzinfo=None)
+    day = max(start, listing) if listing else start
+    last_day = min(end, wall_now.date())
+    while day <= last_day:
+        sessions = _segment_sessions(market, day, now.tzinfo, last_day)
+        if sessions and sessions[0][0] < wall_now:
+            yield day
+        day += timedelta(days=1)
+
+
 def _segment_endpoint_bars(symbol, source, first, last, now):
     market = _symbol_market(symbol)
-    wall_now = now.replace(tzinfo=None)
     if source == "1w":
         listing = _listing_day(symbol)
         weeks = {first.date(), last.date() - timedelta(days=6)}
         days = set()
         for week in weeks:
-            trading_days = set()
-            for offset in range(7):
-                day = week + timedelta(days=offset)
-                if day > wall_now.date() or (listing and day < listing):
-                    continue
-                sessions = _segment_sessions(market, day, now.tzinfo, week + timedelta(days=6))
-                if sessions and sessions[0][0] < wall_now:
-                    trading_days.add(day)
+            trading_days = set(_segment_trading_days(market, week, week + timedelta(days=6), now, listing))
             if not trading_days:
                 return set()
             days.update(trading_days)
@@ -539,13 +554,34 @@ def _segment_clock(symbol, period):
     return now, retention
 
 
-def _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, now, retention):
-    """取紧邻游标的一页，复用日线历史来源和按标的分钟接口。"""
+def _segment_page_anchor(frame, period, cursor, before):
+    if frame is None or frame.empty:
+        return None
+    if cursor in frame.index:
+        return pd.Timestamp(cursor)
+    if period == "1w" and not before:
+        same_week = frame.loc[cursor:_segment_week(cursor).end_time]
+        if not same_week.empty:
+            return same_week.index[-1]
+    return None
+
+
+def _segment_previous_week_matches(frame, index, previous):
+    day, close = previous
+    return index > 0 and frame.index[index - 1] == day and _history_close_matches(frame["close"].iloc[index - 1], close)
+
+
+def _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, now, retention, previous):
+    """取紧邻游标的一页，复用日周线历史来源和按标的分钟接口。"""
     limit = SEGMENT_PAGE_SIZE
-    if period == "1d":
+    if period in ("1d", "1w"):
         local, _, _ = fetch_kline_ex(symbol, period, DAILY_COUNT, adjust=adjust, quote_fresh=False)
-        if local is not None and cursor in local.index and _history_close_matches(local.at[cursor, "close"], anchor_close):
-            index = local.index.get_loc(cursor)
+        anchor = _segment_page_anchor(local, period, cursor, before)
+        if anchor is not None and anchor > cursor:
+            if previous is None or _segment_previous_week_matches(local, local.index.get_loc(anchor), previous):
+                return local, local.index[-1].date() < now.date()
+        elif anchor is not None and _history_close_matches(local.at[anchor, "close"], anchor_close):
+            index = local.index.get_loc(anchor)
             first = index - limit if before else index
             if (before and index > 0) or (not before and index < len(local) - 1):
                 # 本地窗口可能从历史中间开始，补页首柱也需要完整的指标预热。
@@ -554,7 +590,7 @@ def _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, no
 
     options = {"minute_symbol": True} if retention is not None else {}
     if before:
-        end = cursor + timedelta(days=1, milliseconds=-1) if period == "1d" else cursor
+        end = cursor + timedelta(days=1, milliseconds=-1) if retention is None else cursor
         end_ms = int(end.replace(tzinfo=now.tzinfo).timestamp() * 1000)
         frame = fetch_af_history(symbol, period, limit + SEGMENT_WARMUP_BARS + 1, adjust, end_ms, **options)
         if frame is not None and not frame.empty:
@@ -565,7 +601,7 @@ def _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, no
 
     # 按结束游标倒取，但只取靠近接缝的柱。即使跨午休/休市，分页也不会跳过中间的柱。
     latest = now.replace(tzinfo=None)
-    days = {"1d": 900, "30m": 180, "5m": 45, "1m": 9}[period]
+    days = {"1w": 7 * limit, "1d": 900, "30m": 180, "5m": 45, "1m": 9}[period]
     span = timedelta(days=days)
     page_size = MINUTE_SYMBOL_MAX_BARS if retention is not None else 1500
     end = min(latest, cursor + span)
@@ -575,15 +611,25 @@ def _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, no
         if frame is None or frame.empty:
             return frame, False
         frame = frame.loc[retention:end]
-        if cursor not in frame.index and not frame.empty and frame.index[0] > cursor and end > cursor + timedelta(days=1):
+        anchor = _segment_page_anchor(frame, period, cursor, before)
+        if anchor is None and not frame.empty and frame.index[0] > cursor and end > cursor + timedelta(days=1):
             # 数据源单页实际条数小于区间所需时，缩小区间再试，保留可校验的接缝。
             span = max((end - cursor) / 2, timedelta(days=1))
             end = cursor + span
             continue
-        if cursor not in frame.index or frame.index[-1] > cursor or end >= latest:
+        if anchor is None or anchor > cursor or frame.index[-1] > anchor or end >= latest:
             return frame, end < latest
         end = min(latest, end + span)
     raise ValueError("未能在上游分页范围内定位后续行情")
+
+
+def _segment_week_rollover_matches(frame, index, previous, symbol, adjust, cursor, anchor_close, now):
+    if previous is not None:
+        return _segment_previous_week_matches(frame, index, previous)
+    # 只有一根已加载周柱时，回查改标前的收盘价校验复权接缝。
+    end = (cursor + timedelta(days=1, milliseconds=-1)).replace(tzinfo=now.tzinfo)
+    old = fetch_af_history(symbol, "1w", 1, adjust, int(end.timestamp() * 1000))
+    return old is not None and cursor in old.index and _history_close_matches(old.at[cursor, "close"], anchor_close)
 
 
 def _segment_page_response(symbol, period, adjust):
@@ -591,13 +637,21 @@ def _segment_page_response(symbol, period, adjust):
     after = "segment_after" in request.args
     if before == after or period not in SEGMENT_PERIODS.values():
         return _error("无效的下钻补页方向或周期")
-    fmt = "%Y-%m-%d" if period == "1d" else "%Y-%m-%d %H:%M"
+    fmt = "%Y-%m-%d %H:%M" if period in MINUTE_PERIODS else "%Y-%m-%d"
     value = request.args["segment_before" if before else "segment_after"]
+    previous = None
     try:
         cursor = datetime.strptime(value, fmt)
         anchor_close = float(request.args.get("anchor_close", ""))
         if cursor.strftime(fmt) != value or not np.isfinite(anchor_close):
             raise ValueError
+        if period == "1w" and after and ("anchor_prev_date" in request.args or "anchor_prev_close" in request.args):
+            day = datetime.strptime(request.args.get("anchor_prev_date", ""), fmt)
+            close = float(request.args.get("anchor_prev_close", ""))
+            if (day.strftime(fmt) != request.args["anchor_prev_date"] or _segment_week(day) >= _segment_week(cursor)
+                    or not np.isfinite(close)):
+                raise ValueError
+            previous = day, close
     except ValueError:
         return _error("无效的下钻行情游标")
 
@@ -615,10 +669,16 @@ def _segment_page_response(symbol, period, adjust):
         return _json(payload, compact=True)
 
     try:
-        frame, more_after = _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, now, retention)
-        if frame is None or cursor not in frame.index or not _history_close_matches(frame.at[cursor, "close"], anchor_close):
+        frame, more_after = _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, now, retention, previous)
+        anchor = _segment_page_anchor(frame, period, cursor, before)
+        if anchor is None:
             return _error("补页行情与已加载的 K 线无法对齐", 409)
-        index = int(frame.index.get_loc(cursor))
+        index = int(frame.index.get_loc(anchor))
+        rollover = anchor > cursor
+        matches = (_segment_week_rollover_matches(frame, index, previous, symbol, adjust, cursor, anchor_close, now)
+                   if rollover else _history_close_matches(frame.at[anchor, "close"], anchor_close))
+        if not matches:
+            return _error("补页行情与已加载的 K 线无法对齐", 409)
         if before:
             start, stop = max(0, index - SEGMENT_PAGE_SIZE), index
             first = frame.index[start]
@@ -627,10 +687,14 @@ def _segment_page_response(symbol, period, adjust):
         else:
             start, stop = index + 1, min(len(frame), index + 1 + SEGMENT_PAGE_SIZE)
             more = stop < len(frame) or more_after
-        if start == stop:
+        if start == stop and not rollover:
             return _json(payload, compact=True)
         seed = max(0, (start if before else index) - SEGMENT_WARMUP_BARS)
         computed, _ = compute_all_indicators(frame.iloc[seed:max(stop, index + 1)], period, serialize=False)
+        if rollover:
+            payload["anchor_row"] = serialize_bars(computed.iloc[index - seed:index - seed + 1], period, packed=True)[0]
+            if previous is not None:
+                payload["previous_obv"] = _safe_float(computed["obv"].iloc[index - seed - 1])
         return _json({**payload, "has_more": more,
                       "rows": serialize_bars(computed.iloc[start - seed:stop - seed], period, packed=True),
                       "anchor_obv": _safe_float(computed["obv"].iloc[index - seed]),
@@ -653,7 +717,7 @@ def _segment_kline_response(symbol, period, adjust):
     try:
         if exact:
             # 已绑定的矩形锚点就是目标周期柱，无需再展开成大周期的整根区间。
-            fmt = "%Y-%m-%d" if period == "1d" else "%Y-%m-%d %H:%M"
+            fmt = "%Y-%m-%d %H:%M" if period in MINUTE_PERIODS else "%Y-%m-%d"
             stamps = [request.args.get(name, "") for name in ("segment_start", "segment_end")]
             first, last = (datetime.strptime(stamp, fmt) for stamp in stamps)
             if [first.strftime(fmt), last.strftime(fmt)] != stamps or first > last:
@@ -671,23 +735,38 @@ def _segment_kline_response(symbol, period, adjust):
     if last_bucket_start > now.date():
         return _error("所选线段超出已交易的日期", 422)
 
-    def covered(bars):
-        stamps = bars.index.date if source == "1w" and not exact else bars.index
-        return expected.issubset(stamps)
-
     try:
-        expected = {first, last} if exact else _segment_endpoint_bars(symbol, source, first, last, now)
-        if not expected:
-            return _error("所选线段端点没有对应的交易时段", 404)
-        if period in MINUTE_PERIODS and max(expected) > now.replace(tzinfo=None):
-            return _error("所选线段端点的交易时段尚未结束", 422)
+        if period == "1w":
+            # 月柱和已保存周框的日期都来自标的实际交易日，可用来校验端点周。
+            # 月内整周停牌时没有对应柱，正常跳过。
+            upper = datetime.combine(min(_segment_week(last).end_time.date(), now.date()), clock_time.max)
+            expected = {first, last}
+        else:
+            expected = {first, last} if exact else _segment_endpoint_bars(symbol, source, first, last, now)
+            if not expected:
+                return _error("所选线段端点没有对应的交易时段", 404)
+            if period in MINUTE_PERIODS and max(expected) > now.replace(tzinfo=None):
+                return _error("所选线段端点的交易时段尚未结束", 422)
+
+        def covered(frame):
+            if frame is None or frame.empty:
+                return False
+            stamps = frame.loc[lower:upper].index
+            if period == "1w":
+                closes = dict(zip(stamps.to_period("W-SUN"), stamps))
+                return all(closes.get(_segment_week(day), pd.Timestamp.min) >= day for day in expected)
+            return expected.issubset(stamps.date if source == "1w" and not exact else stamps)
+
         frame, name, vendor = (None, symbol, "alphafeed")
-        if period == "1d":
+        if period in ("1d", "1w"):
             frame, name, vendor = fetch_kline_ex(symbol, period, DAILY_COUNT, adjust=adjust, quote_fresh=False)
-        if frame is None or frame.empty or not covered(frame.loc[lower:upper]):
+        # 日 K 仓可能从周中截断。选区触及仓的首周时，改取完整周柱。
+        truncated_week = (period == "1w" and vendor == "daily_chart" and frame is not None and not frame.empty
+                          and _segment_week(frame.index[0]) >= _segment_week(lower))
+        if truncated_week or not covered(frame):
             frame = _segment_history(symbol, period, adjust, lower, upper, retention, now)
             vendor = "alphafeed"
-        if frame is None or not covered(frame.loc[lower:upper]):
+        if not covered(frame):
             return _error("目标周期行情未覆盖线段的两端", 404)
 
         left, right = map(int, frame.index.searchsorted([lower, upper], side="left"))
