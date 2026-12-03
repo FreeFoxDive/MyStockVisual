@@ -213,7 +213,7 @@ class HlineWiringStaticTest(unittest.TestCase):
     def test_hover_point_uses_magnet_snapping(self):
         """预览坐标与落子同源: 都取 snappedPoint 的结果, 所见即所得。"""
         move = _extract_fn(self.src, "onDrawMouseMove")
-        self.assertEqual(move.count("snappedPoint(info)"), 1, "一次移动只磁吸一次")
+        self.assertEqual(move.count("snappedPoint(info,"), 1, "一次移动只磁吸一次")
         self.assertIn("STATE.draw._hover = snapped", move)
         down = _extract_fn(self.src, "onDrawMouseDown")
         self.assertRegex(down, r"const pt = snappedPoint\(info\)")

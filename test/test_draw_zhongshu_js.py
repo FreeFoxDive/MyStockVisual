@@ -114,6 +114,8 @@ const document = {createElement:node, querySelectorAll:() => [], getElementById(
   return nodes.get(id);
 }};
 function positionDrawMenu() {}
+function deleteBoxSelection() {}
+function insertPolyPoint() {}
 let saved, redraws = 0;
 function scheduleSave() { saved = JSON.stringify(dr.drawings); }
 function redrawDrawings() { redraws++; }

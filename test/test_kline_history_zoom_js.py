@@ -24,7 +24,7 @@ const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 for (const name of [
   'loadOlderKlines', 'unpackChartRows', 'renderFetchedKline', 'klineRenderKey', 'sameKlineBars',
   'readOlderKlinePage', 'prependOlderKlinePage', 'rebuildHistoryIndicators',
-  'chartWindowKey', 'klineZoomWindow', 'segmentZoomWindow', 'updateChart', 'applyFutureSlots', 'buildFutureZoneMarkArea',
+  'chartWindowKey', 'klineZoomWindow', 'segmentZoomWindow', 'updateChart', 'applyFutureSlots', 'buildFutureZoneMarkArea', 'mergeFutureZone',
   'buildOhlcPoint', 'isHaltBar', 'buildVolPoint', 'calcGridLayout', 'fmtVolume',
   'requestBarPatchDraw', 'patchLastBarOnChart', 'patchIndicatorLastPoints', 'buildMacdHistPoint',
   'initChart', 'chartModel', 'switchPeriod', 'resetKlineZoom', 'klineDataZoomOptions', 'scheduleChartZoomSync',

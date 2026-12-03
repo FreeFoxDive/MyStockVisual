@@ -202,6 +202,154 @@ class TestDrawingsGeom(unittest.TestCase):
           return D.geom({json.dumps(drawing)}, {self.PEXPR}, ctx);
         }})()""")
 
+    def test_fractional_poly_midpoint_reloads_and_rebases(self):
+        out = run_expr(f"""(() => {{
+          const bars = makeK().map((bar, i) => ({{...bar, macd_hist: -i, macd_dif: i}}));
+          const ctx = {{n: bars.length, dateMap: D.buildDateIndexMap(bars, '1d'), bars}};
+          const P = {{...{self.PEXPR}, y: p => 300 - 50 * Math.log(p), priceAt: y => Math.exp((300 - y) / 50)}};
+          const point = (i, p) => D.pointFromIdx(i, p, ctx.dateMap, ctx.n);
+          const a = point(3, 16), b = point(2, 4);
+          const d = D.createDrawing('poly', [a, b]);
+          const middle = D.polySegmentMidpoint(d, 0, P, ctx);
+          const reloaded = D.normalize(JSON.parse(JSON.stringify({{...d, points: [a, middle, b]}})));
+          const p = reloaded.points[1];
+          const wider = [{{date: '2025-12-31'}}, ...bars, {{date: '2026-01-11'}}];
+          const rebased = {{n: wider.length, dateMap: D.buildDateIndexMap(wider, '1d'), bars: wider}};
+          const hidden = {{...P, grid: {{...P.grid, left: P.x(2.75)}}}};
+          const [stats] = D.polySegmentsAt(reloaded, 2, ctx);
+          return {{p, idx: D.polyAnchorIdx(p, ctx), rebased: D.polyAnchorIdx(p, rebased),
+            range: D.polyDrillRange(a, p, ctx), source: D.polyDrillSource(reloaded, 0, ctx),
+            hidden: D.polySegmentMidpoint(d, 0, hidden, ctx), dif: stats.dif,
+            numbers: D.geom(reloaded, P, ctx).segmentNumbers}};
+        }})()""")
+        self.assertEqual(out["p"]["t"], "2026-01-03")
+        self.assertEqual(out["p"]["subBar"], 0.5)
+        self.assertAlmostEqual(out["p"]["p"], 8)
+        self.assertEqual(out["idx"], 2.5)
+        self.assertEqual(out["rebased"], 3.5)
+        self.assertEqual(out["range"], [2, 3])
+        self.assertFalse(out["source"]["uniqueInterval"])
+        self.assertEqual(out["numbers"], [2, 1])
+        self.assertEqual(out["dif"], 3)
+        self.assertIsNone(out["hidden"])
+
+    def test_poly_midpoint_vertical_and_future(self):
+        out = run_expr(f"""(() => {{
+          const bars = makeK();
+          const ctx = {{n: bars.length, dateMap: D.buildDateIndexMap(bars, '1d'), bars}};
+          const P = {self.PEXPR};
+          const midpoint = (a, b) => D.polySegmentMidpoint(D.createDrawing('poly',
+            [D.pointFromIdx(...a, ctx.dateMap, ctx.n), D.pointFromIdx(...b, ctx.dateMap, ctx.n)]), 0, P, ctx);
+          return {{vertical: midpoint([3, 12], [3, 10]), future: midpoint([9, 10], [10, 12]),
+            duplicate: midpoint([3, 12], [3, 12])}};
+        }})()""")
+        self.assertEqual(out["vertical"], {"t": "2026-01-04", "p": 11, "off": -6})
+        self.assertEqual(out["future"], {"t": None, "p": 11, "off": 0.5})
+        self.assertIsNone(out["duplicate"])
+
+    def test_log_poly_midpoint_keeps_horizontal_segments_flat(self):
+        out = run_expr(f"""(() => {{
+          const bars = makeK();
+          const ctx = {{n: bars.length, dateMap: D.buildDateIndexMap(bars, '1d'), bars}};
+          const P = {{...{self.PEXPR}, y: p => 300 - 50 * Math.log(p), priceAt: y => Math.exp((300 - y) / 50)}};
+          const a = D.pointFromIdx(2, 10, ctx.dateMap, ctx.n);
+          const b = D.pointFromIdx(6, 10, ctx.dateMap, ctx.n);
+          const d = D.createDrawing('poly', [a, b]);
+          const middle = D.polySegmentMidpoint(d, 0, P, ctx);
+          d.points.splice(1, 0, middle);
+          return {{price: middle.p, directions: D.polySegmentsAt(d, 4, ctx).map(s => [s.dir, s.delta])}};
+        }})()""")
+        self.assertEqual(out, {"price": 10, "directions": [[0, 0], [0, 0]]})
+
+    def test_poly_midpoint_waits_for_latest_bar_only_for_relative_endpoints(self):
+        out = run_expr(f"""(() => {{
+          const bars = makeK();
+          const context = (bars, hasMoreAfter) => ({{n: bars.length,
+            dateMap: D.buildDateIndexMap(bars, '1d'), bars, hasMoreAfter}});
+          const full = context(bars, false), partial = context(bars.slice(0, 5), true);
+          const point = (i, p) => D.polyPointFromIdx(i, p, full);
+          const withFuture = D.createDrawing('poly', [point(3, 10), point(10, 12)]);
+          const historical = D.createDrawing('poly', [point(2, 10), point(3, 12)]);
+          const midpoint = (d, ctx) => D.polySegmentMidpoint(d, 0, {{...{self.PEXPR}, priceAt: y => (300 - y) / 10}}, ctx);
+          return {{partial: midpoint(withFuture, partial), full: midpoint(withFuture, full),
+            historical: midpoint(historical, partial)}};
+        }})()""")
+        self.assertIsNone(out["partial"])
+        self.assertEqual(out["full"], {"t": "2026-01-07", "subBar": 0.5, "p": 11, "off": -3})
+        self.assertEqual(out["historical"], {"t": "2026-01-03", "subBar": 0.5, "p": 11, "off": -2})
+
+    def test_fractional_poly_segment_order_at_history_boundary(self):
+        out = run_expr(f"""(() => {{
+          const bars = makeK().map((bar, i) => ({{...bar, macd_hist: 1, macd_dif: i}}));
+          const context = bars => ({{n: bars.length, dateMap: D.buildDateIndexMap(bars, '1d'), bars}});
+          const full = context(bars), partial = context(bars.slice(0, 3));
+          const d = D.createDrawing('poly', [1.75, 2, 2.25, 2.75, 3].map((idx, i) =>
+            D.polyPointFromIdx(idx, 10 + i, full)));
+          const P = {self.PEXPR};
+          const middle = D.polySegmentsAt(d, 2, partial).find(s => s.number === 2);
+          const restored = D.polySegmentsAt(d, 2, full).find(s => s.number === 2);
+          const info = s => s && [s.dir, s.end.i, s.end.date, s.end.loaded, s.area, s.dif];
+          return {{partial: D.geom(d, P, partial).segmentNumbers, full: D.geom(d, P, full).segmentNumbers,
+            middle: info(middle), restored: info(restored), drill: D.polyDrillRange(d.points[1], d.points[2], partial)}};
+        }})()""")
+        self.assertEqual(out["partial"], [1])
+        self.assertEqual(out["full"], [1, 2, 3, 4])
+        self.assertEqual(out["middle"], [1, 2.25, "2026-01-03", False, None, None])
+        self.assertEqual(out["restored"], [1, 2.25, "2026-01-03", True, 1, 2])
+        self.assertIsNone(out["drill"])
+
+    def test_poly_segment_order_preserves_fractions_on_unloaded_date(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          const context = bars => ({n: bars.length, dateMap: D.buildDateIndexMap(bars, '1d'), bars});
+          const full = context(bars), partial = context(bars.slice(2));
+          const d = D.createDrawing('poly', [0.75, 4, 0.25, 3].map((idx, i) =>
+            D.polyPointFromIdx(idx, 10 + i, full)));
+          const at = ctx => D.polySegmentsAt(d, ctx.dateMap.map['2026-01-04'], ctx)
+            .map(s => [s.number, s.start.p, s.end.p]);
+          return [at(partial), at(full)];
+        })()""")
+        self.assertEqual(out, [[[1, 12, 13], [2, 12, 11], [3, 10, 11]]] * 2)
+
+    def test_fractional_poly_short_segment_is_queryable_at_nearest_candle(self):
+        out = run_expr(f"""(() => {{
+          const bars = makeK().map((bar, i) => ({{...bar, macd_hist: i * 2, macd_dif: i}}));
+          const ctx = {{n: bars.length, dateMap: D.buildDateIndexMap(bars, '1d'), bars}};
+          const P = {self.PEXPR};
+          const d = D.createDrawing('poly', [D.polyPointFromIdx(2, 10, ctx), D.polyPointFromIdx(3, 14, ctx)]);
+          d.points.splice(1, 0, D.polySegmentMidpoint(d, 0, P, ctx));
+          d.points.splice(2, 0, D.polySegmentMidpoint(d, 1, P, ctx));
+          const at = i => D.polySegmentsAt(d, i, ctx).map(s => [s.number, s.area, s.dif]);
+          return {{left: at(2), right: at(3), outside: at(4)}};
+        }})()""")
+        self.assertEqual(out, {"left": [[1, 10, 3]], "right": [[1, 10, 3], [2, 6, 3], [3, 6, 3]], "outside": []})
+
+    def test_box_bounds_use_full_geometry_and_measured_text(self):
+        out = run_expr(f"""(() => {{
+          const bars = makeK();
+          const ctx = {{n: bars.length, dateMap: D.buildDateIndexMap(bars, '1d'), bars}};
+          const P = {{...{self.PEXPR}, grid: {{left: 65, right: 120, top: 170, bottom: 210}}}};
+          const point = (i, p) => D.pointFromIdx(i, p, ctx.dateMap, ctx.n);
+          const missing = {{t: '2025-12-31', p: 10}};
+          const bounds = (type, points, extra) => D.selectionBounds(D.createDrawing(type, points, extra),
+            P, ctx, () => ({{actualBoundingBoxAscent: 7, actualBoundingBoxRight: 15, width: 15}}));
+          return {{poly: bounds('poly', [point(1, 10), point(3, 12), point(8, 11)]),
+            incomplete: bounds('poly', [point(1, 10), missing, point(3, 12), point(4, 11)]),
+            outsideRun: bounds('poly', [point(0, 10), point(1, 10), missing, point(3, 12), point(4, 11)]),
+            noSegment: bounds('poly', [point(3, 12), missing, point(4, 11)]),
+            missingRight: bounds('poly', [point(3, 12), point(4, 11), {{...point(9, 10), subBar: 0.5}}]),
+            horizontal: bounds('hline', [point(2, 10)]), vertical: bounds('vline', [point(2, 10)]),
+            text: bounds('text', [point(2, 10)], {{text: 'test'}})}};
+        }})()""")
+        self.assertEqual(out["poly"], {"left": 60, "right": 130, "top": 180, "bottom": 200})
+        self.assertEqual(out["incomplete"], {"left": 60, "right": 90, "top": 180, "bottom": 200})
+        self.assertEqual(out["outsideRun"], {"left": 50, "right": 90, "top": 180, "bottom": 200})
+        self.assertIsNone(out["noSegment"])
+        self.assertEqual(out["missingRight"], {"left": 80, "right": 90, "top": 180, "bottom": 190})
+        self.assertEqual(out["horizontal"], {"left": 65, "right": 120, "top": 200, "bottom": 200})
+        self.assertEqual(out["vertical"], {"left": 70, "right": 70, "top": 170, "bottom": 210})
+        self.assertEqual(out["text"], {"left": 70, "right": 85, "top": 193, "bottom": 200})
+
     def test_trend_geom_and_hit(self):
         bars = make_klines()
         d = {"id": "x", "type": "trend",

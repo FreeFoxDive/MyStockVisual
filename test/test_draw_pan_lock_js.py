@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """画线模式的拖拽平移锁回归测试。
 
-规则: 画线模式下只有「选择工具 + 没选中画线」允许拖拽平移
-(dataZoom.inside.moveOnMouseMove); 画线工具激活时禁, 选中画线时也禁 ——
+规则: 框选工具只接管主图手势，保留图表的平移和滑块。
+选择工具选中画线或激活其他画线工具时，关闭 dataZoom.inside.moveOnMouseMove ——
 选中那一刻交互预算属于这条线 (拖手柄改端点 / 点菜单换色监控), 图跟着鼠标跑会把线
 和菜单一起带偏 (用户报告的"选中线之后整张图跟着鼠标乱动")。
 
@@ -58,7 +58,7 @@ globalThis.document = {
   querySelectorAll: () => [],
 };
 const STATE = { symbol: '000001.SZ', period: '1d', chart: null,
-  draw: { _loadedKey: '000001.SZ:1d', enabled: false, tool: 'select', selectedId: null, drawings: [], suggest: null, draft: null,
+  draw: { _loadedKey: '000001.SZ:1d', enabled: false, visible: true, tool: 'select', selectedId: null, drawings: [], suggest: null, draft: null,
           drag: null, _hover: null, _priceEdit: null } };
 function hideMonitorInput() {}
 function hideSuggestBox() {}
@@ -143,6 +143,10 @@ class PanLockBehaviorTest(unittest.TestCase):
     def test_drawing_tool_locks_pan(self):
         out = self._run([["enable", True], ["tool", "trend"]])
         self._expect(out[1], True, "画线工具激活时")
+
+    def test_box_tool_keeps_chart_pan_and_slider_available(self):
+        out = self._run([["enable", True], ["tool", "trend"], ["tool", "box"]])
+        self._expect(out[2], False, "框选工具激活时副图和滑块仍可平移")
 
     def test_exit_draw_mode_releases_lock(self):
         """回归: 停在画线工具上退出画线模式, 普通视图也要能拖拽平移 (以前会一直锁着)。"""

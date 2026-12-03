@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import unittest
 from pathlib import Path
+from js_test_util import run_node
 
 _VISUAL_DIR = Path(__file__).resolve().parents[1]
 INDEX_HTML = _VISUAL_DIR / "static" / "index.html"
@@ -79,8 +80,7 @@ class FutureZoneStaticTest(unittest.TestCase):
 
     def test_zone_marks_are_silent(self):
         # 色带不能抢 axis tooltip (与缺口 markArea 一致)
-        idx = self.src.index("buildFutureZoneMarkArea(dates, futureBars, C())")
-        self.assertIn("s.markArea.silent", self.src[idx:idx + 600])
+        self.assertIn("silent: markArea?.silent ?? true", _extract_fn(self.src, "mergeFutureZone"))
 
 
 class FutureZoneThemeTest(unittest.TestCase):
@@ -159,8 +159,8 @@ class FutureZoneWiringTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         src = INDEX_HTML.read_text(encoding="utf-8")
-        cls.fn = _extract_fn(src, "buildFutureZoneMarkArea")
-        m = re.search(r"  const zoneItem = buildFutureZoneMarkArea\([\s\S]*?\n  \}\n", src)
+        cls.fn = "\n".join(_extract_fn(src, name) for name in ("buildFutureZoneMarkArea", "mergeFutureZone"))
+        m = re.search(r"  const zoneItem = buildFutureZoneMarkArea\(dates, futureBars, C\(\)\);[\s\S]*?\n  \}\n", src)
         if not m:
             raise AssertionError("index.html 中找不到未来预测区挂载片段")
         cls.block = m.group(0)
@@ -211,6 +211,77 @@ class FutureZoneWiringTest(unittest.TestCase):
         self.assertEqual(band[0]["label"]["formatter"], "预测区")
         self.assertEqual(band[0]["xAxis"], 499.5)
         self.assertEqual(band[1]["xAxis"], 507.5)
+
+
+@unittest.skipUnless(shutil.which("node"), "需要 node")
+class FutureZoneLastBarPatchTest(unittest.TestCase):
+    def test_live_daily_patch_preserves_prediction_band_and_gaps(self):
+        src = INDEX_HTML.read_text(encoding="utf-8")
+        funcs = "\n".join(_extract_fn(src, name) for name in (
+            "patchLastBarOnChart", "buildFutureZoneMarkArea", "mergeFutureZone", "applyFutureSlots"
+        ))
+        script = funcs + r"""
+const assert = require('node:assert/strict');
+const echarts = require(process.argv[1]);
+const chart = echarts.init(null, null, { renderer: 'svg', ssr: true, width: 640, height: 400 });
+// 直接刷新 SSR 帧，保留增量合并语义。
+const setOption = chart.setOption.bind(chart);
+chart.setOption = (option, opts) => setOption(option, { ...opts, lazyUpdate: false });
+const dates = Array.from({ length: 30 }, (_, i) => 'D' + i);
+const klines = dates.map(date => ({ date, open: 2, close: 3, low: 1, high: 4 }));
+const data = { symbol: 'ABC', period: '1d', klines };
+const STATE = { chart, symbol: data.symbol, period: '1d', adjust: 'forward', klineData: data };
+const C = () => ({ predictFill: '#e9f3ff', predictBorder: '#3588dd', text: '#777' });
+const chartWindowKey = () => 'daily';
+const layoutPriceTagSlots = () => {};
+const buildKlineMarkLines = () => ({ data: [] });
+const buildOhlcPoint = k => [k.open, k.close, k.low, k.high];
+const buildVolPoint = () => {};
+const patchIndicatorLastPoints = () => {};
+let hasGap = true;
+const buildGapMarkArea = () => hasGap ? {
+  silent: true, data: [[{ name: 'gap', xAxis: 14, yAxis: 2 }, { xAxis: 16, yAxis: 3 }]]
+} : undefined;
+function rebuild(futureBars) {
+  STATE._drawnKlineWindow = { key: 'daily', dates, futureBars };
+  const xAxis = [{ type: 'category' }];
+  applyFutureSlots(xAxis, dates, futureBars);
+  chart.setOption({ animation: false, xAxis, yAxis: {}, dataZoom: [
+    { type: 'inside', startValue: 8, endValue: dates.length - 1 + futureBars }
+  ], series: [{
+    name: 'K线', type: 'candlestick', data: klines.map(buildOhlcPoint),
+    markArea: mergeFutureZone(buildGapMarkArea(), buildFutureZoneMarkArea(dates, futureBars, C()))
+  }] }, { notMerge: true });
+}
+const annotationData = () => chart.getOption().series[0].markArea.data;
+const labelVisible = () => chart.renderToSVGString().includes('预测区');
+try {
+  rebuild(8);
+  assert.ok(labelVisible());
+  for (const close of [3.1, 3.2, 3.3]) {
+    klines.at(-1).close = close;
+    assert.equal(patchLastBarOnChart(), true);
+    assert.equal(annotationData().length, 2);
+    assert.equal(annotationData()[0][0].name, 'gap');
+    assert.equal(chart.getOption().series[0].data.at(-1)[1], close);
+    assert.ok(labelVisible());
+  }
+  hasGap = false;
+  assert.ok(patchLastBarOnChart());
+  assert.equal(annotationData().length, 1);
+  assert.ok(labelVisible());
+  chart.dispatchAction({ type: 'dataZoom', startValue: 0, endValue: dates.length - 3 });
+  assert.ok(patchLastBarOnChart());
+  assert.equal(labelVisible(), false);
+  rebuild(0);
+  assert.ok(patchLastBarOnChart());
+  assert.equal(annotationData().length, 0);
+  assert.equal(labelVisible(), false);
+} finally {
+  chart.dispose();
+}
+"""
+        run_node(script, str(_VISUAL_DIR / "static" / "vendor" / "echarts-5.5.0.min.js"))
 
 
 class MarkPointTooltipTest(unittest.TestCase):

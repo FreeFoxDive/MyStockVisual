@@ -1029,7 +1029,7 @@ body {
 #draw-palette .dp-btn.active { background: #e6a23c; color: #fff; }
 #draw-palette .dp-sep { height: 1px; margin: 3px 2px; background: var(--border); }
 #draw-palette .dp-btn.toggled { background: rgba(64,158,255,.25); color: #409eff; }
-#draw-menu {
+#draw-menu, #draw-box-menu {
   position: absolute; z-index: 31; display: none;
   background: var(--bg-panel, rgba(128,128,128,.12));
   border: 1px solid var(--border); border-radius: 6px;
@@ -1038,6 +1038,7 @@ body {
   /* 按钮满 6 个 (含「数值」): 窄图下换行, 免得整体向右顶出图表 */
   max-width: calc(100% - 8px); flex-wrap: wrap;
 }
+#draw-box-menu:not([hidden]) { display: flex; font-size: 12px; color: var(--text); }
 #dm-title {
   flex: 0 0 100%; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1045,7 +1046,8 @@ body {
 }
 #draw-menu .dm-dot { width: 16px; height: 16px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; }
 #draw-menu .dm-dot.active { border-color: var(--text); }
-#draw-menu button { cursor: pointer; border: 1px solid var(--border); background: transparent; color: var(--text); border-radius: 4px; padding: 2px 8px; font-size: 12px; }
+#draw-menu button, #draw-box-menu button { cursor: pointer; border: 1px solid var(--border); background: transparent; color: var(--text); border-radius: 4px; padding: 2px 8px; font-size: 12px; }
+#draw-menu button:disabled { cursor: default; opacity: .5; }
 #draw-zhongshu-tip {
   position: absolute; z-index: 30; pointer-events: none; box-sizing: border-box;
   width: max-content; max-width: min(320px, 100%); max-height: 100%; flex-direction: column; overflow-wrap: anywhere;
@@ -1063,7 +1065,7 @@ body {
   /* 设置条随视口缩放。2.2vw 在约 1180px (11 寸横屏) 被下限夹到 28px,
      约 2000px 起顶到 44px, 4K 触屏仍是原来的尺寸。 */
   #draw-menu { gap: clamp(3px, 0.5vw, 6px); padding: clamp(4px, 0.45vw, 6px) clamp(4px, 0.6vw, 8px); }
-  #draw-menu button:not(.dm-dot) {
+  #draw-menu button:not(.dm-dot), #draw-box-menu button {
     min-width: clamp(28px, 2.2vw, 44px);
     min-height: clamp(28px, 2.2vw, 44px);
     font-size: clamp(11px, 1.1vw, 13px);
@@ -1265,6 +1267,10 @@ body {
   <button id="side-reopen" title="展开侧栏" onclick="unfoldSidePanel()">›</button>
   <div id="depth-dock"></div>
   <div id="draw-palette" style="display:none"></div>
+  <div id="draw-box-menu" hidden>
+    <span id="draw-box-count" role="status"></span>
+    <button id="draw-box-delete" type="button" title="删除所选画线 (Delete / Backspace)">删除所选</button>
+  </div>
   <div id="draw-zhongshu-tip" hidden>
     <strong>缠论中枢</strong>
     <div id="draw-zhongshu-prices"></div>
@@ -1277,6 +1283,7 @@ body {
     <span id="draw-menu-colors" style="display:flex;gap:4px"></span>
     <button id="dm-width" title="线宽 1px/2px">细</button>
     <button id="dm-poly-continue" title="续画折线，Enter 或双击完成">继续画</button>
+    <button id="dm-poly-insert" type="button" hidden>加折点</button>
     <button id="dm-poly-drill" type="button" hidden></button>
     <button id="dm-value" title="输入精确价格">数值</button>
     <button id="dm-rect-kind" title="切换缠论中枢和普通矩形">缠论中枢</button>
@@ -1639,6 +1646,8 @@ const STATE = {
     selectedId: null,
     selectedPoint: null, // 选中折线的节点下标
     selectedSegment: null,
+    boxDrag: null,       // 框选手势的首尾像素坐标
+    boxSelected: null,   // 已确认的画线 ID 集合
     draft: null,         // 新画线 {tool, pts, need}；续画 {tool, drawingId, fromStart, pts: 持久化锚点}
     drag: null,          // 手柄拖拽 {id, ptIdx, before}
     suggest: null,       // 修正建议 {forId, points, touches}
@@ -4843,7 +4852,9 @@ function patchLastBarOnChart() {
   if (pK) {
     const dates = klines.map((x) => x.date);
     const gapMark = buildGapMarkArea(klines, dates);
-    pK.markArea = gapMark || { data: [] };
+    const drawn = STATE._drawnKlineWindow;
+    const zoneItem = buildFutureZoneMarkArea(drawn.dates, drawn.futureBars, C());
+    pK.markArea = mergeFutureZone(gapMark, zoneItem);
     pK.markLine = markLine;
     seriesPatch.push(pK);
   }
@@ -6290,6 +6301,7 @@ function initPeriodScroller() {
 /** 复权切换: 重新拉取 (分钟周期固定前复权, 由后端钳制) */
 function onAdjustChange(v) {
   if (STATE.draw.draft?.drawingId) cancelDraft();
+  if (STATE.draw.boxDrag || STATE.draw.boxSelected) selectDrawing(null);
   STATE._prevAdjust = STATE.adjust;  // 切换失败时回退用
   STATE.adjust = ['forward', 'hfq', 'none'].includes(v) ? v : 'forward';
   document.getElementById('adj-select').value = STATE.adjust;
@@ -6513,6 +6525,7 @@ function initChart() {
     clearZhongshuTooltip();
     STATE.hoveredGrid = -1;
     STATE._pointerPrice = null;
+    if (STATE.draw.boxDrag && !STATE.draw._input) cancelDrawGesture();
     // 指针离开图表: 收掉画线模式的悬停预览 (zr 不再派发 mousemove, 否则虚线冻在原地)
     if (STATE.draw && STATE.draw._hover) {
       STATE.draw._hover = null;
@@ -6523,7 +6536,7 @@ function initChart() {
   STATE.chart.getZr().on('dblclick', function(e) {
     if (STATE.draw && STATE.draw.draft) { finishPolyDraft(); return; }
     // 双击水平线 → 直接改数值 (折线的双击结束已被上一行拦下, 不受影响)
-    if (STATE.draw && STATE.draw.enabled && !STATE.draw._priceEdit) {
+    if (STATE.draw && STATE.draw.enabled && STATE.draw.tool !== 'box' && !STATE.draw._priceEdit) {
       const info = drawPointer(e);
       if (info) {
         const dr = STATE.draw;
@@ -6578,6 +6591,10 @@ function initChart() {
     const model = chartModel();
     if ((event.batch || [event]).some(action => action.dataZoomId == null
         || model?.queryComponents({ mainType: 'dataZoom', id: action.dataZoomId }).length)) {
+      if (STATE.draw.boxDrag) {
+        STATE.draw._input?.cancel();
+        if (STATE.draw.boxDrag) cancelDrawGesture();
+      }
       scheduleChartZoomSync(true);
     }
   });
@@ -7197,10 +7214,7 @@ function updateChart(reTheme) {
     series.forEach(s => {
       const gi = s.xAxisIndex;
       if (gi == null || gi === chipGi || zoneMarked.has(gi)) return; // 每个 grid 只挂一次; 筹码 value 轴不标注
-      if (!s.markArea) s.markArea = { data: [] };
-      if (s.markArea.silent == null) s.markArea.silent = true; // 不抢 axis tooltip (与缺口 markArea 一致)
-      if (s.markArea.z == null) s.markArea.z = 1;
-      s.markArea.data = (s.markArea.data || []).concat([zoneItem]);
+      s.markArea = mergeFutureZone(s.markArea, zoneItem);
       zoneMarked.add(gi);
     });
   }
@@ -7772,6 +7786,7 @@ function refresh() {
 // ═══════════════════════════════════════════════════════════════
 const DRAW_TOOLS = [
   { id: 'select',     icon: '↖', title: '选择/编辑 (Esc 退出工具)' },
+  { id: 'box',        icon: '⛶', title: '框选 (拖动选择完整包含的画线)' },
   { id: 'trend',      icon: '╱', title: '趋势线 (两次点击)' },
   { id: 'ray',        icon: '→', title: '射线 (向右无限延伸)' },
   { id: 'hline',      icon: '─', title: '水平线 (单击, 轴上带价格标签)' },
@@ -7793,7 +7808,7 @@ function drawSupported() {
     && STATE.klineData.klines.length > 1 && STATE.period !== 'intraday';
 }
 
-/** 画线纯逻辑上下文: {n, dateMap:{map,dates}, bars, historicalWindow} */
+/** 画线纯逻辑上下文: {n, dateMap:{map,dates}, bars, historicalWindow, hasMoreAfter} */
 function drawCtx() {
   if (!drawSupported()) return null;
   const dateMapKey = STATE.period + ':' + STATE.klineData.klines[STATE.klineData.klines.length - 1].date
@@ -7808,6 +7823,7 @@ function drawCtx() {
     dateMap: STATE.draw._dateMap,
     bars: STATE.klineData.klines,
     historicalWindow: !!STATE.klineData.segment_window,
+    hasMoreAfter: !!STATE.klineData.segment_more?.after,
   };
 }
 
@@ -7866,6 +7882,12 @@ function buildFutureZoneMarkArea(dates, futureBars, colors) {
   ];
 }
 
+function mergeFutureZone(markArea, zoneItem) {
+  if (!zoneItem) return markArea || { data: [] };
+  return { ...markArea, silent: markArea?.silent ?? true, z: markArea?.z ?? 1,
+    data: [...(markArea?.data || []), zoneItem] };
+}
+
 /**
  * 分类轴写入日期 + 未来 bar 槽位 (画线/预测延伸时右侧留白)。
  * 只作用于 category 轴: 筹码叠加的 xAxis 是 value 轴 (0..权重), 量纲与 bar 数量无关,
@@ -7887,7 +7909,7 @@ const DRAW_SHORT_LABELS = {
 
 function polySegmentTooltipHtml(s, color) {
   const direction = s.dir > 0 ? '上升' : s.dir < 0 ? '下降' : s.delta === 0 ? '水平' : '垂直';
-  const endpoint = pt => `${escHtml(pt.date || '预测区')} · ${fmtPrice3(pt.p)}`;
+  const endpoint = pt => `${escHtml(pt.date || '预测区')}${pt.between ? ' 后（两根 K 线之间）' : ''} · ${fmtPrice3(pt.p)}`;
   const lineColor = /^#[\da-f]{6}$/i.test(color) ? color : 'inherit';
   const macdColor = s.dir > 0 ? C().up : C().down;
   let html = `<div style="color:${lineColor}">折线第 ${s.number} 段 · ${direction}</div>`
@@ -9378,6 +9400,7 @@ function _renderDrawingsNow() {
     paintTagLayer(c2, tags, P, hoverBoxes);
     if (rectTitles.length) paintDrillRectTitles(c2, rectTitles, P, dctx, regions, hoverBoxes);
     if (STATE.draw._touchPreview) paintTouchGuide(c2, P, dctx);
+    if (STATE.draw.boxDrag || STATE.draw.boxSelected) paintDrawBox(c2, P, dctx);
   } finally {
     c2.restore();
   }
@@ -9395,7 +9418,7 @@ function initDrawEvents() {
     STATE.draw._input = window.DrawInput.bind(STATE.chart.getDom(), {
       enabled: () => STATE.draw.enabled && drawSupported(),
       key: () => [STATE.symbol, STATE.period, STATE.adjust, STATE.draw.tool, STATE.draw.draft?.drawingId].join(':'),
-      creating: () => STATE.draw.tool !== 'select' || !!STATE.draw.draft?.drawingId,
+      creating: () => !['select', 'box'].includes(STATE.draw.tool) || !!STATE.draw.draft?.drawingId,
       owns: drawOwnsPointer,
       down: onDrawMouseDown,
       move: onDrawMouseMove,
@@ -9405,7 +9428,7 @@ function initDrawEvents() {
         return true;
       },
       up: (e, deferred) => {
-        onDrawMouseUp();
+        onDrawMouseUp(e);
         STATE.draw._touchPreview = null;
         // 只在「刚画完」后切到选择工具。选择工具里的普通点击也会走到这里，
         // 再调 setDrawTool 会重入 cancel。
@@ -9435,6 +9458,7 @@ function drawOwnsPointer(e) {
   const info = drawPointer(e);
   // 主图以外（成交量、副图、坐标轴）交给图表，平板才能捏合缩放和平移。
   if (!info) return false;
+  if (STATE.draw.tool === 'box') return STATE.draw.visible;
   if (drawPanLocked()) return true;
   if (!STATE.draw.visible) return false;
   return STATE.draw.drawings.some(d =>
@@ -9448,6 +9472,7 @@ function cancelDrawGesture() {
     if (d) d.points = dr.drag.before;
   }
   dr.drag = null;
+  dr.boxDrag = null;
   dr._touchPreview = null;
   dr._hover = null;
   dr._pointer = null;
@@ -9487,9 +9512,9 @@ function drawPointer(e) {
   return { px, py, P, ctx, idxF: P.idxAt(px), price: P.priceAt(py) };
 }
 
-function snappedPoint(ptInfo) {
+function snappedPoint(ptInfo, keepFraction = false) {
   if (STATE.draw.magnet && ptInfo.idxF <= ptInfo.ctx.n - 1) {
-    const s = Drawings.snap(ptInfo.ctx.bars, ptInfo.idxF, ptInfo.price, ptInfo.P, Drawings.MAGNET_PX);
+    const s = Drawings.snap(ptInfo.ctx.bars, ptInfo.idxF, ptInfo.price, ptInfo.P, Drawings.MAGNET_PX, keepFraction);
     return { idx: s.idx, price: s.price };
   }
   return { idx: ptInfo.idxF, price: ptInfo.price };
@@ -9522,6 +9547,15 @@ function onDrawMouseDown(e) {
   const info = drawPointer(e);
   if (!info) return;
   const dr = STATE.draw;
+  if (dr.tool === 'box') {
+    if (!dr.visible) return;
+    if (dr.boxSelected) setDrawBoxSelection([]);
+    const start = drawBoxPoint(info.px, info.py, info.P.grid);
+    dr.boxDrag = { start, end: start };
+    clearZhongshuTooltip();
+    redrawDrawings();
+    return;
+  }
   if (dr.draft?.drawingId) {
     const d = getSelected();
     if (!d || d.id !== dr.draft.drawingId) return;
@@ -9642,6 +9676,15 @@ function cancelHiddenPolyDrag(d, info) {
 
 function onDrawMouseMove(e) {
   if (!STATE.draw.enabled) return;
+  if (STATE.draw.tool === 'box') {
+    if (!STATE.draw.boxDrag) return;
+    const P = drawMapper();
+    if (P) {
+      STATE.draw.boxDrag.end = drawBoxPoint(e.offsetX, e.offsetY, P.grid);
+      redrawDrawings();
+    }
+    return;
+  }
   const info = drawPointer(e);
   if (!info) {
     STATE.draw._touchPreview = null;
@@ -9658,7 +9701,9 @@ function onDrawMouseMove(e) {
     info.idxF = info.P.idxAt(info.px + offset.x);
     info.price = info.P.priceAt(info.py + offset.y);
   }
-  const snapped = snappedPoint(info);
+  const before = STATE.draw.drag?.before[STATE.draw.drag.ptIdx];
+  const keepFraction = before && (!!before.subBar || (!before.t && !Number.isInteger(before.off)));
+  const snapped = snappedPoint(info, keepFraction);
   STATE.draw._pointer = snapped;
   if (e.event && e.event.pointerType === 'touch') {
     STATE.draw._touchPreview = snapped;
@@ -9673,8 +9718,9 @@ function onDrawMouseMove(e) {
       if (cancelHiddenPolyDrag(d, info)) return;
       if (d.type === 'poly' && !dr.drag.moved && Math.hypot(info.px - dr.drag.x, info.py - dr.drag.y) < 3) return;
       dr.drag.moved = true;
-      d.points[dr.drag.ptIdx] = Drawings.pointFromIdx(snapped.idx, snapped.price, info.ctx.dateMap, info.ctx.n);
-      d.points[dr.drag.ptIdx].p = snapped.price;
+      d.points[dr.drag.ptIdx] = keepFraction
+        ? Drawings.polyPointFromIdx(Math.max(0, snapped.idx), snapped.price, info.ctx)
+        : Drawings.pointFromIdx(snapped.idx, snapped.price, info.ctx.dateMap, info.ctx.n);
       redrawDrawings();
     }
     return;
@@ -9688,8 +9734,12 @@ function onDrawMouseMove(e) {
   }
 }
 
-function onDrawMouseUp() {
+function onDrawMouseUp(e) {
   const dr = STATE.draw;
+  if (dr.boxDrag) {
+    finishDrawBox(e);
+    return;
+  }
   if (!dr.drag) return;
   const d = dr.drawings.find(x => x.id === dr.drag.id);
   if (cancelHiddenPolyDrag(d)) return;
@@ -9703,6 +9753,97 @@ function onDrawMouseUp() {
   // 拖拽结束重算平移锁 (选区没变就保持锁着 —— 选中画线期间本就不该拖图)
   applyDrawPanLock();
   redrawDrawings();
+}
+
+function drawBoxPoint(x, y, { left, right, top, bottom }) {
+  // 允许贴边框住贯穿主图的水平线和垂直线。
+  const edge = (value, min, max) => value <= min + 3 ? min : value >= max - 3 ? max : value;
+  return { x: edge(x, left, right), y: edge(y, top, bottom) };
+}
+
+function drawBoxBounds({ start, end }) {
+  return { left: Math.min(start.x, end.x), right: Math.max(start.x, end.x),
+    top: Math.min(start.y, end.y), bottom: Math.max(start.y, end.y) };
+}
+
+function boxDrawingBounds(d, P, ctx, c2) {
+  return Drawings.selectionBounds(d, P, ctx, text => {
+    c2.save();
+    c2.font = '13px sans-serif';
+    const size = c2.measureText(text);
+    c2.restore();
+    return size;
+  });
+}
+
+function paintDrawBox(c2, P, ctx) {
+  const dr = STATE.draw;
+  c2.save();
+  c2.strokeStyle = '#e6a23c';
+  c2.setLineDash([4, 3]);
+  if (dr.boxDrag) {
+    const { left, right, top, bottom } = drawBoxBounds(dr.boxDrag);
+    c2.fillStyle = 'rgba(230,162,60,0.15)';
+    c2.fillRect(left, top, right - left, bottom - top);
+    c2.strokeRect(left, top, right - left, bottom - top);
+  } else {
+    for (const d of dr.drawings) {
+      if (!dr.boxSelected.has(d.id)) continue;
+      const b = boxDrawingBounds(d, P, ctx, c2);
+      if (b) c2.strokeRect(b.left - 2, b.top - 2, b.right - b.left + 4, b.bottom - b.top + 4);
+    }
+    positionDrawBoxMenu();
+  }
+  c2.restore();
+}
+
+function finishDrawBox(e) {
+  const dr = STATE.draw;
+  const drag = dr.boxDrag;
+  dr.boxDrag = null;
+  const ctx = drawCtx(), P = ctx && drawMapper();
+  if (P && e) drag.end = drawBoxPoint(e.offsetX, e.offsetY, P.grid);
+  const box = drawBoxBounds(drag);
+  if (P && box.right - box.left >= 4 && box.bottom - box.top >= 4) {
+    const c2 = document.getElementById('draw-overlay').getContext('2d');
+    const ids = dr.drawings.filter(d => {
+      const b = boxDrawingBounds(d, P, ctx, c2);
+      const tolerance = 0.01;
+      return b && b.left >= box.left - tolerance && b.right <= box.right + tolerance
+        && b.top >= box.top - tolerance && b.bottom <= box.bottom + tolerance;
+    }).map(d => d.id);
+    setDrawBoxSelection(ids);
+  }
+  redrawDrawings();
+}
+
+function setDrawBoxSelection(ids) {
+  STATE.draw.boxSelected = ids.length ? new Set(ids) : null;
+  const menu = document.getElementById('draw-box-menu');
+  menu.hidden = !ids.length;
+  document.getElementById('draw-box-count').textContent = ids.length ? `已选 ${ids.length} 项` : '';
+  if (ids.length) positionDrawBoxMenu();
+}
+
+function positionDrawBoxMenu() {
+  const menu = document.getElementById('draw-box-menu');
+  const bounds = drawChromeBounds(document.getElementById('chart-wrap'));
+  menu.style.left = bounds.left + 'px';
+  menu.style.top = bounds.top + 'px';
+}
+
+function deleteBoxSelection() {
+  const dr = STATE.draw;
+  if (!dr.enabled || !dr.visible || dr.tool !== 'box' || !dr.boxSelected || dr.boxDrag) return false;
+  const keep = dr.drawings.filter(d => !dr.boxSelected.has(d.id));
+  setDrawBoxSelection([]);
+  redrawDrawings();
+  if (keep.length === dr.drawings.length) return false;
+  dr.undo.push({ op: 'del-group', list: dr.drawings });
+  if (dr.undo.length > 50) dr.undo.shift();
+  dr.drawings = keep;
+  scheduleSave();
+  return true;
 }
 
 // ── 草稿定稿 / 工具切换 / 选择 / 删除 / 撤销 ──
@@ -9780,6 +9921,7 @@ function runSuggest(d) {
 function drawPanLocked() {
   const dr = STATE.draw;
   if (!dr.enabled) return false;                     // 非画线模式一律放开
+  if (dr.tool === 'box') return false;               // 由 DrawInput 只接管从主图开始的拖拽
   return !(dr.tool === 'select' && !dr.selectedId);   // 仅「选择工具 + 未选中」可拖拽平移
 }
 
@@ -9800,6 +9942,12 @@ function clearSelectedSegment() {
 }
 
 function selectDrawing(id, hit) {
+  const dr = STATE.draw;
+  if (dr.boxDrag) {
+    dr._input?.cancel();
+    dr.boxDrag = null;
+  }
+  if (dr.boxSelected) setDrawBoxSelection([]);
   if (id !== STATE.draw.selectedId) hideMonitorInput();
   // 换选/取消选中即结束数值编辑 (已输入的数值保留, 无效输入才回退)
   if (STATE.draw._priceEdit && STATE.draw._priceEdit.id !== id) closePriceInput(false);
@@ -9849,6 +9997,11 @@ function rememberDrawPoints(d) {
 function onDrawDelete(e) {
   const dr = STATE.draw;
   if (!dr.enabled) return false;
+  if (dr.tool === 'box') {
+    if (!dr.visible) return false;
+    if (!e.repeat && !dr.boxDrag) deleteBoxSelection();
+    return true;
+  }
   const d = getSelected();
   if (d?.type !== 'poly') return deleteSelectedDrawing();
   const i = dr.selectedPoint;
@@ -9874,6 +10027,7 @@ function onDrawDelete(e) {
 function drawUndo() {
   const dr = STATE.draw;
   if (dr.draft?.drawingId) { onDrawEscape(); return; }
+  if (dr.boxDrag) { selectDrawing(null); return; }
   if (dr.drag) {
     dr._input?.cancel();
     if (dr.drag) cancelDrawGesture(); // 无原生指针接管时，回退到 zrender 的拖动快照。
@@ -9895,11 +10049,11 @@ function drawUndo() {
   } else if (op.op === 'rect-kind') {
     const d = dr.drawings.find(x => x.id === op.id);
     if (d?.type === 'rect') d.rectKind = op.before;
-  } else if (op.op === 'del-all') {
+  } else if (op.op === 'del-all' || op.op === 'del-group') {
     dr.drawings = op.list.slice();   // 清空可撤销 (这条 op 以前被 pop 掉却没人处理)
   }
   // 撤销把选中的那条线撤掉了 → 走统一收尾; move/del 选区仍有效, 不动它
-  if (dr.selectedId && !dr.drawings.some(x => x.id === dr.selectedId)) selectDrawing(null);
+  if (dr.boxSelected || (dr.selectedId && !dr.drawings.some(x => x.id === dr.selectedId))) selectDrawing(null);
   dr.suggest = null;
   scheduleSave();
   redrawDrawings();
@@ -9955,6 +10109,7 @@ function buildPalette() {
     b.className = 'dp-btn' + (STATE.draw.tool === t.id ? ' active' : '');
     b.textContent = t.icon;
     b.title = t.title;
+    if (t.id === 'box') b.setAttribute('aria-label', '框选');
     b.dataset.tool = t.id;
     b.addEventListener('click', () => setDrawTool(t.id));
     pal.appendChild(b);
@@ -9988,7 +10143,7 @@ function setDrawTool(tool) {
   clearSelectedSegment();
   STATE.draw._pointer = null;
   STATE.draw._hover = null;   // 换工具即失效, 免得上一工具的跟手虚线残留
-  if (tool !== 'select') selectDrawing(null);
+  if (tool !== 'select' || STATE.draw.boxDrag || STATE.draw.boxSelected) selectDrawing(null);
   document.querySelectorAll('#draw-palette .dp-btn[data-tool]').forEach(b => {
     b.classList.toggle('active', b.dataset.tool === tool);
   });
@@ -10059,8 +10214,10 @@ async function drillIntoPolySegment() {
   const a = drawing.points[hit.segmentIndex], b = drawing.points[hit.segmentIndex + 1];
   const fail = message => showToast(`无法跳到 ${target.label}：${message}`, { type: 'err' });
   if (!a || !b || !a.t || !b.t) { fail('线段端点位于预测区或缺少交易时间'); return; }
+  const range = Drawings.polyDrillRange(a, b, ctx);
+  if (!range) { fail('无法定位线段端点的历史行情'); return; }
   const ai = Drawings.polyAnchorIdx(a, ctx), bi = Drawings.polyAnchorIdx(b, ctx);
-  const start = ctx.dateMap.dates[Math.min(ai, bi)], end = ctx.dateMap.dates[Math.max(ai, bi)];
+  const start = ctx.dateMap.dates[range[0]], end = ctx.dateMap.dates[range[1]];
   if (!start || !end) { fail('无法定位线段端点的历史行情'); return; }
   if (target.period !== '1d') {
     // 30 分钟柱以结束时间标记，校验需包含它的整根区间。
@@ -10113,6 +10270,23 @@ async function drillIntoPolySegment() {
       positionDrawMenu();
     }
   }
+}
+
+function insertPolyPoint() {
+  const dr = STATE.draw, d = getSelected(), hit = dr.selectedSegment;
+  if (!dr.enabled || !dr.visible || dr.tool !== 'select' || dr.draft || d?.type !== 'poly' || !hit) return;
+  const ctx = drawCtx(), P = ctx && drawMapper();
+  if (!P) return;
+  const point = Drawings.polySegmentMidpoint(d, hit.segmentIndex, P, ctx);
+  if (!point) return;
+  const index = hit.segmentIndex + 1;
+  rememberDrawPoints(d);
+  d.points = [...d.points.slice(0, index), point, ...d.points.slice(index)];
+  clearSelectedSegment();
+  dr.selectedPoint = index;
+  positionDrawMenu();
+  scheduleSave();
+  redrawDrawings();
 }
 
 function markDrilledSegment({ data, ownerId, direction, title, sourceDrawingId, segmentKey, uniqueInterval }) {
@@ -10208,6 +10382,8 @@ function buildDrawMenu() {
     openMonitorInput(d);
   });
   document.getElementById('dm-delete').addEventListener('click', () => deleteSelectedDrawing());
+  document.getElementById('draw-box-delete').addEventListener('click', deleteBoxSelection);
+  document.getElementById('dm-poly-insert').addEventListener('click', insertPolyPoint);
   document.getElementById('dm-poly-drill').addEventListener('click', drillIntoPolySegment);
   document.getElementById('dm-poly-continue').addEventListener('click', () => {
     const d = getSelected();
@@ -10432,6 +10608,15 @@ function positionDrawMenu() {
   const draft = STATE.draw.draft;
   const continuing = d.type === 'poly' && draft?.drawingId === d.id;
   const segment = STATE.draw.selectedSegment;
+  const insertButton = document.getElementById('dm-poly-insert');
+  const canInsert = d.type === 'poly' && segment && !draft && STATE.draw.tool === 'select';
+  insertButton.hidden = !canInsert;
+  insertButton.disabled = !canInsert || !Drawings.polySegmentMidpoint(d, segment.segmentIndex, P, ctx);
+  if (canInsert) {
+    insertButton.title = Drawings.polySegmentNeedsLatestBar(d, segment.segmentIndex, ctx)
+      ? '右侧行情尚未加载完整，加载到最新 K 线后可加点'
+      : insertButton.disabled ? '请让线段中点进入主图再加点' : '在线段中点插入并选中折点';
+  }
   const target = segment && d.type === 'poly' && !continuing && POLY_DRILL_PERIODS[STATE.period];
   const drillButton = document.getElementById('dm-poly-drill');
   drillButton.hidden = !target;
@@ -10769,6 +10954,7 @@ function openTextInput(info, pt) {
 }
 
 function onDrawEscape() {
+  if (STATE.draw.boxDrag || STATE.draw.boxSelected) { selectDrawing(null); return true; }
   if (STATE.draw.drag) {
     cancelDrawGesture();
     if (STATE.draw._input) STATE.draw._input.cancel();

@@ -58,6 +58,9 @@
         p: p.p,
         off: (typeof p.off === 'number' && isFinite(p.off)) ? p.off : 0,
       });
+      if (d.type === 'poly' && pts[i].t && typeof p.subBar === 'number' && p.subBar > 0 && p.subBar < 1) {
+        pts[i].subBar = p.subBar;
+      }
     }
     var st = d.style || {};
     var out = {
@@ -146,6 +149,36 @@
     var i = Math.round(idx);
     var t = (i >= 0 && i <= n - 1) ? dateMap.dates[i] : null;
     return { t: t, p: price, off: i - (n - 1) };
+  }
+
+  /** 折线加点允许在两根 K 线之间。历史点相对左侧日期，未来点相对末根。 */
+  function polyPointFromIdx(idx, price, ctx) {
+    const last = ctx.n - 1;
+    const base = Math.floor(idx);
+    if (idx < 0 || idx > last) return { t: null, p: price, off: idx - last };
+    const pt = pointFromIdx(base, price, ctx.dateMap, ctx.n);
+    if (idx > base) pt.subBar = idx - base;
+    return pt;
+  }
+
+  function polySegmentNeedsLatestBar(d, index, ctx) {
+    // 无日期的端点相对最新一根 K 线，未补齐右侧行情时不能确定实际位置。
+    return !!ctx.hasMoreAfter && [d.points[index], d.points[index + 1]].some(pt => pt && !pt.t);
+  }
+
+  function polySegmentMidpoint(d, index, P, ctx) {
+    const a = d.points[index], b = d.points[index + 1];
+    if (!a || !b || polySegmentNeedsLatestBar(d, index, ctx)) return null;
+    const ai = polyAnchorIdx(a, ctx), bi = polyAnchorIdx(b, ctx);
+    if (!Number.isFinite(ai) || !Number.isFinite(bi) || (ai === bi && a.p === b.p)) return null;
+    const idx = (ai + bi) / 2;
+    // 浮点数已无法表示两个极近锚点之间的位置时，避免插入重合节点。
+    if (ai !== bi && (idx === ai || idx === bi)) return null;
+    const x = P.x(idx), y = (P.y(a.p) + P.y(b.p)) / 2;
+    if (!pointInGrid(x, y, P.grid)) return null;
+    const price = a.p === b.p ? a.p : P.priceAt(y);
+    if (!Number.isFinite(price) || (ai === bi && (price === a.p || price === b.p))) return null;
+    return polyPointFromIdx(idx, price, ctx);
   }
 
   // ── 几何工具 ──
@@ -394,7 +427,7 @@
   function segmentMacdArea(segment, bars) {
     if (!segment.dir || !segment.start.loaded || !segment.end.loaded) return null;
     let area = 0;
-    for (let i = segment.start.i; i <= segment.end.i; i++) {
+    for (let i = segment.start.barIndex; i <= segment.end.barIndex; i++) {
       const hist = bars[i]?.macd_hist;
       if (!Number.isFinite(hist)) return null;
       area += Math.max(0, hist * segment.dir);
@@ -403,13 +436,20 @@
   }
 
   function polyPoint(pt, ctx) {
-    const { dateMap } = ctx;
-    const dated = datedIdx(pt, dateMap);
-    if (dated !== undefined || pt.t == null) {
-      const i = dated ?? resolveIdx(pt, dateMap, ctx.n);
-      return { i, p: pt.p, date: dateMap.dates[i], loaded: !!ctx.bars?.[i] };
+    const { dateMap, n } = ctx;
+    const between = !!pt.subBar;
+    const i = polyAnchorIdx(pt, ctx, true);
+    if (i === undefined) {
+      const estimate = unloadedDateIdx(pt.t, dateMap);
+      // 窗口右侧的日期排在最后一根 K 线及其后的小数锚点之后。
+      return { i: estimate > n - 1 ? n : estimate, p: pt.p, date: pt.t,
+        subBar: pt.subBar, between, loaded: false };
     }
-    return { i: unloadedDateIdx(pt.t, dateMap), p: pt.p, date: pt.t, loaded: false };
+    const barIndex = Math.round(i);
+    // 对已定位的折点，段序用小数位置，悬停和 MACD 共用最近的 K 线。
+    const date = between || i <= n - 1 ? dateMap.dates[Math.floor(i)] : undefined;
+    const inside = i >= 0 && (between ? i < n - 1 : i <= n - 1);
+    return { i, p: pt.p, date, between, barIndex, loaded: inside && !!ctx.bars?.[barIndex] };
   }
 
   // 有日期的锚点可能因窗口滚动而缺失。按日期落到两根 bar 之间或窗口之外。
@@ -428,8 +468,8 @@
   }
 
   function comparePolyPoints(a, b) {
-    // 同一行情缺口内的锚点共用投影位置，仍按原日期排序。
-    return a.i - b.i || (a.date || '').localeCompare(b.date || '');
+    // 同一行情缺口内的锚点共用估算位置，继续按日期和当日的小数偏移排序。
+    return a.i - b.i || (a.date || '').localeCompare(b.date || '') || (a.subBar ?? 0) - (b.subBar ?? 0);
   }
 
   function zhongshuRegions(drawings, ctx) {
@@ -481,7 +521,7 @@
   }
 
   function segmentEndDif(segment, bars) {
-    const dif = segment.end.loaded ? bars[segment.end.i]?.macd_dif : null;
+    const dif = segment.end.loaded ? bars[segment.end.barIndex]?.macd_dif : null;
     return Number.isFinite(dif) ? dif : null;
   }
 
@@ -528,7 +568,7 @@
   function polySegmentsAt(d, idx, ctx, regions = []) {
     const segments = polySegments(d, ctx, regions);
     const references = polyReferences(segments);
-    return segments.filter(s => idx >= s.start.i && idx <= s.end.i)
+    return segments.filter(s => idx >= (s.start.barIndex ?? s.start.i) && idx <= (s.end.barIndex ?? s.end.i))
       .map(s => polySegmentStats(s, references, ctx.bars));
   }
 
@@ -574,24 +614,39 @@
     };
   }
 
-  function polyAnchorIdx(pt, ctx) {
-    return pt.t == null ? resolveIdx(pt, ctx.dateMap, ctx.n) : datedIdx(pt, ctx.dateMap);
+  function polyAnchorIdx(pt, ctx, allowMissingRight = false) {
+    if (pt.t == null) return resolveIdx(pt, ctx.dateMap, ctx.n);
+    const i = datedIdx(pt, ctx.dateMap);
+    if (i === undefined || !pt.subBar) return i;
+    if (!allowMissingRight && i + 1 >= ctx.n) return undefined;
+    return i + pt.subBar;
+  }
+
+  function polyDrillRange(a, b, ctx) {
+    if (!a?.t || !b?.t) return null;
+    const ai = polyAnchorIdx(a, ctx), bi = polyAnchorIdx(b, ctx);
+    if (!Number.isFinite(ai) || !Number.isFinite(bi)) return null;
+    return [Math.floor(Math.min(ai, bi)), Math.ceil(Math.max(ai, bi))];
   }
 
   function polyDrillSource(d, index, ctx) {
     const a = d.points[index], b = d.points[index + 1];
-    const ai = polyAnchorIdx(a, ctx), bi = polyAnchorIdx(b, ctx);
-    let segmentKey = JSON.stringify([a.t, a.p, b.t, b.p]);
+    const range = polyDrillRange(a, b, ctx);
+    const keyOf = (start, end) => {
+      const key = [start.t, start.p, end.t, end.p];
+      if (start.subBar || end.subBar) key.push(start.subBar || 0, end.subBar || 0);
+      return JSON.stringify(key);
+    };
+    let segmentKey = keyOf(a, b);
     let uniqueInterval = true;
     for (let i = 1; i < d.points.length; i++) {
-      if (i - 1 === index) continue;
+      if (i - 1 === index || !range) continue;
       const start = d.points[i - 1], end = d.points[i];
-      if (!start.t || !end.t) continue;
-      const si = polyAnchorIdx(start, ctx), ei = polyAnchorIdx(end, ctx);
-      if ((si === ai && ei === bi) || (si === bi && ei === ai)) {
+      const other = polyDrillRange(start, end, ctx);
+      if (other && other[0] === range[0] && other[1] === range[1]) {
         uniqueInterval = false;
         // 相同锚点按同一方向重复连接时，单靠锚点无法追踪原段。
-        if (start.t === a.t && start.p === a.p && end.t === b.t && end.p === b.p) segmentKey = null;
+        if (keyOf(start, end) === keyOf(a, b)) segmentKey = null;
       }
     }
     return { segmentKey, uniqueInterval };
@@ -617,8 +672,6 @@
     const segments = [];
     const segmentIndexes = [];
     const handles = Array(points.length).fill(null);
-    const { left, right, top, bottom } = P.grid;
-    const inside = p => p.x >= left && p.x <= right && p.y >= top && p.y <= bottom;
     for (let i = 1; i < points.length; i++) {
       const a = points[i - 1], b = points[i];
       if (!a || !b) continue;
@@ -627,15 +680,19 @@
       segments.push(visible);
       segmentIndexes.push(i - 1);
       // 手柄保留原锚点序号；裁剪出来的交点不能拖。
-      if (inside(a)) handles[i - 1] = a;
-      if (inside(b)) handles[i] = b;
+      if (pointInGrid(a.x, a.y, P.grid)) handles[i - 1] = a;
+      if (pointInGrid(b.x, b.y, P.grid)) handles[i] = b;
     }
     // 画线保留原连接顺序，标号按整条折线的时间顺序，缩放或缺档时也沿用全局段号。
     const numbersByIndex = [];
     if (segmentIndexes.length) {
       polySegmentsInTimeOrder(d, ctx).forEach(({ index }, rank) => { numbersByIndex[index] = rank + 1; });
     }
-    return { kind: 'poly', segments, segmentIndexes, segmentNumbers: segmentIndexes.map(i => numbersByIndex[i]), handles };
+    return { kind: 'poly', points, segments, segmentIndexes, segmentNumbers: segmentIndexes.map(i => numbersByIndex[i]), handles };
+  }
+
+  function pointInGrid(x, y, { left, right, top, bottom }) {
+    return x >= left && x <= right && y >= top && y <= bottom;
   }
 
   function geom(d, P, ctx) {
@@ -747,6 +804,76 @@
       case 'position': return g.handles;
     }
     return [];
+  }
+
+  /** 框选用图形本身的边界。有限图形用裁剪前的坐标，防止选中只露出一部分的画线。 */
+  function selectionBounds(d, P, ctx, measureText) {
+    if (d.type !== 'hline' && d.type !== 'poly'
+        && d.points.some(p => p.t && datedIdx(p, ctx.dateMap) === undefined)) return null;
+    const g = geom(d, P, ctx);
+    if (!g) return null;
+    const { left, right, top, bottom } = P.grid;
+    const pts = [];
+    const add = (x, y) => pts.push({ x, y });
+    switch (g.kind) {
+      case 'hline':
+        add(left, g.y); add(right, g.y);
+        break;
+      case 'vline':
+        add(g.x, top); add(g.x, bottom);
+        break;
+      case 'seg':
+        if (!g.c) return null;
+        pts.push(g.raw1, g.raw2);
+        add(g.c[0], g.c[1]); add(g.c[2], g.c[3]);
+        if (g.arrow && g.c[2] !== g.c[0]) {
+          const head = arrowHead(...g.c, 4 + d.style.width * 3);
+          add(head.lx, head.ly); add(head.rx, head.ry);
+        }
+        break;
+      case 'poly':
+        if (!g.segments.length) return null;
+        // 缺失锚点会断开折线，但相邻的已定位顶点仍须计入边界。
+        for (const pt of g.points) if (pt) pts.push(pt);
+        break;
+      case 'rect':
+        add(g.x, g.y); add(g.x + g.w, g.y + g.h);
+        break;
+      case 'channel':
+        pts.push(g.a, g.b);
+        add(g.a.x + g.dx, g.a.y + g.dy); add(g.b.x + g.dx, g.b.y + g.dy);
+        break;
+      case 'fib':
+        add(g.xStart, g.levels[0].y); add(g.xEnd, g.levels.at(-1).y);
+        break;
+      case 'regression':
+        for (const [a, b] of [[g.up1, g.up2], [g.mid1, g.mid2], [g.lo1, g.lo2]]) {
+          pts.push(a);
+          if (d.extendRight) {
+            const clipped = clipSeg(a.x, a.y, b.x, b.y, P.grid);
+            if (clipped) add(clipped[2], clipped[3]);
+          } else pts.push(b);
+        }
+        pts.push(...g.handles);
+        break;
+      case 'position':
+        add(g.x1, Math.min(g.entryY, g.targetY, g.stopY));
+        add(g.x1 + Math.max(g.x2 - g.x1, 10), Math.max(g.entryY, g.targetY, g.stopY));
+        break;
+      case 'text': {
+        const size = measureText(g.text || ' ');
+        add(g.x - (size.actualBoundingBoxLeft ?? 0), g.y - (size.actualBoundingBoxAscent ?? 13));
+        add(g.x + (size.actualBoundingBoxRight ?? size.width), g.y + (size.actualBoundingBoxDescent ?? 0));
+        break;
+      }
+    }
+    if (!pts.length || pts.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y))) return null;
+    const bounds = { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity };
+    for (const { x, y } of pts) {
+      bounds.left = Math.min(bounds.left, x); bounds.right = Math.max(bounds.right, x);
+      bounds.top = Math.min(bounds.top, y); bounds.bottom = Math.max(bounds.bottom, y);
+    }
+    return bounds;
   }
 
   /** 悬停按图形占位测试，端点手柄由调用方按选中状态检查。 */
@@ -905,7 +1032,8 @@
   }
 
   /** 磁吸: 在指针附近的 bar 极值 (开高低收) 中找 ≤tolPx 的最近价格 */
-  function snap(klines, idxF, price, P, tolPx) {    var n = klines.length;
+  function snap(klines, idxF, price, P, tolPx, keepFraction = false) {
+    var n = klines.length;
     var base = Math.round(idxF);
     var best = null;
     for (var di = -1; di <= 1; di++) {
@@ -923,7 +1051,7 @@
       }
     }
     if (best) return { idx: best.idx, price: best.price };
-    return { idx: Math.max(0, Math.min(n - 1 + FUTURE_BARS, base)), price: price };
+    return { idx: Math.max(0, Math.min(n - 1 + FUTURE_BARS, keepFraction ? idxF : base)), price: price };
   }
 
   return {
@@ -941,6 +1069,9 @@
     periodBucket: periodBucket,
     resolveIdx: resolveIdx,
     pointFromIdx: pointFromIdx,
+    polyPointFromIdx: polyPointFromIdx,
+    polySegmentNeedsLatestBar: polySegmentNeedsLatestBar,
+    polySegmentMidpoint: polySegmentMidpoint,
     pointSegDist: pointSegDist,
     clipSeg: clipSeg,
     arrowHead: arrowHead,
@@ -960,10 +1091,12 @@
     zhongshuSegments: zhongshuSegments,
     polyAnchorIdx: polyAnchorIdx,
     polyDrillSource: polyDrillSource,
+    polyDrillRange: polyDrillRange,
     rrOf: rrOf,
     geom: geom,
     handlesOf: handlesOf,
     hitTest: hitTest,
+    selectionBounds: selectionBounds,
     snap: snap,
   };
 });

@@ -67,6 +67,11 @@ t = setup(); t.send('pointerdown'); t.adapter.dispose();
 assert.equal(t.captures.size,0); assert.equal(t.log.at(-1)[0],'cancel');
 t = setup(); t.send('pointerdown'); t.send('pointerup');
 assert.ok(!t.send('dblclick').stopped); // other double-clicks still reach zrender
+assert.ok(t.send('mousedown').stopped); // compatibility events from the captured gesture
+t.state.owns = false;
+assert.ok(!t.send('pointerdown', {pointerType:'mouse', pointerId:2}).stopped);
+assert.ok(!t.send('mousedown').stopped); // a new gesture outside the owned region
+assert.ok(!t.send('mousemove').stopped);
 t = setup();
 t.el.setPointerCapture = () => { throw new Error('InvalidPointerId'); };
 assert.ok(!t.send('pointerdown').stopped);

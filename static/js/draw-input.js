@@ -36,7 +36,10 @@
         cancel({handoff: true}); // 取消未确认的落点，放行捏合。
         return;
       }
-      if (!api.enabled() || e.button !== 0 || e.isPrimary === false) return;
+      if (e.button !== 0 || e.isPrimary === false) return;
+      // 新手势及其兼容鼠标/触摸事件不属于上一次捕获。
+      suppressUntil = 0;
+      if (!api.enabled()) return;
       const ev = eventAt(e);
       if (!api.owns(ev)) return;
       try { el.setPointerCapture(e.pointerId); }

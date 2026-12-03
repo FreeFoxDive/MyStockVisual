@@ -74,11 +74,133 @@ window.addEventListener('load', async () => {
     function mouseClicks(pos, ...counts) {
       return counts.flatMap(count => ['mousePressed', 'mouseReleased'].map(type => mouseButton(type, pos, count)));
     }
+    function mouseDrag(start, end) {
+      return mouse([mouseButton('mousePressed', start),
+        { type: 'mouseMoved', x: end.clientX, y: end.clientY, buttons: 1 },
+        mouseButton('mouseReleased', end)]);
+    }
 
     clickPoint(3, 9.8);
     assert(STATE.draw.selectedId === drawing.id && STATE.draw.selectedPoint === null, 'select line body');
     key('Delete');
     assert(JSON.stringify(drawing.points) === original && hasLine(drawing.id), 'body Delete must keep polyline');
+
+    const insert = document.getElementById('dm-poly-insert');
+    assert(!insert.hidden && !insert.disabled, 'selected segment offers insertion');
+    insert.click();
+    const midway = drawing.points[1];
+    assert(drawing.points.length === 4 && midway.t === '2026-10-04' && midway.subBar === 0.5
+      && Math.abs(midway.p - 10) < 1e-8 && STATE.draw.selectedPoint === 1 && !STATE.draw.selectedSegment,
+      'insert and select a fractional midpoint');
+    assert(insert.hidden, 'point selection hides the segment insertion button');
+    flushPendingSave();
+    await waitFor(() => !drawingWrites.has(symbol + ':1d'), 'saved midpoint');
+    const saved = await fetch('/api/drawings?symbol=' + symbol + '&period=1d', { cache: 'no-store' });
+    const restored = Drawings.normalize((await saved.json()).drawings[0]);
+    assert(restored.points[1].subBar === 0.5 && Drawings.polyAnchorIdx(restored.points[1], drawCtx()) === 3.5,
+      'stored midpoint reloads at the same between-candle position');
+    const magnet = STATE.draw.magnet;
+    STATE.draw.magnet = false;
+    pointer('pointerdown', coords(3.5, 10));
+    pointer('pointermove', coords(3.75, 10.15));
+    pointer('pointerup', coords(3.75, 10.15));
+    STATE.draw.magnet = magnet;
+    assert(Math.abs(drawing.points[1].subBar - 0.75) < 1e-6, 'drag an inserted point between candles');
+    key('z', document, { ctrlKey: true });
+    clickPoint(3.5, 10);
+    key('Delete');
+    assert(JSON.stringify(drawing.points) === original, 'Delete removes the inserted node');
+    key('z', document, { ctrlKey: true });
+    key('z', document, { ctrlKey: true });
+    assert(JSON.stringify(drawing.points) === original, 'undo restores the line before insertion');
+
+    const boxCtx = drawCtx();
+    const anchor = (i, p) => Drawings.pointFromIdx(i, p, boxCtx.dateMap, boxCtx.n);
+    const forecastLine = Drawings.createDrawing('poly', [anchor(boxCtx.n - 4, 9.4), anchor(boxCtx.n, 10.6)]);
+    STATE.draw.drawings = [forecastLine];
+    const data = STATE.klineData, segmentMore = data.segment_more;
+    data.segment_more = { after: true };
+    clickPoint(boxCtx.n - 2, 10);
+    assert(!insert.hidden && insert.disabled && insert.title.includes('右侧行情'),
+      'the predicted endpoint needs the latest K line before midpoint insertion');
+    insertPolyPoint();
+    assert(forecastLine.points.length === 2, 'an insertion command cannot bypass the incomplete-history guard');
+    data.segment_more = segmentMore;
+    positionDrawMenu();
+    assert(!insert.disabled, 'midpoint insertion is available once the latest K line is known');
+    selectDrawing(null);
+
+    const note = Drawings.createDrawing('text', [anchor(4, 9.7)], { text: 'box' });
+    const partial = Drawings.createDrawing('rect', [anchor(7, 10.7), anchor(10, 9.5)]);
+    STATE.draw.drawings = [drawing, partial, note];
+    const boxTool = document.querySelector('[data-tool="box"]');
+    const boxMenu = document.getElementById('draw-box-menu');
+    const upper = coords(1.4, 10.95), lower = coords(8.6, 9.15);
+    const dragBox = (type, start, end) => {
+      pointer('pointerdown', start, type);
+      pointer('pointermove', end, type);
+      pointer('pointerup', end, type);
+    };
+    boxTool.click();
+    assert(!drawPanLocked() && !STATE.draw.selectedId, 'box tool leaves chart-wide pan enabled');
+    dragBox('touch', lower, upper);
+    assert(!boxMenu.hidden && STATE.draw.boxSelected?.has(drawing.id) && STATE.draw.boxSelected?.has(note.id)
+      && !STATE.draw.boxSelected?.has(partial.id) && document.getElementById('draw-box-count').textContent.includes('2'),
+      'reverse touch drag selects both fully enclosed drawings');
+    key('Escape');
+    assert(boxMenu.hidden && STATE.draw.tool === 'box', 'Escape clears the group');
+    pointer('pointerdown', upper, 'touch');
+    pointer('pointermove', lower, 'touch');
+    pointer('pointercancel', lower, 'touch');
+    assert(!STATE.draw.boxDrag && boxMenu.hidden, 'cancelled touch drag publishes no selection');
+
+    delete dom.setPointerCapture;
+    await mouseDrag(upper, lower);
+    dom.setPointerCapture = () => {};
+    assert(!boxMenu.hidden && STATE.draw.boxSelected?.size === 2, 'native mouse box selection');
+    document.getElementById('draw-box-delete').click();
+    assert(STATE.draw.drawings.length === 1 && STATE.draw.drawings[0] === partial && boxMenu.hidden,
+      'batch deletion keeps a partially enclosed rectangle');
+    key('z', document, { ctrlKey: true });
+    assert(STATE.draw.drawings.map(d => d.id).join() === [drawing.id, partial.id, note.id].join(),
+      'one undo restores original order');
+    dragBox('mouse', upper, lower);
+    key('Backspace');
+    assert(STATE.draw.drawings.length === 1 && STATE.draw.drawings[0] === partial, 'Backspace deletes the group');
+    key('z', document, { ctrlKey: true });
+
+    const missing = { t: '2026-09-30', p: 9.4 };
+    const historyPolyline = Drawings.createDrawing('poly', [missing, ...drawing.points]);
+    const outsideVertex = Drawings.createDrawing('poly', [anchor(10, 10), missing, ...drawing.points]);
+    STATE.draw.drawings = [historyPolyline, outsideVertex, partial];
+    dragBox('mouse', upper, lower);
+    assert(!boxMenu.hidden && STATE.draw.boxSelected?.size === 1 && STATE.draw.boxSelected.has(historyPolyline.id),
+      'an unloaded anchor allows selection only when every positioned vertex is enclosed');
+    key('Delete');
+    assert(STATE.draw.drawings.length === 2 && STATE.draw.drawings[0] === outsideVertex
+      && STATE.draw.drawings[1] === partial, 'group deletion keeps the polyline with a known outside vertex');
+    key('z', document, { ctrlKey: true });
+    assert(STATE.draw.drawings[0] === historyPolyline, 'undo restores the full polyline with its older anchor');
+
+    STATE.draw.drawings = [drawing];
+    const zoom = () => chartModel().getComponent('dataZoom', 0).option;
+    const { startValue, endValue } = zoom();
+    STATE.chart.dispatchAction({ type: 'dataZoom', startValue: 2, endValue: 11 });
+    const [mainGrid, subGrid] = STATE._gridRects;
+    const chartBox = dom.getBoundingClientRect();
+    const posIn = (grid, fraction, y) => ({ clientX: chartBox.left + grid.left + (grid.right - grid.left) * fraction,
+      clientY: chartBox.top + grid.top + (grid.bottom - grid.top) * y });
+    assert(chartModel().getComponent('dataZoom', 1).option.show, 'the zoom slider stays visible in box mode');
+    delete dom.setPointerCapture;
+    await mouseDrag(posIn(mainGrid, 0.7, 0.3), posIn(mainGrid, 0.45, 0.6));
+    assert(zoom().startValue === 2, 'dragging the main grid in box mode does not pan');
+    await mouseDrag(posIn(subGrid, 0.7, 0.5), posIn(subGrid, 0.45, 0.5));
+    await waitFor(() => zoom().startValue > 2, 'native subchart drag pans in box mode');
+    dom.setPointerCapture = () => {};
+    STATE.chart.dispatchAction({ type: 'dataZoom', startValue, endValue });
+    key('Escape');
+    assert(STATE.draw.tool === 'select' && !drawPanLocked(), 'Escape from an empty box tool restores ordinary panning');
+
     clickPoint(5, 10.6);
     assert(STATE.draw.selectedPoint === 1 && JSON.stringify(drawing.points) === original, 'node selection moves no points');
     const arcs = [], arc = canvas.arc;
