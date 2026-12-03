@@ -133,6 +133,7 @@ class ChartBrowserTest(unittest.TestCase):
             "1m": ("2026-10-08 10:01", "2026-10-08 10:15"),
         }
         second_minute_range = ("2026-10-15 10:00", "2026-10-16 15:00")
+        second_five_minute_range = ("2026-10-12 14:25", "2026-10-13 10:00")
         drill_dates = {
             "1M": ["2026-08-31", "2026-09-30", "2026-10-30", "2026-11-30"],
             "1w": ["2026-09-25", "2026-10-02", "2026-10-09", "2026-10-16", "2026-10-22"],
@@ -150,7 +151,7 @@ class ChartBrowserTest(unittest.TestCase):
             "1w": [("2026-10-16", 10.6), ("2026-10-02", 9.4), ("2026-09-25", 10)],
             "1d": [("2026-10-08", 10.6), ("2026-10-12", 9.4), ("2026-10-15", 9.6), ("2026-10-16", 10.5),
                    ("2026-10-15", 10.9)],
-            "30m": [("2026-10-08 10:30", 9.4), ("2026-10-12 14:30", 10.6)],
+            "30m": [("2026-10-08 10:30", 9.4), ("2026-10-12 14:30", 10.6), ("2026-10-13 10:00", 9.7)],
         }.items():
             drawings = [{
                 "id": "drill-" + period, "type": "poly", "points": [{"t": t, "p": p} for t, p in anchors],
@@ -228,7 +229,7 @@ class ChartBrowserTest(unittest.TestCase):
             if not path.startswith("/api/") or path.startswith("/api/auth/"):
                 return None
             symbol = request.args.get("symbol", "")
-            if path == "/api/drawings/drill":
+            if path in ("/api/drawings/drill", "/api/drawings/source"):
                 return None
             if path == "/api/drawings":
                 if request.method == "GET" and symbol in fail_once:
@@ -249,12 +250,26 @@ class ChartBrowserTest(unittest.TestCase):
                         "meta": {"adjust": "forward", "session_phase": "closed"},
                     }
                     if source_period := request.args.get("source_period"):
+                        if trades.DRAWING_PARENT_PERIODS.get(source_period) == period:
+                            assert request.args["segment_exact"] == "1"
+                            payload["segment_window"] = {"first": request.args["segment_start"],
+                                                         "last": request.args["segment_end"]}
+                            if period == "1d" and request.args["segment_end"] == "2026-10-16":
+                                if request.args.get("segment_next") == "1":
+                                    payload["segment_window"]["last"] = "2026-10-19"
+                                else:
+                                    payload["rows"].pop()  # The initial window ends at the saved anchor.
+                            payload["segment_more"] = {"before": True, "after": True}
+                            return jsonify(payload)
                         drill_queries.append((source_period, period, request.args["segment_start"], request.args["segment_end"]))
                         if source_period in fail_drills_once:
                             fail_drills_once.remove(source_period)
                             return jsonify(error="测试用历史行情失败"), 503
                         payload["segment_window"] = dict(zip(("first", "last"), drill_ranges[period]))
                         payload["segment_more"] = {"before": True, "after": True}
+                        if period == "5m" and request.args["segment_end"] == "2026-10-13 10:00":
+                            payload["segment_window"] = dict(zip(("first", "last"), second_five_minute_range))
+                            payload["rows"].append(["2026-10-13 10:00", 10, 10.1, 11, 9, 100, 1010])
                         if period == "30m" and (request.args["segment_start"] == "2026-10-15"
                                                 or request.args.get("segment_exact") == "1"):
                             payload["segment_window"] = dict(zip(("first", "last"), second_minute_range))
@@ -371,7 +386,7 @@ class ChartBrowserTest(unittest.TestCase):
             ("1d", [("周K 第 2 段", "#f56c6c", drill_ranges["1d"], (12, 8))]),
             ("30m", [("日K 第 1 段", "#67c23a", drill_ranges["30m"], (12, 8)),
                      ("日K 第 4 段", "#f56c6c", second_minute_range, (11, 9))]),
-            ("5m", []),
+            ("5m", [("30 分钟 第 2 段", "#67c23a", second_five_minute_range, (11, 8))]),
             ("1m", [("5 分钟 第 1 段", "#f56c6c", drill_ranges["1m"], (12, 8))]),
         ):
             rectangles = [d for d in trades.get_chart_drawings(first, drill_symbol, period) if d.get("coverBars")]

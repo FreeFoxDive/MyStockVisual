@@ -3652,6 +3652,7 @@ def list_recent_screener_runs(limit=20):
 CHART_DRAWINGS_MAX = 500          # 单 (symbol, period) 画线数量上限
 _CHART_DRAWINGS_BYTES = 512 * 1024  # JSON 序列化大小上限
 DRAWING_DRILL_PERIODS = {"1M": "1w", "1w": "1d", "1d": "30m", "30m": "5m", "5m": "1m"}
+DRAWING_PARENT_PERIODS = {child: parent for parent, child in DRAWING_DRILL_PERIODS.items()}
 _DRILL_LABELS = {"1M": "月K", "1w": "周K", "1d": "日K", "30m": "30 分钟", "5m": "5 分钟"}
 
 
@@ -3684,6 +3685,15 @@ def get_chart_drawing_snapshot(user_id, symbol, period):
 
 def get_chart_drawings(user_id, symbol, period):
     return get_chart_drawing_snapshot(user_id, symbol, period)[0]
+
+
+def get_chart_drawing_view(user_id, symbol, period):
+    scope = (user_id, symbol, period)
+    with closing(get_conn()) as conn:
+        conn.execute("BEGIN")
+        drawings, revision, _ = _read_drawings(conn, scope)
+        sources = _drawing_sources(conn, scope, drawings)
+        return drawings, revision, sorted(sources)
 
 
 def _drawing_payload(drawings):
@@ -3918,6 +3928,38 @@ def get_drawing_drill(user_id, symbol, source_period, key, revision):
     with closing(get_conn()) as conn:
         conn.execute("BEGIN")
         return _drill_state(conn, (user_id, symbol, source_period), key, revision)[4]
+
+
+def _drawing_sources(conn, scope, drawings):
+    parent_period = DRAWING_PARENT_PERIODS.get(scope[2])
+    rectangles = {key: drawing for key, drawing in _drawing_ids(drawings).items()
+                  if drawing.get("type") == "rect" and drawing.get("coverBars") and drawing.get("sourceDrawingId")}
+    if not parent_period or not rectangles:
+        return {}
+    parent_scope = (*scope[:2], parent_period)
+    parents, revision, _ = _read_drawings(conn, parent_scope)
+    segments = _poly_segments(parents)
+    links = _parent_links(conn, parent_scope)
+    related = [link for link in links if link["child_period"] == scope[2] and link["child_id"] in rectangles]
+    keys = {link["child_id"]: _link_key(link) for link in related
+            if link["automatic"] and link["primary_link"] and link["active"]}
+    linked_ids = {link["child_id"] for link in related}
+    bound_keys = {_link_key(link) for link in links}
+    for key, rectangle in _legacy_links(segments, list(rectangles.values()), linked_ids):
+        if key not in bound_keys:
+            keys[rectangle["id"]] = key
+    return {child_id: {"period": parent_period, "revision": revision, "drawing_id": key[0],
+                       "start_id": key[1], "end_id": key[2], "points": segments[key]}
+            for child_id, key in keys.items() if key in segments}
+
+
+def get_drawing_source(user_id, symbol, child_period, rectangle_id):
+    scope = (user_id, symbol, child_period)
+    with closing(get_conn()) as conn:
+        conn.execute("BEGIN")
+        children, _, _ = _read_drawings(conn, scope)
+        rectangle = _drawing_ids(children).get(rectangle_id)
+        return _drawing_sources(conn, scope, [rectangle]).get(rectangle_id)
 
 
 def _drill_window(dates, period):

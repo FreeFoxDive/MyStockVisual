@@ -496,6 +496,7 @@ window.addEventListener('load', async () => {
         'drill source ' + period);
     }
     const menu = document.getElementById('dm-poly-drill');
+    const sourceButton = document.getElementById('dm-rect-source');
     const rectangles = () => STATE.draw.drawings.filter(d => d.type === 'rect' && d.rectKind === 'normal');
     const clickChartAt = chartGesture;
     function selectSegment(pointerType, index = 0) {
@@ -669,11 +670,16 @@ window.addEventListener('load', async () => {
     const weeklyCtx = drawCtx(), weeklyMapper = drawMapper();
     selectDrawing(weeklyFrame.id);
     const [weeklyHandle] = Drawings.handlesOf(weeklyFrame, weeklyMapper, weeklyCtx);
-    chartGesture(weeklyHandle.x, weeklyHandle.y, 'mouse', null,
-      [weeklyMapper.x(weeklyCtx.dateMap.map['2026-09-25']), weeklyHandle.y]);
+    const weeklyPrices = weeklyFrame.points.map(point => point.p);
+    // Start slightly off-center to reproduce the same price drift on any display.
+    const dragY = weeklyHandle.y + 0.5;
+    chartGesture(weeklyHandle.x, dragY, 'mouse', null,
+      [weeklyMapper.x(weeklyCtx.dateMap.map['2026-09-25']), dragY]);
     STATE.draw.magnet = weeklyMagnet;
     const weeklyDates = pointDates(weeklyFrame.points);
     assert(weeklyDates === '2026-09-25,2026-10-22', 'move a weekly frame endpoint');
+    assert(weeklyFrame.points.every((point, index) => point.p === weeklyPrices[index]),
+      'horizontal handle drag preserves exact rectangle prices');
     await changePeriod('1M');
     selectSegment('mouse');
     document.getElementById('dm-delete').click();
@@ -895,6 +901,9 @@ window.addEventListener('load', async () => {
     document.body.appendChild(frame);
     try {
       await waitFor(() => frame.dataset.drillReloaded, 'moved rectangle after opening a fresh chart');
+      frame.dataset.reopenChild = 'true';
+      frame.src = '/?symbol=' + symbol + '&period=30m';
+      await waitFor(() => frame.dataset.sourceReloaded, 'jump to source directly from a fresh child chart');
     } finally {
       frame.remove();
     }
@@ -965,9 +974,109 @@ window.addEventListener('load', async () => {
     });
     assert(!rectangles().length, 'switching to the child chart reflects the parent cascade immediately');
     const afterDelete = await (await fetch(sourceUrl)).json();
+    const restoredPoint = beforeDelete.drawings.find(d => d.id === source.id).points[4];
+    restoredPoint.subBar = 0.5;
+    restoredPoint.p = 25;
     const restored = await fetch('/api/drawings', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...beforeDelete, revision: afterDelete.revision }) });
     assert(restored.ok, 'restore parent fixture after switching charts');
+
+    const splitDrawings = structuredClone(beforeDelete.drawings);
+    const splitPoints = splitDrawings.find(d => d.id === source.id).points;
+    splitPoints.splice(4, 0, { ...splitPoints[3], nodeId: 'split-source' });
+    const split = await fetch('/api/drawings', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...beforeDelete, drawings: splitDrawings, revision: (await restored.json()).revision }) });
+    assert(split.ok, 'split the segment that created a shared rectangle');
+    await changePeriod('1d');
+    await changePeriod('30m');
+    assert(rectangles().some(rect => rect.id === second.id), 'secondary link keeps the shared rectangle');
+    selectDrawing(second.id);
+    assert(sourceButton.hidden, 'shared rectangle hides return when its generating segment is gone');
+    const reunited = await fetch('/api/drawings', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...beforeDelete, revision: (await split.json()).revision }) });
+    assert(reunited.ok, 'restore the generating segment');
+
+    await changePeriod('1d');
+    await changePeriod('30m');
+    selectDrawing(second.id);
+    assert(!sourceButton.hidden, 'restored rectangle offers return');
+    const realFetch = window.fetch;
+    let releaseReturn, returnSignal;
+    window.fetch = async (url, options) => {
+      if (url.startsWith('/api/kline?') && url.includes('source_period=30m')) {
+        if (!releaseReturn) return new Response(JSON.stringify({ error: '测试用父周期行情失败' }), { status: 503 });
+        returnSignal = options.signal;
+        await new Promise(resolve => { releaseReturn = resolve; });
+      }
+      return realFetch(url, options);
+    };
+    try {
+      const childData = STATE.klineData;
+      sourceButton.click();
+      await waitFor(() => document.getElementById('toast-box').textContent.includes('测试用父周期行情失败'),
+        'parent history failure toast');
+      assert(STATE.klineData === childData && STATE.draw.selectedId === second.id, 'failed return preserves child and selection');
+      releaseReturn = () => {};
+      sourceButton.click();
+      await waitFor(() => returnSignal, 'parent history request started');
+      selectDrawing(first.id);
+      assert(returnSignal.aborted, 'selecting another rectangle cancels return');
+      releaseReturn();
+      await pause(50);
+      assert(STATE.klineData === childData && STATE.draw.selectedId === first.id, 'cancelled return preserves the new selection');
+    } finally {
+      releaseReturn?.();
+      window.fetch = realFetch;
+    }
+
+    await changePeriod('5m');
+    selectDrawing(outerRect.id);
+    assert(sourceButton.hidden, 'manually drawn rectangle reused for a drill has no return button');
+    await changePeriod('30m');
+    selectSegment('mouse', 1);
+    clickDrill();
+    await checkDestination('5m');
+
+    for (const [child, parent, index, label] of [
+      ['5m', '30m', 1, '30 分钟'], ['30m', '1d', 3, '日K'], ['1m', '5m', 0, '5 分钟'],
+      ['1d', '1w', 0, '周K'], ['1w', '1M', 0, '月K'],
+    ]) {
+      if (STATE.period !== child) await changePeriod(child);
+      const rectangle = child === '30m' ? rectangles().find(rect => rect.id === second.id)
+        : rectangles().find(rect => rect.coverBars);
+      selectDrawing(rectangle.id);
+      assert(!sourceButton.hidden && sourceButton.textContent === '跳回' + label + '折线', child + ' offers the return action');
+      sourceButton.click();
+      await checkDestination(parent);
+      assert(STATE.draw.selectedId === 'drill-' + parent && STATE.draw.selectedSegment?.segmentIndex === index,
+        child + ' selects the generating parent segment');
+      const geometry = Drawings.geom(getSelected(), drawMapper(), drawCtx());
+      assert(geometry.handles[index] && geometry.handles[index + 1], child + ' keeps both endpoints in view');
+      assert(!STATE.draw.undo.length, 'a return creates no undo entry');
+      if (parent === '1d') {
+        assert(STATE.klineData.segment_window.last === '2026-10-19', 'return fits the full fractional anchor');
+        const handle = geometry.handles[index + 1];
+        const startY = Math.max(handle.y, drawMapper().grid.top + 1);
+        const oldMagnet = STATE.draw.magnet;
+        STATE.draw.magnet = false;
+        chartGesture(handle.x, startY, 'mouse', () => {
+          assert(STATE.draw.drag?.ptIdx === index + 1 && STATE.klineData._segmentFocus,
+            'pressing the high endpoint keeps the price axis expanded');
+        }, [handle.x, startY + 25]);
+        STATE.draw.magnet = oldMagnet;
+        const editedPoint = getSelected().points[index + 1];
+        assert(editedPoint.p < 25 && editedPoint.p > 12, 'drag moves the endpoint above the candle price range');
+        assert(STATE.draw.undo.at(-1)?.op === 'move', 'high endpoint drag creates an undo entry');
+        flushPendingSave();
+        await drawingWrites.get(symbol + ':1d');
+        const savedParent = await (await fetch(sourceUrl)).json();
+        assert(savedParent.drawings.find(d => d.id === source.id).points[index + 1].p === editedPoint.p,
+          'dragged high endpoint is saved');
+        selectDrawing(null);
+        assert(!STATE.klineData._segmentFocus, 'deselecting clears the expanded price axis');
+      }
+    }
+
     await changePeriod('1d');
     premiumPanel.checked = wasPremiumEnabled;
     toggleDrawMode();
@@ -976,6 +1085,17 @@ window.addEventListener('load', async () => {
   try {
     if (window.top !== window && window.frameElement.dataset.drill) {
       const expected = JSON.parse(window.frameElement.dataset.drill);
+      if (window.frameElement.dataset.reopenChild) {
+        await waitFor(() => STATE.draw._loadedKey === '510300.SH:30m' && drawMapper(), 'fresh child chart');
+        if (!STATE.draw.enabled) toggleDrawMode();
+        selectDrawing(expected.id);
+        document.getElementById('dm-rect-source').click();
+        await waitFor(() => STATE.draw._loadedKey === '510300.SH:1d', 'jump to source after reload');
+        assert(STATE.draw.selectedSegment?.segmentIndex === expected.index
+          && STATE.klineData.segment_window.first === '2026-10-15', 'fresh child view returns to the original parent segment');
+        window.frameElement.dataset.sourceReloaded = 'true';
+        return;
+      }
       await waitFor(() => STATE.draw._loadedKey === '510300.SH:1d' && drawMapper(), 'fresh parent chart');
       if (!STATE.draw.enabled) toggleDrawMode();
       const source = STATE.draw.drawings.find(d => d.id === 'drill-1d');

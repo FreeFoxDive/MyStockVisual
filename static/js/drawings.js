@@ -1070,6 +1070,7 @@
     regressionFit: regressionFit,
     measureStats: measureStats,
     polySegmentsAt: polySegmentsAt,
+    polySegmentsInTimeOrder: polySegmentsInTimeOrder,
     polyDivergenceDirections: polyDivergenceDirections,
     zhongshuRegions: zhongshuRegions,
     zhongshuSegments: zhongshuSegments,

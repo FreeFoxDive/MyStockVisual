@@ -42,7 +42,7 @@ class DrawingsApiTest(unittest.TestCase):
     def setUpClass(cls):
         import security
         import trades
-        # 整套测试共用进程，画线接口测试使用自己的令牌额度。
+        # 登录与每个用例各自使用一桶令牌。
         cls.enterClassContext(patch.multiple(security, _rate_limit_tokens=float(security.RATE_LIMIT_PER_MIN),
                                              _rate_limit_last_refill=time.time()))
         cls._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -61,6 +61,11 @@ class DrawingsApiTest(unittest.TestCase):
             content_type="application/json", headers=headers,
         )
         assert r.status_code == 200, r.data
+
+    def setUp(self):
+        import security
+        self.enterContext(patch.multiple(security, _rate_limit_tokens=float(security.RATE_LIMIT_PER_MIN),
+                                         _rate_limit_last_refill=time.time()))
 
     @classmethod
     def tearDownClass(cls):
@@ -238,11 +243,32 @@ class DrawingsApiTest(unittest.TestCase):
         self.assertEqual(bind(params("other"))["rectangle"]["id"], main["id"])
         self.assertEqual(bind(params(start_id="b", end_id="c"), last, "2026-10-13 15:00"),
                          {"rectangle": manual, "created": False})
-        moved = {**main, "rectKind": "zhongshu", "style": {"color": "#409eff"},
+        moved = {**main, "rectKind": "zhongshu", "text": "调整后的标题", "style": {"color": "#409eff"},
                  "points": [{"t": "2026-10-14 10:00", "p": 17}, {"t": "2026-10-14 15:00", "p": 12}]}
         write("30m", [manual, moved])
-        moved_parent = {**parent, "points": [{**a, "p": 11}, b, c]}
+        moved_parent = {**parent, "points": [{**a, "t": "2026-10-09", "p": 11, "subBar": 0.25}, b, c]}
         write("1d", [moved_parent, shared])
+
+        child_url = f"/api/drawings?symbol={symbol}&period=30m"
+        child_before_split = self.client.get(child_url)
+        owner_id = child_before_split.get_json()["user_id"]
+        self.assertEqual(child_before_split.get_json()["source_rectangles"], [main["id"]])
+
+        def read_source(rectangle_id=main["id"], **overrides):
+            query = {"symbol": symbol, "period": "30m", "rectangle_id": rectangle_id,
+                     "user_id": owner_id}
+            return self.client.get("/api/drawings/source", query_string={**query, **overrides})
+
+        def assert_original_source():
+            response = read_source()
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json(), {"period": "1d", "revision": read("1d")["revision"],
+                "drawing_id": "parent", "start_id": "a", "end_id": "b", "points": moved_parent["points"][:2]})
+
+        assert_original_source()
+        self.assertEqual(read_source(manual["id"]).status_code, 404)
+        self.assertEqual(read_source(user_id=-1).status_code, 409)
+        self.assertEqual(read_source(symbol="600099.SH").status_code, 404)
         url = "/api/drawings/drill"
         self.assertEqual(self.client.get(url, query_string=params()).get_json()["rectangle"], moved)
         self.assertEqual(bind({**params(), "existing_id": moved["id"]})["rectangle"], moved)
@@ -251,7 +277,13 @@ class DrawingsApiTest(unittest.TestCase):
 
         split = {**moved_parent, "points": [moved_parent["points"][0], {**a, "nodeId": "inserted"}, b, c]}
         write("1d", [split, shared])
-        self.assertEqual(read("30m")["drawings"], [manual, moved])
+        child_after_split = self.client.get(child_url, headers={"If-None-Match": child_before_split.headers["ETag"]})
+        self.assertEqual(child_after_split.status_code, 200)
+        child_data = child_after_split.get_json()
+        self.assertEqual(child_data["revision"], child_before_split.get_json()["revision"])
+        self.assertEqual(child_data["drawings"], [manual, moved])
+        self.assertEqual(child_data["source_rectangles"], [])
+        self.assertEqual(read_source().status_code, 404)  # Only the secondary link is active.
         stale = read("30m")["revision"]
         write("1d", [split])
         self.assertEqual(read("30m")["drawings"], [manual])
@@ -262,6 +294,8 @@ class DrawingsApiTest(unittest.TestCase):
         self.assertEqual(stale_legacy.status_code, 409)
         write("1d", [moved_parent])
         self.assertEqual(read("30m")["drawings"], [manual, moved])
+        self.assertEqual(read("30m")["source_rectangles"], [main["id"]])
+        assert_original_source()
 
         response = self.client.delete("/api/drawings", headers=headers, query_string={
             "symbol": symbol, "period": "1d", "revision": read("1d")["revision"],
@@ -290,6 +324,8 @@ class DrawingsApiTest(unittest.TestCase):
         self.assertTrue(replacement["created"])
         self.assertNotEqual(replacement["rectangle"]["id"], moved["id"])
         self.assertEqual(bind(params())["rectangle"], replacement["rectangle"])
+        write("30m", [moved_manual, moved, replacement["rectangle"]])
+        self.assertEqual(read_source().status_code, 404)  # Old metadata cannot claim a replacement's link.
 
     def test_five_minute_drill_links_one_minute_rectangles(self):
         symbol = "600007.SH"
@@ -401,6 +437,10 @@ class DrawingsApiTest(unittest.TestCase):
                  "points": [{"t": "2026-10-15 10:00", "p": 13}, {"t": "2026-10-15 15:00", "p": 9}]}
         ambiguous = {**moved, "id": "unknown", "sourceSegmentKey": None}
         trades.save_chart_drawings(uid, legacy_symbol, child, [moved, ambiguous])
+        source = trades.get_drawing_source(uid, legacy_symbol, child, moved["id"])
+        self.assertEqual((source["drawing_id"], source["start_id"], source["end_id"]), key)
+        self.assertIsNone(trades.get_drawing_source(uid, legacy_symbol, child, ambiguous["id"]))
+        self.assertEqual(trades.get_chart_drawing_view(uid, legacy_symbol, child)[2], [moved["id"]])
         self.assertEqual(trades.get_drawing_drill(uid, legacy_symbol, period, key, legacy_revision), moved)
         # 未再次下钻的旧关联也随父线删除。
         trades.delete_chart_drawings(uid, legacy_symbol, period)

@@ -98,7 +98,8 @@ chart.dispose();
 
     def test_menu_click_updates_type_and_undo(self):
         source = INDEX_HTML.read_text(encoding="utf-8")
-        functions = ("buildDrawMenu", "showDrawMenu", "getSelected", "toggleRectKind", "drawUndo", "drillIntoPolySegment")
+        functions = ("buildDrawMenu", "showDrawMenu", "getSelected", "toggleRectKind", "drawUndo",
+                     "drillIntoPolySegment", "jumpToRectangleSource")
         script = "\n".join(_extract_fn(source, name) for name in functions) + r"""
 const assert = require('node:assert/strict');
 const Drawings = require(process.argv[1]);

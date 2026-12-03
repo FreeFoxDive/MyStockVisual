@@ -26,10 +26,11 @@ class ChartTransportTest(unittest.TestCase):
     def setUp(self):
         self.app = Flask(__name__)
 
-    def segment_request(self, source, period, start, end, symbol="600002.SH", *, exact=False):
+    def segment_request(self, source, period, start, end, symbol="600002.SH", *, exact=False, include_next=False):
         with self.app.test_request_context("/api/kline", query_string={
             "symbol": symbol, "period": period, "source_period": source,
             "segment_start": start, "segment_end": end, "segment_exact": "1" if exact else "0",
+            "segment_next": "1" if include_next else "0",
         }):
             return kline.kline()
 
@@ -43,6 +44,7 @@ class ChartTransportTest(unittest.TestCase):
         for period, dates in (
             ("1d", pd.bdate_range("2026-01-05", periods=700)),
             ("1w", pd.date_range("2010-01-08", periods=700, freq="W-FRI")),
+            ("1M", pd.date_range("1950-01-31", periods=700, freq="ME")),
             ("30m", pd.date_range("2026-01-05 10:00", periods=700, freq="30min")),
             ("5m", pd.date_range("2026-01-05 09:35", periods=700, freq="5min")),
             ("1m", pd.date_range("2026-01-05 09:31", periods=700, freq="min")),
@@ -63,7 +65,7 @@ class ChartTransportTest(unittest.TestCase):
                     end = pd.Timestamp(end_time, unit="ms", tz="Asia/Shanghai").tz_localize(None)
                     return frame.loc[:end].tail(count)
 
-                local = frame.tail(200) if period == "1w" else frame
+                local = frame.tail(200) if period in ("1w", "1M") else frame
                 with patch.object(kline.market_hours, "now", return_value=now), \
                      patch.object(kline, "fetch_kline_ex", return_value=(local, "ETF", "daily_chart")), \
                      patch.object(kline, "peek_instrument_meta", return_value=None), \
@@ -83,6 +85,65 @@ class ChartTransportTest(unittest.TestCase):
                 self.assertEqual([row[0] for row in after.get_json()["rows"]], dates[351:651].strftime(fmt).tolist())
                 self.assertTrue(before.get_json()["has_more"])
                 self.assertTrue(after.get_json()["has_more"])
+
+    def test_segment_return_resolves_parent_dates_and_aggregate_buckets(self):
+        cases = [
+            ("1w", "1M", ["2026-08-31", "2026-09-30", "2026-10-30", "2026-11-30"],
+             ["2026-09-15", "2026-10-15"]),
+            ("1d", "1w", ["2026-10-02", "2026-10-09", "2026-10-16", "2026-10-23"],
+             ["2026-10-05", "2026-10-18"]),
+            ("30m", "1d", ["2026-10-07", "2026-10-08", "2026-10-09", "2026-10-12"], None),
+            ("5m", "30m", ["2026-10-08 10:00", "2026-10-08 10:30", "2026-10-08 11:00", "2026-10-08 11:30"], None),
+            ("1m", "5m", ["2026-10-08 10:00", "2026-10-08 10:05", "2026-10-08 10:10", "2026-10-08 10:15"], None),
+        ]
+        for child, parent, dates, saved in cases:
+            with self.subTest(parent=parent):
+                frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.),
+                                     index=pd.to_datetime(dates))
+                anchors = saved or dates[1:3]
+                with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2, 16)), \
+                     patch.object(kline, "fetch_kline_ex", return_value=(frame, "stock", "daily_chart")), \
+                     patch.object(kline, "peek_instrument_meta", return_value=None), \
+                     patch.object(kline, "_segment_history", return_value=frame) as history:
+                    response = self.segment_request(child, parent, *anchors, exact=True)
+                    self.assertEqual(response.status_code, 200, response.get_json())
+                    self.assertEqual(response.get_json()["segment_window"], {"first": dates[1], "last": dates[2]})
+                    self.assertEqual(self.segment_request(child, parent, *anchors).status_code, 400)
+                    if parent in kline.MINUTE_PERIODS:
+                        history.assert_called_once()
+                        history.return_value = frame.iloc[2:]
+                        self.assertEqual(self.segment_request(child, parent, *anchors, exact=True).status_code, 404)
+                    else:
+                        history.assert_not_called()
+
+    def test_segment_return_includes_next_actual_candle_after_long_break(self):
+        dates = ["2026-09-22 15:00", "2026-09-30 14:55", "2026-09-30 15:00",
+                 "2026-10-09 09:35", "2026-10-09 09:40"]
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.),
+                             index=pd.to_datetime(dates))
+
+        def provider(symbol, period, count, adjust, end_time, **options):
+            self.assertEqual(period, "5m")
+            self.assertEqual(options, {"minute_symbol": True})
+            end = pd.Timestamp(end_time, unit="ms", tz="Asia/Shanghai").tz_localize(None)
+            return frame.loc[:end].tail(count)
+
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 10, 9, 16)), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history", side_effect=provider) as upstream:
+            ordinary = self.segment_request("1m", "5m", dates[1], dates[2], exact=True)
+            self.assertEqual(ordinary.get_json()["segment_window"]["last"], dates[2])
+            self.assertEqual(upstream.call_count, 1)
+
+            fractional = self.segment_request("1m", "5m", dates[1], dates[2], exact=True, include_next=True)
+            self.assertEqual(fractional.status_code, 200, fractional.get_json())
+            self.assertEqual(fractional.get_json()["segment_window"], {"first": dates[1], "last": dates[3]})
+            self.assertEqual([row[0] for row in fractional.get_json()["rows"]], dates)
+            self.assertEqual(upstream.call_count, 3)
+
+            latest = self.segment_request("1m", "5m", dates[3], dates[4], exact=True, include_next=True)
+            self.assertEqual(latest.status_code, 404)
+            self.assertIn("下一根 K 线", latest.get_json()["error"])
 
     def test_segment_minute_pages_stop_at_the_retention_boundary(self):
         dates = pd.to_datetime(["2025-12-01 15:00", "2025-12-02 09:35", "2025-12-02 09:40"])

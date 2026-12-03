@@ -46,9 +46,10 @@ _EXTRACT = [
     "getSelected", "hideMonitorInput", "hideSuggestBox", "hideDrawMenu",
     "clampDrawChrome", "drawChromeHits", "placeDrawChrome", "drawChromeBounds",
     "_chromePts", "drawAvoidRect", "polyContinuationEndpoint", "polyContinuationPoints",
-    "positionDrawMenu", "positionSuggestBox", "showDrawMenu", "selectDrawing", "clearSelectedSegment",
+    "rectangleSourcePeriod", "positionDrawMenu", "positionSuggestBox", "showDrawMenu",
+    "selectDrawing", "clearSelectedSegment",
     "runSuggest", "deleteSelectedDrawing", "drawUndo", "onPaletteAction",
-    "adoptSuggest", "pendingDrawingWrites", "loadDrawings",
+    "adoptSuggest", "pendingDrawingWrites", "readDrawingSnapshot", "loadDrawings",
     # selectDrawing 会顺带重算拖拽平移锁 (真身, 别用桩: 见 test_draw_pan_lock_js.py)
     "drawPanLocked", "applyDrawPanLock",
     "cancelDrawGesture", "cancelHiddenPolyDrag", "onDrawMouseUp",

@@ -1288,6 +1288,7 @@ body {
     <button id="dm-poly-drill" type="button" hidden></button>
     <button id="dm-value" title="输入精确价格">数值</button>
     <button id="dm-rect-kind" title="切换缠论中枢和普通矩形">缠论中枢</button>
+    <button id="dm-rect-source" type="button" hidden></button>
     <button id="dm-extend" title="向右延伸至最新bar之后 (预测区)">延伸</button>
     <button id="dm-monitor" title="跌破或往上突破此线推送预警 (需命名)">🔔监控</button>
     <button id="dm-delete" style="color:#f56c6c">删除</button>
@@ -2909,7 +2910,8 @@ async function loadSegmentKlinePage(side) {
   const task = { data: current, side, done: new Promise(resolve => { finish = resolve; }) };
   STATE._historyPending = task;
   const anchor = before ? current.klines[0] : current.klines.at(-1);
-  const previous = !before && current.period === '1w' ? current.klines.at(-2) : null;
+  const aggregate = current.period === '1w' || current.period === '1M';
+  const previous = !before && aggregate ? current.klines.at(-2) : null;
   try {
     const requestedAt = Date.now();
     const query = new URLSearchParams({ symbol: current.symbol, period: current.period, adjust: current.meta.adjust,
@@ -2927,9 +2929,9 @@ async function loadSegmentKlinePage(side) {
     const seam = replacement || anchor;
     if (chartWindowKey(page) !== chartWindowKey(current) || typeof page.has_more !== 'boolean'
         || !bars || (!replacement && !bars.length && page.has_more)
-        || (page.anchor_row && (!replacement || before || current.period !== '1w'
+        || (page.anchor_row && (!replacement || before || !aggregate
           || typeof replacement.date !== 'string' || replacement.date <= anchor.date
-          || Drawings.periodBucket(replacement.date, '1w') !== Drawings.periodBucket(anchor.date, '1w')))
+          || Drawings.periodBucket(replacement.date, current.period) !== Drawings.periodBucket(anchor.date, current.period)))
         || bars.some((bar, i) => typeof bar.date !== 'string' || (before ? bar.date >= seam.date : bar.date <= seam.date)
           || (i && bar.date <= bars[i - 1].date))) throw new Error('补页行情与当前图表无法对齐');
     current.segment_more[side] = page.has_more;
@@ -7027,6 +7029,13 @@ function updateChart(reTheme) {
   if (!gapMark) STATE._gaps = [];
 
   series.push(klineSeries);
+  if (data._segmentFocus) {
+    // 让价格轴包含回跳线段的两个端点，拖出视窗后由 dataZoom 正常过滤。
+    const ctx = { n: klines.length, dateMap: Drawings.buildDateIndexMap(klines, data.period) };
+    const anchors = data._segmentFocus.map(point => [Math.floor(Drawings.polyAnchorIdx(point, ctx)), point.p]);
+    series.push({ id: 'segment-focus', type: 'scatter', data: anchors, symbolSize: 0, silent: true,
+      tooltip: { show: false }, xAxisIndex: 0, yAxisIndex: 0 });
+  }
   maDefs.forEach((d, i) => {
     series.push({ name: d.name, type: 'line', xAxisIndex: 0, yAxisIndex: 0, data: d.data,
       symbol: 'none', smooth: true, lineStyle: { color: maColors[i], width: 1 },
@@ -7683,7 +7692,7 @@ function switchPeriod(period, drill = null) {
       STATE._chipsPending = null;
       STATE.klineData = drill.data;
       syncAdjustMeta(drill.data);
-      STATE.draw._segmentArrival = drill.addedId ? drill : null;
+      STATE.draw._segmentArrival = drill.addedId || drill.snapshot ? drill : null;
       updateInfo(drill.data);
       renderFetchedKline(drill.data);
       fetchPremium(drill.data.symbol, period, drill.data.klines.length, STATE._fetchTs, true);
@@ -9724,12 +9733,15 @@ function onDrawMouseMove(e) {
     }
     return;
   }
-  const offset = STATE.draw.drag && STATE.draw.drag.offset;
+  const drag = STATE.draw.drag;
+  const offset = drag?.offset;
   if (offset) {
     info.idxF = info.P.idxAt(info.px + offset.x);
     info.price = info.P.priceAt(info.py + offset.y);
   }
-  const before = STATE.draw.drag?.before[STATE.draw.drag.ptIdx];
+  const before = drag?.before[drag.ptIdx];
+  // 关闭磁吸时，水平拖动只改时间，保留手柄原价以避免像素换算误差。
+  if (before && !STATE.draw.magnet && info.py === drag.y) info.price = before.p;
   const keepFraction = before && (!!before.subBar || (!before.t && !Number.isInteger(before.off)));
   const snapped = snappedPoint(info, keepFraction);
   STATE.draw._pointer = snapped;
@@ -9982,6 +9994,11 @@ function selectDrawing(id, hit) {
   // 换选/取消选中即结束数值编辑 (已输入的数值保留, 无效输入才回退)
   if (STATE.draw._priceEdit && STATE.draw._priceEdit.id !== id) closePriceInput(false);
   const changed = id !== STATE.draw.selectedId;
+  // 编辑同一条折线（包括按下端点）时，保留回跳撑开的价格轴。
+  if (changed && dr.selectedId && STATE.klineData?._segmentFocus) {
+    delete STATE.klineData._segmentFocus;
+    STATE.chart?.setOption({ series: [{ id: 'segment-focus', data: [] }] }, { silent: true });
+  }
   clearSelectedSegment();
   STATE.draw.selectedId = id;
   STATE.draw.selectedPoint = null;
@@ -10224,6 +10241,13 @@ const POLY_DRILL_PERIODS = {
   '30m': { period: '5m', label: '5 分钟' },
   '5m': { period: '1m', label: '1 分钟' },
 };
+const RECT_SOURCE_PERIODS = Object.fromEntries(Object.entries(POLY_DRILL_PERIODS).map(([parent, target]) => [target.period, parent]));
+const DRAW_PERIOD_LABELS = { '1M': '月K', ...Object.fromEntries(
+  Object.values(POLY_DRILL_PERIODS).map(({ period, label }) => [period, label])) };
+
+function rectangleSourcePeriod(drawing) {
+  if (drawing?.type === 'rect' && STATE.draw._sourceRectangles?.has(drawing.id)) return RECT_SOURCE_PERIODS[STATE.period];
+}
 
 function minuteHistoryStart(symbol) {
   const zone = symbol.endsWith('.HK') ? 'Asia/Hong_Kong'
@@ -10251,11 +10275,12 @@ function drillRectangleDates(rectangle) {
   return [a.t, b.t].sort();
 }
 
-async function fetchSegmentKlines(symbol, period, adjust, source, dates, exact, signal) {
+async function fetchSegmentKlines(symbol, period, adjust, source, dates, exact, signal, includeNext = false) {
   const [start, end] = dates;
   const query = new URLSearchParams({ symbol, period, adjust, format: 'rows',
     source_period: source, segment_start: start, segment_end: end });
   if (exact) query.set('segment_exact', '1');
+  if (includeNext) query.set('segment_next', '1');
   const response = await fetch('/api/kline?' + query, { signal });
   const data = await response.json().catch(() => null);
   if (!response.ok) {
@@ -10353,6 +10378,71 @@ async function drillIntoPolySegment() {
     }
   }
 }
+
+async function jumpToRectangleSource() {
+  const dr = STATE.draw, rectangle = getSelected();
+  const symbol = STATE.symbol, period = STATE.period, adjust = STATE.adjust;
+  const parent = rectangleSourcePeriod(rectangle);
+  if (!dr.enabled || !dr.visible || dr.tool !== 'select' || dr.draft || dr._segmentRequest || !parent) return;
+  const label = DRAW_PERIOD_LABELS[parent];
+  const ownerId = dr._loadedUserId;
+  const request = new AbortController();
+  const current = () => dr._segmentRequest === request && !request.signal.aborted
+    && STATE.symbol === symbol && STATE.period === period && STATE.adjust === adjust
+    && dr._loadedUserId === ownerId && getSelected() === rectangle;
+  dr._segmentRequest = request;
+  positionDrawMenu();
+  try {
+    flushPendingSave();
+    await Promise.all(pendingDrawingWrites(symbol));
+    if (!current()) return;
+    if ([period, parent].some(p => drawingDrafts.has(ownerId + ':' + symbol + ':' + p))) {
+      throw new Error('画线尚未同步，请重新加载或重试保存');
+    }
+    const query = new URLSearchParams({ user_id: ownerId, symbol, period, rectangle_id: rectangle.id });
+    const response = await fetch('/api/drawings/source?' + query, { signal: request.signal });
+    const source = await response.json().catch(() => null);
+    if (!current()) return;
+    if (response.status === 404) dr._sourceRectangles.delete(rectangle.id);
+    if (!response.ok || source?.period !== parent) throw new Error(source?.error || '无法读取父线段');
+    const dates = source.points.map(point => point.t).sort();
+    if (!dates.every(Boolean)) throw new Error('父线段端点位于预测区或缺少交易时间');
+    const bucket = date => Drawings.periodBucket(date, parent) ?? date;
+    const lastBucket = bucket(dates.at(-1));
+    const includeNext = source.points.some(point => point.subBar > 0 && point.subBar < 1 && bucket(point.t) === lastBucket);
+    const data = await fetchSegmentKlines(symbol, parent, adjust, period, dates, true, request.signal, includeNext);
+    if (!current()) return;
+
+    const snapshot = await readDrawingSnapshot(symbol, parent, request.signal);
+    if (!current()) return;
+    if (snapshot.user_id !== ownerId || snapshot.revision !== source.revision) {
+      throw new Error('父周期画线已更新，请重试');
+    }
+    const drawing = Drawings.normalize(snapshot.drawings.find(d => d?.id === source.drawing_id));
+    const segmentIndex = drawing?.type === 'poly' ? drawing.points.findIndex((point, i) =>
+      point.nodeId === source.start_id && drawing.points[i + 1]?.nodeId === source.end_id) : -1;
+    if (segmentIndex < 0) throw new Error('找不到生成该矩形的父线段');
+    const points = drawing.points.slice(segmentIndex, segmentIndex + 2);
+    const ctx = { n: data.klines.length, dateMap: Drawings.buildDateIndexMap(data.klines, parent) };
+    const range = Drawings.polyDrillRange(...points, ctx);
+    if (!range || data.klines.length < 2) throw new Error('父周期行情未覆盖线段的两端');
+    const [first, last] = range.map(index => ctx.dateMap.dates[index]);
+    data.segment_window = { first, last };
+    data._segmentFocus = points;
+    const segmentNumber = Drawings.polySegmentsInTimeOrder(drawing, ctx).findIndex(s => s.index === segmentIndex) + 1;
+    dr._segmentRequest = null;
+    switchPeriod(parent, { data, snapshot, ownerId, selectedId: drawing.id,
+      hit: { part: 'body', segmentIndex, segmentNumber } });
+  } catch (e) {
+    if (current()) showToast('无法跳回' + label + '：' + (e.message || '历史行情暂时无法加载'), { type: 'err' });
+  } finally {
+    if (dr._segmentRequest === request) {
+      dr._segmentRequest = null;
+      positionDrawMenu();
+    }
+  }
+}
+
 function insertPolyPoint() {
   const dr = STATE.draw, d = getSelected(), hit = dr.selectedSegment;
   if (!dr.enabled || !dr.visible || dr.tool !== 'select' || dr.draft || d?.type !== 'poly' || !hit) return;
@@ -10417,6 +10507,7 @@ function buildDrawMenu() {
   document.getElementById('draw-box-delete').addEventListener('click', deleteBoxSelection);
   document.getElementById('dm-poly-insert').addEventListener('click', insertPolyPoint);
   document.getElementById('dm-poly-drill').addEventListener('click', drillIntoPolySegment);
+  document.getElementById('dm-rect-source').addEventListener('click', jumpToRectangleSource);
   document.getElementById('dm-poly-continue').addEventListener('click', () => {
     const d = getSelected();
     const dr = STATE.draw;
@@ -10654,6 +10745,13 @@ function positionDrawMenu() {
   drillButton.hidden = !target;
   drillButton.disabled = !!STATE.draw._segmentRequest;
   if (target) drillButton.textContent = drillButton.disabled ? '加载中…' : `第 ${segment.segmentNumber} 段 → ${target.label}`;
+  const parent = rectangleSourcePeriod(d);
+  const sourceButton = document.getElementById('dm-rect-source');
+  sourceButton.hidden = !parent || !!draft || STATE.draw.tool !== 'select';
+  sourceButton.disabled = !!STATE.draw._segmentRequest;
+  if (parent) {
+    sourceButton.textContent = sourceButton.disabled ? '加载中…' : `跳回${DRAW_PERIOD_LABELS[parent]}折线`;
+  }
   if (d.type === 'poly') {
     const btn = document.getElementById('dm-poly-continue');
     const fromStart = STATE.draw.selectedPoint === 0;
@@ -11027,6 +11125,7 @@ function leaveDrawingView() {
   dr._loadedUserId = null;
   dr._drawingVersion = null;
   dr._segmentArrival = null;
+  dr._sourceRectangles = null;
   if (dr._input) dr._input.cancel();
   dr.drawings = [];
   dr.undo = [];
@@ -11035,6 +11134,18 @@ function leaveDrawingView() {
   dr._autoLines = null;
   document.getElementById('btn-draw-reload').hidden = true;
   selectDrawing(null);
+}
+
+async function readDrawingSnapshot(symbol, period, signal) {
+  const query = new URLSearchParams({ symbol, period });
+  const response = await fetch('/api/drawings?' + query, { signal });
+  if (!response.ok) throw new Error('画线读取失败');
+  const data = await response.json();
+  if (!Array.isArray(data.drawings) || !Number.isSafeInteger(data.user_id) || data.user_id < 1
+      || !Number.isSafeInteger(data.revision) || data.revision < 0) {
+    throw new Error('画线数据无效');
+  }
+  return data;
 }
 
 async function loadDrawings(retry = false) {
@@ -11055,28 +11166,24 @@ async function loadDrawings(retry = false) {
     const pending = pendingDrawingWrites(STATE.symbol);
     if (pending.length) await Promise.all(pending);
     if (!current()) return;
-    const resp = await fetch(`/api/drawings?symbol=${encodeURIComponent(STATE.symbol)}&period=${encodeURIComponent(STATE.period)}`);
-    if (!resp.ok) throw new Error('drawings read failed');
-    const data = await resp.json();
+    const arrival = STATE.draw._segmentArrival;
+    const data = arrival?.snapshot || await readDrawingSnapshot(STATE.symbol, STATE.period);
     if (!current()) return;
-    if (!Array.isArray(data.drawings) || !Number.isSafeInteger(data.user_id) || data.user_id < 1
-        || !Number.isSafeInteger(data.revision) || data.revision < 0) {
-      throw new Error('invalid drawings');
-    }
     const draft = drawingDrafts.get(data.user_id + ':' + key);
     const drawings = draft ? JSON.parse(draft.body).drawings : data.drawings;
     STATE.draw.drawings = drawings.map(d => Drawings.normalize(d)).filter(Boolean);
+    STATE.draw._sourceRectangles = new Set(data.source_rectangles || []);
     STATE.draw._loadedUserId = data.user_id;
     STATE.draw._loadedKey = key;
     STATE.draw._drawingVersion = draft?.version ?? { revision: data.revision };
     document.getElementById('btn-draw-reload').hidden = true;
     STATE.draw.undo = [];
     STATE.draw._autoLines = null;
-    const arrival = STATE.draw._segmentArrival;
     STATE.draw._segmentArrival = null;
     if (arrival?.ownerId === data.user_id && STATE.draw.drawings.some(d => d.id === arrival.addedId)) {
       STATE.draw.undo.push({ op: 'add', id: arrival.addedId });
     }
+    if (arrival?.selectedId && !draft) selectDrawing(arrival.selectedId, arrival.hit);
     if (draft) writeDrawingDraft(draft);
     const first = STATE.klineData?.klines[0]?.date;
     if (first && STATE.draw.drawings.some(d => d.points.some(p => p.t && p.t < first))) loadOlderKlines(true);

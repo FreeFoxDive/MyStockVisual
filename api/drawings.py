@@ -26,9 +26,9 @@ def drawings_get():
     period = (request.args.get("period") or "").strip()
     if not symbol or not period:
         return _error("缺少 symbol/period 参数")
-    drawings, revision = trades.get_chart_drawing_snapshot(user["id"], symbol, period)
+    drawings, revision, source_rectangles = trades.get_chart_drawing_view(user["id"], symbol, period)
     response = _json({"user_id": user["id"], "symbol": symbol, "period": period,
-                      "drawings": drawings, "revision": revision})
+                      "drawings": drawings, "revision": revision, "source_rectangles": source_rectangles})
     response.headers["Cache-Control"] = "private, no-cache"
     response.vary.add("Cookie")
     response.set_etag(hashlib.sha256(str(user["id"]).encode() + b":" + response.data).hexdigest())
@@ -80,6 +80,25 @@ def drawings_delete():
     except trades.DrawingConflict:
         return _json({"error": _REVISION_CONFLICT, "code": "revision"}, 409)
     return _json({"ok": True, "revision": revision})
+
+
+@api_bp.route("/api/drawings/source", methods=["GET"])
+def drawings_source():
+    user = _require_user()
+    if not user:
+        return _error("未登录", 401)
+    if request.args.get("user_id", type=int) != user["id"]:
+        return _error("登录账号已更换，请刷新页面", 409)
+    symbol, period, rectangle_id = (request.args.get(name, "").strip()
+                                    for name in ("symbol", "period", "rectangle_id"))
+    if not symbol or period not in trades.DRAWING_PARENT_PERIODS or not rectangle_id:
+        return _error("无效的子周期矩形")
+    source = trades.get_drawing_source(user["id"], symbol, period, rectangle_id)
+    if source is None:
+        return _error("找不到生成该矩形的父线段", 404)
+    response = _json(source)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @api_bp.route("/api/drawings/drill", methods=["GET", "POST"])
