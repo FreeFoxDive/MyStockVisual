@@ -170,7 +170,7 @@ class PolyNumberPlacementTest(unittest.TestCase):
     def test_avoids_wick_body_and_previous_labels(self):
         src = INDEX_HTML.read_text(encoding="utf-8")
         script = "\n".join(_extract_fn(src, name) for name in (
-            "visitDrawingCandleBounds", "drawingLabelFits", "placePolyNumber",
+            "visitDrawingCandleBounds", "drawingLabelFits", "placePolyLabel",
         )) + r"""
 const assert = require('node:assert/strict');
 const bars = [{ high:80, low:50, open:64, close:55 }];
@@ -178,15 +178,15 @@ const P = { x: i => 60 + i * 30, idxAt: x => (x-60)/30, y: p => 100-p,
   grid: { left:0, right:140, top:0, bottom:100 } };
 const ctx = { bars, n: bars.length };
 const wick = [20,50,100,50], body = [29,50,109,50];
-assert.equal(placePolyNumber(wick, 6, P, ctx, 2, []).y, 62);
-assert.equal(placePolyNumber(body, 6, P, ctx, 12, []).y, 62);
-assert.equal(placePolyNumber(body, 6, P, ctx, 2, []).y, 38);
-const placed = placePolyNumber(body, 6, P, ctx, 12, []);
-const next = placePolyNumber(body, 6, P, ctx, 12, [placed]);
+assert.equal(placePolyLabel(wick, 6, P, ctx, 2, []).y, 62);
+assert.equal(placePolyLabel(body, 6, P, ctx, 12, []).y, 62);
+assert.equal(placePolyLabel(body, 6, P, ctx, 2, []).y, 38);
+const placed = placePolyLabel(body, 6, P, ctx, 12, []);
+const next = placePolyLabel(body, 6, P, ctx, 12, [placed]);
 assert(next && (next.right <= placed.left || next.left >= placed.right ||
   next.bottom <= placed.top || next.top >= placed.bottom));
-assert.equal(placePolyNumber(body, 6, P, ctx, 12, [P.grid]), null);
-assert.equal(placePolyNumber([50,50,59,50], 6, P, ctx, 12, []), null);
+assert.equal(placePolyLabel(body, 6, P, ctx, 12, [P.grid]), null);
+assert.equal(placePolyLabel([50,50,59,50], 6, P, ctx, 12, []), null);
 """
         subprocess.run(["node", "-e", script], check=True)
 

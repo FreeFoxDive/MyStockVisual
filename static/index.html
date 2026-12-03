@@ -7949,7 +7949,8 @@ function polySegmentTooltipHtml(s, color) {
   const endpoint = pt => `${escHtml(pt.date || '预测区')}${pt.between ? ' 后（两根 K 线之间）' : ''} · ${fmtPrice3(pt.p)}`;
   const lineColor = /^#[\da-f]{6}$/i.test(color) ? color : 'inherit';
   const macdColor = s.dir > 0 ? C().up : C().down;
-  let html = `<div style="color:${lineColor}">折线第 ${s.number} 段 · ${direction}</div>`
+  const doubleDivergence = s.doubleDivergence ? ` · <strong style="color:${macdColor}">双背驰</strong>` : '';
+  let html = `<div style="color:${lineColor}">折线第 ${s.number} 段 · ${direction}${doubleDivergence}</div>`
     + `<div>起点 ${endpoint(s.start)}<br>终点 ${endpoint(s.end)}</div>`
     + `<div>高度差 ${s.delta > 0 ? '+' : ''}${fmtPrice3(s.delta)}</div>`;
   if (s.dir) {
@@ -8966,7 +8967,7 @@ function drawingCandleWidth(P) {
   return Number.isFinite(layout) ? layout : Math.max(1, (P.x(1) - P.x(0)) * 0.6);
 }
 
-function placePolyNumber(line, textWidth, P, ctx, candleWidth, occupied) {
+function placePolyLabel(line, textWidth, P, ctx, candleWidth, occupied) {
   const [x1, y1, x2, y2] = line;
   const dx = x2 - x1, dy = y2 - y1;
   const length = Math.hypot(dx, dy);
@@ -8983,7 +8984,7 @@ function placePolyNumber(line, textWidth, P, ctx, candleWidth, occupied) {
   return null;
 }
 
-function paintPolyNumbers(c2, g, P, ctx, occupied) {
+function paintPolyLabels(c2, g, P, ctx, occupied, showNumbers, accents) {
   const candleWidth = drawingCandleWidth(P);
   c2.save();
   c2.font = 'bold 11px monospace';
@@ -8994,12 +8995,15 @@ function paintPolyNumbers(c2, g, P, ctx, occupied) {
   c2.strokeStyle = C().bg;
   c2.fillStyle = C().text;
   g.segments.forEach((segment, i) => {
-    const number = String(g.segmentNumbers[i]);
-    const box = placePolyNumber(segment, c2.measureText(number).width, P, ctx, candleWidth, occupied);
+    const number = g.segmentNumbers[i];
+    const doubleDivergence = accents.get(number)?.doubleDivergence;
+    if (!showNumbers && !doubleDivergence) return;
+    const label = doubleDivergence ? (showNumbers ? `${number} 双` : '双') : String(number);
+    const box = placePolyLabel(segment, c2.measureText(label).width, P, ctx, candleWidth, occupied);
     if (!box) return;
     occupied.push(box);
-    c2.strokeText(number, box.x, box.y);
-    c2.fillText(number, box.x, box.y);
+    c2.strokeText(label, box.x, box.y);
+    c2.fillText(label, box.x, box.y);
   });
   c2.restore();
 }
@@ -9115,7 +9119,36 @@ function paintDrillRectTitles(c2, titles, P, ctx, regions, hoverBoxes) {
   c2.restore();
 }
 
-function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTitles) {
+function drawingColorLuminance([r, g, b]) {
+  const linear = channel => {
+    const value = channel / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+}
+
+function polyHighlightColors(lineColor, colors) {
+  const { up, down } = colors;
+  const background = echarts.color.parse(colors.bg);
+  if (!background) return { up, down };
+  const line = echarts.color.parse(lineColor) || background;
+  const lineLuminance = drawingColorLuminance(
+    background.slice(0, 3).map((channel, i) => line[3] * line[i] + (1 - line[3]) * channel)
+  );
+  const contrast = color => {
+    const luminance = drawingColorLuminance(echarts.color.parse(color));
+    return (Math.max(luminance, lineLuminance) + 0.05) / (Math.min(luminance, lineLuminance) + 0.05);
+  };
+  const shade = contrast('#fff') > contrast('#000') ? '#fff' : '#000';
+  const highlight = accent => {
+    if (contrast(accent) >= 3) return accent;
+    const tinted = echarts.color.lerp(0.8, [accent, shade]);
+    return contrast(tinted) >= 3 ? tinted : shade;
+  };
+  return { up: highlight(up), down: highlight(down) };
+}
+
+function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTitles, showPolyNumbers) {
   if (d.type === 'vline') return;
   const g = Drawings.geom(d, P, ctx);
   if (!g) return;
@@ -9141,15 +9174,15 @@ function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTi
       break;
     case 'poly': {
       if (!g.segments.length) break;
-      const divergences = Drawings.polyDivergenceDirections(d, ctx, g.segmentNumbers, regions);
-      if (divergences.size) {
+      const accents = Drawings.polyDivergenceAccents(d, ctx, g.segmentNumbers, regions);
+      if (accents.size) {
         const colors = C();
         c2.save();
         c2.lineCap = 'round';
         g.segments.forEach((line, i) => {
-          const dir = divergences.get(g.segmentNumbers[i]);
-          if (!dir) return;
-          const accent = dir > 0 ? colors.up : colors.down;
+          const segment = accents.get(g.segmentNumbers[i]);
+          if (!segment || segment.doubleDivergence) return;
+          const accent = segment.dir > 0 ? colors.up : colors.down;
           c2.globalAlpha = 0.30;
           strokeSeg(c2, ...line, accent, width + 6, []);
           c2.globalAlpha = 0.72;
@@ -9158,16 +9191,38 @@ function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTi
         c2.restore();
       }
       c2.beginPath();
+      const highlights = [];
       let previous;
-      for (const line of g.segments) {
+      let dashOffset = 0;
+      for (let i = 0; i < g.segments.length; i++) {
+        const line = g.segments[i];
         const [x1, y1, x2, y2] = line;
-        if (!previous || x1 !== previous[2] || y1 !== previous[3]) c2.moveTo(x1, y1);
+        if (!previous || x1 !== previous[2] || y1 !== previous[3]) {
+          c2.moveTo(x1, y1);
+          dashOffset = 0;
+        }
         c2.lineTo(x2, y2);
+        const segment = accents.get(g.segmentNumbers[i]);
+        if (segment?.doubleDivergence) highlights.push({ line, dir: segment.dir, dashOffset });
+        // 对齐旧画线的虚线节奏，让亮纹落在原线的实线部分。
+        if (dash.length && accents.size) dashOffset += Math.hypot(x2 - x1, y2 - y1);
         previous = line;
       }
       c2.strokeStyle = color; c2.lineWidth = width; c2.setLineDash(dash);
       c2.stroke(); c2.setLineDash([]);
-      if (polyLabels) paintPolyNumbers(c2, g, P, ctx, polyLabels);
+      if (highlights.length) {
+        const colors = polyHighlightColors(c2.strokeStyle, C());
+        const dashPeriod = dash.length ? dash[0] + dash[1] : 0;
+        const highlightDash = dash.length ? [5, dashPeriod - 5, 5, 2 * dashPeriod - 5] : [5, 3, 5, 9];
+        c2.save();
+        c2.lineCap = 'butt';
+        for (const { line, dir, dashOffset } of highlights) {
+          c2.lineDashOffset = dashOffset;
+          strokeSeg(c2, ...line, dir > 0 ? colors.up : colors.down, 1, highlightDash);
+        }
+        c2.restore();
+      }
+      if (showPolyNumbers || highlights.length) paintPolyLabels(c2, g, P, ctx, polyLabels, showPolyNumbers, accents);
       break;
     }
     case 'rect':
@@ -9427,10 +9482,12 @@ function _renderDrawingsNow() {
     if (STATE.draw.autoLines) paintAutoLines(c2, P, hoverBoxes);
     const tags = [];  // 贴线框签: 先收集, 全部图形画完再按列错开落笔
     const rectTitles = [];
-    const polyLabels = STATE.draw.polyNumbers ? [] : null;
+    const polyLabels = [];
     const regions = Drawings.zhongshuRegions(STATE.draw.drawings, dctx);
-    STATE.draw.drawings.forEach(d => paintDrawing(c2, d, P, dctx, STATE.draw.selectedId === d.id, tags, polyLabels, regions, rectTitles));
-    if (polyLabels) hoverBoxes.push(...polyLabels);
+    STATE.draw.drawings.forEach(d => paintDrawing(
+      c2, d, P, dctx, STATE.draw.selectedId === d.id, tags, polyLabels, regions, rectTitles, STATE.draw.polyNumbers
+    ));
+    hoverBoxes.push(...polyLabels);
     if (STATE.draw.suggest) paintSuggest(c2, P, dctx);
     if (STATE.draw.draft) paintDraft(c2, P, dctx);
     else paintHoverGhost(c2, P, dctx, tags);

@@ -556,6 +556,7 @@
         segment.difDivergence = newExtreme && (segment.dif - segment.referenceDif) * segment.dir < 0;
       }
     }
+    segment.doubleDivergence = segment.divergence > 0 && segment.difDivergence === true;
     return segment;
   }
 
@@ -579,16 +580,18 @@
       .map(s => polySegmentStats(s, references, ctx.bars));
   }
 
-  function polyDivergenceDirections(d, ctx, segmentNumbers, regions = []) {
-    const directions = new Map();
-    if (d.points.length < 3) return directions;
+  function polyDivergenceAccents(d, ctx, segmentNumbers, regions = []) {
+    const accents = new Map();
+    if (d.points.length < 3) return accents;
     const segments = polySegments(d, ctx, regions);
     const references = polyReferences(segments);
     for (const number of segmentNumbers) {
       const segment = polySegmentStats(segments[number - 1], references, ctx.bars);
-      if (segment.divergence > 0) directions.set(number, segment.dir);
+      if (segment.divergence > 0) {
+        accents.set(number, { dir: segment.dir, doubleDivergence: segment.doubleDivergence });
+      }
     }
-    return directions;
+    return accents;
   }
 
   /** 多空仓位盒盈亏比: |目标-入场| / |入场-止损| */
@@ -1071,7 +1074,7 @@
     measureStats: measureStats,
     polySegmentsAt: polySegmentsAt,
     polySegmentsInTimeOrder: polySegmentsInTimeOrder,
-    polyDivergenceDirections: polyDivergenceDirections,
+    polyDivergenceAccents: polyDivergenceAccents,
     zhongshuRegions: zhongshuRegions,
     zhongshuSegments: zhongshuSegments,
     polyAnchorIdx: polyAnchorIdx,

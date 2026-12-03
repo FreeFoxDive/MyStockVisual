@@ -580,7 +580,8 @@ class TestDrawingsSmart(unittest.TestCase):
           const ctx = {bars, n: bars.length, dateMap: D.buildDateIndexMap(bars)};
           const points = [10,14,11,16,9].map((p,j) => D.pointFromIdx(2*j,p,ctx.dateMap,ctx.n));
           const at = i => D.polySegmentsAt({points}, i, ctx);
-          const directions = (numbers = [1, 2, 3, 4]) => [...D.polyDivergenceDirections({points}, ctx, numbers)];
+          const directions = (numbers = [1, 2, 3, 4]) =>
+            [...D.polyDivergenceAccents({points}, ctx, numbers)].map(([number, accent]) => [number, accent.dir]);
           const cases = {up: at(5)[0], down: at(7)[0], pivot: at(4).map(s => s.number),
             outside: at(9), first: at(1)[0], accents: directions(), visibleAccent: directions([4])};
           points.reverse();
@@ -722,6 +723,7 @@ const fmtPrice3 = price => price.toFixed(3);
 const at = i => {
   const [s] = D.polySegmentsAt(line, i, ctx);
   return {dif: s.dif, base: s.referenceDif, result: s.difDivergence, area: s.divergence,
+    accent: D.polyDivergenceAccents(line, ctx, [s.number]).get(s.number),
     html: drawingCrossTooltipHtml(i, bars[i].close)};
 };
 const out = {first: at(1), top: at(5), bottom: at(7)};
@@ -740,7 +742,6 @@ out.missingReference = at(5);
 bars[2].macd_dif = 0.375;
 bars[5].macd_hist = null;
 out.missingArea = at(5);
-out.accents = [...D.polyDivergenceDirections(line, ctx, [3])];
 line.points[3] = {t: null, off: 2, p: 16};
 out.future = at(9);
 process.stdout.write(JSON.stringify(out));
@@ -748,8 +749,10 @@ process.stdout.write(JSON.stringify(out));
         out = run_drawings_js(script)
         self.assertEqual((out["top"]["dif"], out["top"]["base"], out["top"]["result"]), (-.125, .375, True))
         self.assertIn("顶背离", out["top"]["html"])
+        self.assertEqual(out["top"]["accent"], {"dir": 1, "doubleDivergence": True})
         self.assertIn("本段终点 DIF -0.125　第 1 段终点 DIF 0.375　差值 -0.500", out["top"]["html"])
         self.assertIn("底背离", out["bottom"]["html"])
+        self.assertEqual(out["bottom"]["accent"], {"dir": -1, "doubleDivergence": True})
         self.assertIn("本段终点 DIF -0.100　第 2 段终点 DIF -0.321　差值 +0.221", out["bottom"]["html"])
         self.assertIn("无可比线段", out["first"]["html"])
         self.assertIn("本段终点 DIF 0.375", out["first"]["html"])
@@ -767,7 +770,14 @@ process.stdout.write(JSON.stringify(out));
         self.assertNotIn("area", out["missingArea"])
         self.assertIs(out["missingArea"]["result"], True)
         self.assertIn("顶背离", out["missingArea"]["html"])
-        self.assertEqual(out["accents"], [])
+        for key in ("top", "bottom", "rawPrecision"):
+            self.assertIn("双背驰", out[key]["html"])
+        for key in ("first", "equalPrice", "equalDif", "missingCurrent", "missingReference", "missingArea", "future"):
+            self.assertNotIn("双背驰", out[key]["html"])
+        for key in ("equalDif", "missingCurrent", "missingReference"):
+            self.assertEqual(out[key]["accent"], {"dir": 1, "doubleDivergence": False})
+        for key in ("first", "equalPrice", "missingArea", "future"):
+            self.assertNotIn("accent", out[key])
 
     def test_zhongshu_divergence_uses_nearest_eligible_segment_in_time(self):
         out = run_expr("""(() => {
@@ -787,7 +797,7 @@ process.stdout.write(JSON.stringify(out));
           };
           const regions = D.zhongshuRegions(centers, ctx);
           const out = {inside: view(9, regions), outside: view(13, regions),
-            accents: [...D.polyDivergenceDirections(line, ctx, [5, 7], regions)],
+            accents: [...D.polyDivergenceAccents(line, ctx, [5, 7], regions)],
             noReference: view(5, D.zhongshuRegions([rect(0, 2)], ctx))};
           centers.forEach(center => center.rectKind = 'normal');
           out.ordinary = view(13, D.zhongshuRegions(centers, ctx));
@@ -801,7 +811,8 @@ process.stdout.write(JSON.stringify(out));
         self.assertEqual(out["inside"], [5, 3, .75, True, .75, True])
         self.assertEqual(out["outside"], [7, 1, .75, False, .8, True])
         self.assertEqual(out["ordinary"], [7, 5, 0, False, .3, False])
-        self.assertEqual(out["accents"], [[5, 1], [7, 1]])
+        self.assertEqual(out["accents"], [[5, {"dir": 1, "doubleDivergence": True}],
+                                          [7, {"dir": 1, "doubleDivergence": True}]])
         self.assertEqual(out["noReference"], [3, None, None, False, None, None])
         self.assertEqual(out["reverse"], [out["inside"], out["outside"]])
         self.assertEqual(out["incomplete"], [7, 1, None, False, .8, True])

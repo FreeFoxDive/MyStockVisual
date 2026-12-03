@@ -426,23 +426,58 @@ window.addEventListener('load', async () => {
     const ctx = drawCtx(), originalDrawings = STATE.draw.drawings;
     const accentLine = Drawings.createDrawing('poly', [9.5, 10.4, 9.9, 10.6, 9.4].map((p, i) =>
       Drawings.pointFromIdx(2 + i * 2, p, ctx.dateMap, ctx.n)));
-    const savedHist = ctx.bars.map(bar => bar.macd_hist);
+    const savedMacd = ctx.bars.map(bar => [bar.macd_hist, bar.macd_dif]);
     [3, -2, 5, -4, 1, -1, 1, -2, 0].forEach((hist, i) => { ctx.bars[i + 2].macd_hist = hist; });
-    const accents = [], stroke = canvas.stroke;
+    [0.375, -0.321, -0.125, -0.100].forEach((dif, i) => { ctx.bars[4 + i * 2].macd_dif = dif; });
+    const accents = [], highlights = [], doubleLabels = [];
+    const stroke = canvas.stroke, fillLabel = canvas.fillText;
     canvas.stroke = function(...args) {
       if (this.lineWidth === accentLine.style.width + 6) accents.push(this.strokeStyle);
+      if (this.lineWidth === 1 && this.getLineDash().length === 4) {
+        highlights.push({ color: this.strokeStyle, dash: this.getLineDash().join() });
+      }
       stroke.apply(this, args);
+    };
+    canvas.fillText = function(label, ...args) {
+      if (label === '双') doubleLabels.push(label);
+      fillLabel.call(this, label, ...args);
     };
     try {
       STATE.draw.drawings = [accentLine];
-      _renderDrawingsNow();
       const colorProbe = document.createElement('canvas').getContext('2d');
       const normalized = color => { colorProbe.strokeStyle = color; return colorProbe.strokeStyle; };
-      assert(accents.join() === [C().up, C().down].map(normalized).join(), 'only divergent segments get MACD accents');
+      const luminance = color => drawingColorLuminance(echarts.color.parse(color));
+      for (const theme of ['light', 'dark']) {
+        applyTheme(theme);
+        for (const lineColor of [C().up, C().down, '#f56c6c']) {
+          accentLine.style.color = lineColor;
+          accents.length = highlights.length = doubleLabels.length = 0;
+          _renderDrawingsNow();
+          assert(!accents.length && highlights.length === 2 && highlights.every(h => h.dash === '5,3,5,9'),
+            'double divergences use the 1px paired marks in both themes');
+          const base = luminance(lineColor) + 0.05;
+          assert(highlights.every(h => {
+            const mark = luminance(h.color) + 0.05;
+            return Math.max(base, mark) / Math.min(base, mark) >= 3;
+          }), 'paired marks retain contrast on matching and near-matching line colors');
+          assert(doubleLabels.length === 2, 'both double divergence labels appear with segment numbers off');
+        }
+      }
+      ctx.bars[8].macd_dif = ctx.bars[4].macd_dif;
+      accents.length = highlights.length = doubleLabels.length = 0;
+      _renderDrawingsNow();
+      assert(accents.join() === normalized(C().up) && highlights.length === 1 && doubleLabels.length === 1,
+        'histogram-only divergence keeps the existing glow, paired marks and label identify the double');
+      accentLine.style.dash = true;
+      highlights.length = 0;
+      _renderDrawingsNow();
+      assert(highlights.length === 1 && highlights[0].dash === '5,5,5,15',
+        'paired marks on dashed lines follow the original dash period');
     } finally {
       delete canvas.stroke;
+      delete canvas.fillText;
       STATE.draw.drawings = originalDrawings;
-      ctx.bars.forEach((bar, i) => { bar.macd_hist = savedHist[i]; });
+      ctx.bars.forEach((bar, i) => { [bar.macd_hist, bar.macd_dif] = savedMacd[i]; });
       redrawDrawings();
     }
 
