@@ -51,7 +51,7 @@ window.addEventListener('load', async () => {
   }
   function checkPeriodOrder(doc) {
     const buttons = [...doc.querySelectorAll('.period-group button')];
-    assert(buttons.map(button => button.id.slice(4)).join() === 'intraday,1d,1M,1w,5m,30m,1m,15m,60m',
+    assert(buttons.map(button => button.id.slice(4)).join() === 'intraday,1d,1w,1M,5m,30m,1m,15m,60m',
       'period button order');
   }
   async function editSavedPolyline() {

@@ -135,10 +135,10 @@ class PeriodLabelJsTest(unittest.TestCase):
         for p in all_periods:
             self.assertIn(p, labels, f"PERIOD_LABELS 缺周期 {p}")
         buttons = self._button_labels(set(all_periods))
-        expected = ["intraday", "1d", "1M", "1w", "5m", "30m", "1m", "15m", "60m"]
+        expected = ["intraday", "1d", "1w", "1M", "5m", "30m", "1m", "15m", "60m"]
         self.assertEqual(list(buttons), expected, "周期按钮顺序与需求不一致")
         self.assertEqual(all_periods, expected, "滚动顺序应与按钮排列一致")
-        self.assertEqual(list(buttons.values()), ["分时", "日", "月", "周", "5m", "30m", "1m", "15m", "60m"])
+        self.assertEqual(list(buttons.values()), ["分时", "日", "周", "月", "5m", "30m", "1m", "15m", "60m"])
         for p, text in buttons.items():
             self.assertEqual(labels[p], text,
                              f"周期 {p} 的标题文案与按钮不一致 (按钮「{text}」/ 标题「{labels[p]}」)")
