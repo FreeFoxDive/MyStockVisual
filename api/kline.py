@@ -427,16 +427,17 @@ def _history_response(symbol, period, adjust, cursor, anchor_close, limit, warmu
 
 
 def _segment_bounds(source, first, last):
-    fmt = "%Y-%m-%d %H:%M" if source == "30m" else "%Y-%m-%d"
+    minute = source in MINUTE_PERIODS
+    fmt = "%Y-%m-%d %H:%M" if minute else "%Y-%m-%d"
     start, end = (datetime.strptime(value, fmt) for value in (first, last))
     if start.strftime(fmt) != first or end.strftime(fmt) != last or start > end:
         raise ValueError("无效的线段日期")
     if source == "1w":
         start -= timedelta(days=start.weekday())
         end += timedelta(days=6 - end.weekday())
-    if source == "30m":
+    if minute:
         # 分钟柱以结束时间标记，上一根大周期柱的结束时间在区间之外。
-        return start - timedelta(minutes=29), end, start, end
+        return start - timedelta(minutes=int(source[:-1]) - 1), end, start, end
     return start, end + timedelta(days=1, microseconds=-1), start, end
 
 
@@ -509,17 +510,18 @@ def _segment_endpoint_bars(symbol, source, first, last, now):
             days.update(trading_days)
         return days
 
-    step = timedelta(minutes=30 if source == "1d" else 5)
+    step = timedelta(minutes=int(SEGMENT_PERIODS[source][:-1]))
+    parent_span = timedelta(minutes=int(source[:-1])) if source in MINUTE_PERIODS else None
     expected = set()
     for anchor in {first, last}:
         sessions = _segment_sessions(market, anchor.date(), now.tzinfo, anchor.date())
         closes = set()
         for opened, closed in sessions:
             start, end = opened, closed
-            if source == "30m":
+            if parent_span is not None:
                 if not opened < anchor <= closed:
                     continue
-                start, end = max(opened, anchor - timedelta(minutes=30)), anchor
+                start, end = max(opened, anchor - parent_span), anchor
             while start < end:
                 start = min(start + step, end)
                 closes.add(start)
@@ -563,7 +565,7 @@ def _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, no
 
     # 按结束游标倒取，但只取靠近接缝的柱。即使跨午休/休市，分页也不会跳过中间的柱。
     latest = now.replace(tzinfo=None)
-    days = {"1d": 900, "30m": 180, "5m": 45}[period]
+    days = {"1d": 900, "30m": 180, "5m": 45, "1m": 9}[period]
     span = timedelta(days=days)
     page_size = MINUTE_SYMBOL_MAX_BARS if retention is not None else 1500
     end = min(latest, cursor + span)

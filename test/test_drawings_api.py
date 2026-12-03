@@ -260,6 +260,63 @@ class DrawingsApiTest(unittest.TestCase):
         self.assertNotEqual(replacement["rectangle"]["id"], moved["id"])
         self.assertEqual(bind(params())["rectangle"], replacement["rectangle"])
 
+    def test_five_minute_drill_links_one_minute_rectangles(self):
+        symbol = "600007.SH"
+        headers = self._csrf(self.client)
+        parent = {"type": "poly", "id": "parent-5m", "points": [
+            {"nodeId": "a", "t": "2026-10-08 10:05", "p": 10},
+            {"nodeId": "b", "t": "2026-10-08 10:10", "p": 12},
+            {"nodeId": "c", "t": "2026-10-08 10:20", "p": 9},
+        ]}
+        manual = {"type": "rect", "id": "manual-1m", "rectKind": "zhongshu", "points": [
+            {"t": "2026-10-08 10:06", "p": 12}, {"t": "2026-10-08 10:20", "p": 9},
+        ]}
+
+        def read(period):
+            return self.client.get("/api/drawings", query_string={"symbol": symbol, "period": period}).get_json()
+
+        def write(period, drawings):
+            response = self.client.put("/api/drawings", headers=headers, json={
+                **read(period), "drawings": drawings,
+            })
+            self.assertEqual(response.status_code, 200, response.get_json())
+
+        def params(start_id, end_id):
+            state = read("5m")
+            return {"symbol": symbol, "source_period": "5m", "user_id": state["user_id"],
+                    "revision": state["revision"], "drawing_id": parent["id"],
+                    "start_id": start_id, "end_id": end_id}
+
+        def bind(source, first, last, direction, number):
+            response = self.client.post("/api/drawings/drill", headers=headers, json={
+                **source, "first": first, "last": last, "high": 13, "low": 8,
+                "direction": direction, "segment_number": number,
+            })
+            self.assertEqual(response.status_code, 200, response.get_json())
+            return response.get_json()
+
+        write("5m", [parent])
+        write("1m", [manual])
+        self.assertEqual(bind(params("b", "c"), "2026-10-08 10:06", "2026-10-08 10:20", -1, 2),
+                         {"rectangle": manual, "created": False})
+        first = bind(params("a", "b"), "2026-10-08 10:01", "2026-10-08 10:10", 1, 1)
+        self.assertTrue(first["created"])
+        auto = first["rectangle"]
+        self.assertEqual(auto["text"], "5 分钟 第 1 段")
+        self.assertEqual(auto["sourceDrawingId"], parent["id"])
+
+        moved = {**auto, "points": [{"t": "2026-10-08 10:03", "p": 14}, {"t": "2026-10-08 10:12", "p": 9}]}
+        write("1m", [manual, moved])
+        response = self.client.get("/api/drawings/drill", query_string=params("a", "b"))
+        self.assertEqual(response.get_json(), {"rectangle": moved})
+        self.assertEqual(bind({**params("a", "b"), "existing_id": auto["id"]},
+                              "2026-10-08 10:03", "2026-10-08 10:12", 0, 1),
+                         {"rectangle": moved, "created": False})
+        write("5m", [{**parent, "points": parent["points"][1:]}])
+        self.assertEqual(read("1m")["drawings"], [manual])
+        write("5m", [parent])
+        self.assertEqual(read("1m")["drawings"], [manual, moved])
+
     def test_concurrent_drill_and_legacy_rectangles(self):
         import trades
         uid = self.client.get("/api/drawings?symbol=600005.SH&period=1d").get_json()["user_id"]

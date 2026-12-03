@@ -756,6 +756,20 @@ window.addEventListener('load', async () => {
       Date.now = realNow;
     }
 
+    const sourceDates = STATE.klineData.klines.map(bar => bar.date);
+    zoomToBars(sourceDates.indexOf('2026-10-08 10:00'), sourceDates.indexOf('2026-10-08 10:15'));
+    STATE.draw.drawings.unshift(Drawings.createDrawing('poly', [
+      { t: '2026-10-08 10:05', p: 9.4 }, { t: '2026-10-08 10:15', p: 10.6 },
+    ], { id: 'drill-5m' }));
+    scheduleSave();
+    selectSegment('mouse');
+    assert(menu.textContent === '第 1 段 → 1 分钟', 'a five-minute segment offers a one-minute drill');
+    clickDrill();
+    await checkDestination('1m');
+    assert(rectangles().length === 1 && rectangles()[0].text === '5 分钟 第 1 段',
+      'the one-minute rectangle identifies its five-minute parent');
+    await checkSegmentPaging('1m');
+
     await changePeriod('1w');
     selectSegment('mouse');
     clickDrill();

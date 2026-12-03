@@ -43,6 +43,7 @@ class ChartTransportTest(unittest.TestCase):
             ("1d", pd.bdate_range("2026-01-05", periods=700)),
             ("30m", pd.date_range("2026-01-05 10:00", periods=700, freq="30min")),
             ("5m", pd.date_range("2026-01-05 09:35", periods=700, freq="5min")),
+            ("1m", pd.date_range("2026-01-05 09:31", periods=700, freq="min")),
         ):
             with self.subTest(period=period):
                 frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.),
@@ -50,6 +51,8 @@ class ChartTransportTest(unittest.TestCase):
                 cursor = dates[350]
                 fmt = "%Y-%m-%d" if period == "1d" else "%Y-%m-%d %H:%M"
                 now = dates[-1].to_pydatetime().replace(hour=23)  # Complete the last fixture day.
+                if period == "1m":
+                    now += pd.Timedelta(days=10)
 
                 def provider(symbol, target, count, adjust, end_time, **options):
                     self.assertEqual((symbol, target, adjust), ("588200.SH", period, "forward"))
@@ -68,6 +71,9 @@ class ChartTransportTest(unittest.TestCase):
                     self.assertFalse(self.segment_page(period, "after", dates[-1].strftime(fmt)).get_json()["has_more"])
                 if period != "1d":
                     self.assertGreater(upstream.call_count, 0)
+                if period == "1m":
+                    after_end = pd.Timestamp(upstream.call_args_list[1].args[4], unit="ms", tz="Asia/Shanghai")
+                    self.assertEqual(after_end.tz_localize(None), cursor + pd.Timedelta(days=9))
                 self.assertEqual(before.status_code, 200, before.get_json())
                 self.assertEqual(after.status_code, 200, after.get_json())
                 self.assertEqual([row[0] for row in before.get_json()["rows"]], dates[50:350].strftime(fmt).tolist())
@@ -263,6 +269,40 @@ class ChartTransportTest(unittest.TestCase):
             args = ("30m", "5m", "2026-10-08 10:00", "2026-10-08 10:30")
             self.assertEqual(self.segment_request(*args).status_code, 404)
             self.assertEqual(self.segment_request(*args).status_code, 404)
+
+    def test_segment_five_minute_to_one_minute_uses_complete_endpoint_bars(self):
+        dates = pd.date_range("2026-10-08 11:25", "2026-10-08 11:30", freq="min").append(
+            pd.date_range("2026-10-08 13:01", "2026-10-08 13:06", freq="min"))
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        args = ("5m", "1m", "2026-10-08 11:30", "2026-10-08 13:05")
+        missing = frame.drop(pd.Timestamp("2026-10-08 13:03"))
+        pages = [frame, None, missing, None, frame, None, kline.kline_source.SourceBusy()]
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2)), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "fetch_af_history", side_effect=pages) as upstream:
+            expired = self.segment_request("5m", "1m", "2025-12-01 11:30", args[3])
+            self.assertEqual(expired.status_code, 422)
+            self.assertIn("365 天", expired.get_json()["error"])
+            upstream.assert_not_called()
+            response = self.segment_request(*args)
+            self.assertEqual(response.status_code, 200, response.get_json())
+            self.assertEqual(response.get_json()["segment_window"],
+                             {"first": "2026-10-08 11:26", "last": "2026-10-08 13:05"})
+            stamps = [row[0] for row in response.get_json()["rows"]]
+            self.assertEqual(stamps, dates.strftime("%Y-%m-%d %H:%M").tolist())
+            incomplete = self.segment_request(*args)
+            self.assertEqual(incomplete.status_code, 404)
+            self.assertIn("未覆盖线段的两端", incomplete.get_json()["error"])
+            response = self.segment_request("5m", "1m", "2026-10-08 11:27", "2026-10-08 13:03", exact=True)
+            self.assertEqual(response.status_code, 200, response.get_json())
+            self.assertEqual(response.get_json()["segment_window"],
+                             {"first": "2026-10-08 11:27", "last": "2026-10-08 13:03"})
+            busy = self.segment_request(*args)
+            self.assertEqual(busy.status_code, 429)
+            self.assertIn("额度暂忙", busy.get_json()["error"])
+            for call in upstream.call_args_list:
+                self.assertEqual(call.args[:4], ("600002.SH", "1m", 5000, "forward"))
+                self.assertEqual(call.kwargs, {"minute_symbol": True})
 
     def test_segment_daily_to_minute_uses_us_early_close(self):
         dates = pd.date_range("2026-11-27 10:00", "2026-11-27 13:00", freq="30min")

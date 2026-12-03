@@ -3639,8 +3639,8 @@ def list_recent_screener_runs(limit=20):
 
 CHART_DRAWINGS_MAX = 500          # 单 (symbol, period) 画线数量上限
 _CHART_DRAWINGS_BYTES = 512 * 1024  # JSON 序列化大小上限
-DRAWING_DRILL_PERIODS = {"1w": "1d", "1d": "30m", "30m": "5m"}
-_DRILL_LABELS = {"1w": "周K", "1d": "日K", "30m": "30 分钟"}
+DRAWING_DRILL_PERIODS = {"1w": "1d", "1d": "30m", "30m": "5m", "5m": "1m"}
+_DRILL_LABELS = {"1w": "周K", "1d": "日K", "30m": "30 分钟", "5m": "5 分钟"}
 
 
 class DrawingConflict(ValueError):

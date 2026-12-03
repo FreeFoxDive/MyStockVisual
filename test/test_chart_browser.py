@@ -129,6 +129,7 @@ class ChartBrowserTest(unittest.TestCase):
             "1d": ("2026-09-28", "2026-10-16"),
             "30m": ("2026-10-08 10:00", "2026-10-12 15:00"),
             "5m": ("2026-10-08 10:05", "2026-10-12 14:30"),
+            "1m": ("2026-10-08 10:01", "2026-10-08 10:15"),
         }
         second_minute_range = ("2026-10-15 10:00", "2026-10-16 15:00")
         drill_dates = {
@@ -139,6 +140,8 @@ class ChartBrowserTest(unittest.TestCase):
                     "2026-10-09 14:30", "2026-10-12 14:00", "2026-10-12 14:30", "2026-10-12 15:00", "2026-10-13 10:00"],
             "5m": ["2026-10-08 10:00", "2026-10-08 10:05", "2026-10-08 10:10", "2026-10-08 10:15",
                    "2026-10-12 14:25", "2026-10-12 14:30", "2026-10-12 14:35"],
+            "1m": [(datetime(2026, 10, 8, 9, 59) + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M")
+                   for i in range(19)],
         }
         for period, anchors in {
             "1w": [("2026-10-16", 10.6), ("2026-10-02", 9.4), ("2026-09-25", 10)],
@@ -270,6 +273,8 @@ class ChartBrowserTest(unittest.TestCase):
                             stamp = datetime.fromisoformat(cursor)
                             if side == "after" and period == "5m":
                                 offset = timedelta(minutes=5)
+                            elif period == "1m":
+                                offset = timedelta(minutes=-1 if side == "before" else 1)
                             else:
                                 offset = timedelta(days=-1 if side == "before" else 3 if period == "1d" else 1)
                             page_stamp = (stamp + offset).strftime("%Y-%m-%d" if period == "1d" else "%Y-%m-%d %H:%M")
@@ -338,6 +343,7 @@ class ChartBrowserTest(unittest.TestCase):
         self.assertEqual(drill_queries.count(("1d", "30m", "2026-10-15", "2026-10-16")), 2)
         self.assertIn(("1d", "30m", *second_minute_range), drill_queries)
         self.assertIn(("30m", "5m", "2026-10-08 10:30", "2026-10-12 14:30"), drill_queries)
+        self.assertIn(("5m", "1m", "2026-10-08 10:05", "2026-10-08 10:15"), drill_queries)
         self.assertEqual({(period, side) for period, side, _ in segment_pages},
                          {(period, side) for period in drill_ranges for side in ("before", "after")})
         self.assertEqual([cursor for period, side, cursor in segment_pages if (period, side) == ("5m", "after")],
@@ -348,13 +354,15 @@ class ChartBrowserTest(unittest.TestCase):
             ("30m", [("日K 第 1 段", "#67c23a", drill_ranges["30m"], (12, 8)),
                      ("日K 第 4 段", "#f56c6c", second_minute_range, (11, 9))]),
             ("5m", []),
+            ("1m", [("5 分钟 第 1 段", "#f56c6c", drill_ranges["1m"], (12, 8))]),
         ):
             rectangles = [d for d in trades.get_chart_drawings(first, drill_symbol, period) if d.get("coverBars")]
             self.assertEqual(len(rectangles), len(expected))
             for rectangle, (title, color, dates, prices) in zip(rectangles, expected):
                 self.assertEqual(rectangle["rectKind"], "normal")
                 self.assertEqual(rectangle["text"], title)
-                self.assertEqual(rectangle["sourceDrawingId"], "drill-" + {"1d": "1w", "30m": "1d", "5m": "30m"}[period])
+                parent = {"1d": "1w", "30m": "1d", "5m": "30m", "1m": "5m"}[period]
+                self.assertEqual(rectangle["sourceDrawingId"], "drill-" + parent)
                 self.assertEqual(len(json.loads(rectangle["sourceSegmentKey"])), 4)
                 self.assertEqual(rectangle["style"]["color"], color)
                 self.assertEqual([(pt["t"], pt["p"]) for pt in rectangle["points"]], list(zip(dates, prices)))

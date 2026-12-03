@@ -10195,6 +10195,7 @@ const POLY_DRILL_PERIODS = {
   '1w': { period: '1d', label: '日K' },
   '1d': { period: '30m', label: '30 分钟' },
   '30m': { period: '5m', label: '5 分钟' },
+  '5m': { period: '1m', label: '1 分钟' },
 };
 
 function minuteHistoryStart(symbol) {
@@ -10285,9 +10286,10 @@ async function drillIntoPolySegment() {
       dates = range.map(i => ctx.dateMap.dates[i]);
       direction = Math.sign((b.p - a.p) * (Drawings.polyAnchorIdx(b, ctx) - Drawings.polyAnchorIdx(a, ctx)));
     }
-    // 30 分钟柱以结束时间标记，首次下钻需覆盖大周期柱的整个区间。
-    const lower = !rectangle && source === '30m'
-      ? new Date(Date.parse(dates[0].replace(' ', 'T') + ':00Z') - 29 * 60000).toISOString().slice(0, 10)
+    // 分钟柱以结束时间标记，首次下钻需覆盖大周期柱的整个区间。
+    const sourceMinutes = MINUTE_PERIODS.includes(source) ? parseInt(source, 10) : 0;
+    const lower = !rectangle && sourceMinutes
+      ? new Date(Date.parse(dates[0].replace(' ', 'T') + ':00Z') - (sourceMinutes - 1) * 60000).toISOString().slice(0, 10)
       : dates[0].slice(0, 10);
     if (earliest && lower < earliest) throw new Error('所选区间超出 AlphaFeed 最近 365 天的分钟行情范围');
 
