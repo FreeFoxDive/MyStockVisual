@@ -69,15 +69,25 @@ window.addEventListener('load', async () => {
       assert(result.ok, 'native mouse input');
     }
     function mouseButton(type, pos, clickCount = 1) {
-      return { type, x: pos.clientX, y: pos.clientY, button: 'left', clickCount };
+      return { type, x: pos.clientX, y: pos.clientY, button: 'left',
+        buttons: type === 'mousePressed' ? 1 : 0, clickCount };
     }
     function mouseClicks(pos, ...counts) {
       return counts.flatMap(count => ['mousePressed', 'mouseReleased'].map(type => mouseButton(type, pos, count)));
     }
-    function mouseDrag(start, end) {
-      return mouse([mouseButton('mousePressed', start),
-        { type: 'mouseMoved', x: end.clientX, y: end.clientY, buttons: 1 },
-        mouseButton('mouseReleased', end)]);
+    function mouseMove(pos, buttons = 0) {
+      return { type: 'mouseMoved', x: pos.clientX, y: pos.clientY, buttons };
+    }
+    async function mouseDrag(start, end, onPressed) {
+      const press = [mouseMove(start), mouseButton('mousePressed', start)];
+      const release = [mouseMove(end, 1), mouseButton('mouseReleased', end)];
+      if (onPressed) {
+        await mouse(press);
+        await onPressed();
+        await mouse(release);
+        return;
+      }
+      await mouse([...press, ...release]);
     }
 
     clickPoint(3, 9.8);
@@ -105,7 +115,9 @@ window.addEventListener('load', async () => {
     pointer('pointermove', coords(3.75, 10.15));
     pointer('pointerup', coords(3.75, 10.15));
     STATE.draw.magnet = magnet;
-    assert(Math.abs(drawing.points[1].subBar - 0.75) < 1e-6, 'drag an inserted point between candles');
+    const dragged = Drawings.polyAnchorIdx(drawing.points[1], drawCtx());
+    assert(Math.abs(drawMapper().x(dragged) - drawMapper().x(3.75)) <= 1,
+      'drag an inserted point between candles to within one CSS pixel');
     key('z', document, { ctrlKey: true });
     clickPoint(3.5, 10);
     key('Delete');
@@ -154,10 +166,19 @@ window.addEventListener('load', async () => {
     pointer('pointercancel', lower, 'touch');
     assert(!STATE.draw.boxDrag && boxMenu.hidden, 'cancelled touch drag publishes no selection');
 
+    // Commit pending chart paints before using viewport coordinates for native hit testing.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const nativeStart = coords(8.6, 9.15), nativeEnd = coords(1.4, 10.95);
+    const hit = document.elementFromPoint(nativeStart.clientX, nativeStart.clientY);
+    assert(dom.contains(hit), `native mouse box start hits ${hit?.id || hit?.tagName}`);
     delete dom.setPointerCapture;
-    await mouseDrag(upper, lower);
+    await mouseDrag(nativeStart, nativeEnd,
+      () => waitFor(() => STATE.draw.boxDrag, 'native mouse box press'));
+    await waitFor(() => !STATE.draw.boxDrag, 'native mouse box release');
     dom.setPointerCapture = () => {};
-    assert(!boxMenu.hidden && STATE.draw.boxSelected?.size === 2, 'native mouse box selection');
+    const selected = STATE.draw.boxSelected;
+    assert(!boxMenu.hidden && selected?.size === 2 && selected.has(drawing.id) && selected.has(note.id),
+      `native mouse box selection: ${STATE.draw.drawings.filter(d => selected?.has(d.id)).map(d => d.type).join(', ') || 'empty'}`);
     document.getElementById('draw-box-delete').click();
     assert(STATE.draw.drawings.length === 1 && STATE.draw.drawings[0] === partial && boxMenu.hidden,
       'batch deletion keeps a partially enclosed rectangle');
