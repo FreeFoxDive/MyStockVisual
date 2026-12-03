@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,6 +20,9 @@ if str(_VISUAL) not in sys.path:
 class AuthRouteSmokeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        import security
+        cls.enterClassContext(mock.patch.multiple(security, _rate_limit_tokens=float(security.RATE_LIMIT_PER_MIN),
+                                                  _rate_limit_last_refill=time.time()))
         cls._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cls._db = Path(cls._tmpdir.name) / "test_trades.db"
         import trades

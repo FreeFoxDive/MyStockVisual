@@ -25,19 +25,45 @@ if str(VISUAL) not in sys.path:
 CDP_MOUSE = """
 const events = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const socket = new WebSocket(process.argv[1]);
-let id = 0;
+const boxProbes = {
+  boxPressed: '!!STATE.draw.boxDrag',
+  boxMoved: `(() => {
+    const drag = STATE.draw.boxDrag;
+    return !!drag && drag.end.x < drag.start.x - 4 && drag.end.y < drag.start.y - 4;
+  })()`,
+};
+let id = 0, probe;
 function sendNext() {
-  if (events.length) {
-    socket.send(JSON.stringify({ id: ++id, method: 'Input.dispatchMouseEvent', params: events.shift() }));
-  } else {
+  if (!events.length) {
     socket.close();
+    return;
   }
+  const { waitFor, ...params } = events.shift();
+  probe = waitFor;
+  if (probe) {
+    if (!Object.hasOwn(boxProbes, probe)) throw Error('Unknown browser probe: ' + probe);
+    // Observe the renderer without detaching the CDP client during pointer capture.
+    const expression = `new Promise(resolve => {
+      const deadline = performance.now() + 2500;
+      function check() {
+        if (${boxProbes[probe]}) resolve(true);
+        else if (performance.now() >= deadline) resolve(false);
+        else requestAnimationFrame(check);
+      }
+      check();
+    })`;
+    socket.send(JSON.stringify({ id: ++id, method: 'Runtime.evaluate',
+      params: { expression, awaitPromise: true, returnByValue: true } }));
+    return;
+  }
+  socket.send(JSON.stringify({ id: ++id, method: 'Input.dispatchMouseEvent', params }));
 }
 socket.addEventListener('open', sendNext);
 socket.addEventListener('message', ({data}) => {
   const reply = JSON.parse(data);
   if (reply.id !== id) return;
   if (reply.error) throw Error(reply.error.message);
+  if (probe && reply.result?.result?.value !== true) throw Error('Browser did not observe ' + probe);
   sendNext();
 });
 socket.addEventListener('error', () => { throw Error('Could not connect to Chromium DevTools'); });

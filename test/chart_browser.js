@@ -95,16 +95,9 @@ window.addEventListener('load', async () => {
     function mouseMove(pos, buttons = 0) {
       return { type: 'mouseMoved', x: pos.clientX, y: pos.clientY, buttons };
     }
-    async function mouseDrag(start, end, onPressed) {
-      const press = [mouseMove(start), mouseButton('mousePressed', start)];
-      const release = [mouseMove(end, 1), mouseButton('mouseReleased', end)];
-      if (onPressed) {
-        await mouse(press);
-        await onPressed();
-        await mouse(release);
-        return;
-      }
-      await mouse([...press, ...release]);
+    async function mouseDrag(start, end) {
+      await mouse([mouseMove(start), mouseButton('mousePressed', start),
+        mouseMove(end, 1), mouseButton('mouseReleased', end)]);
     }
 
     clickPoint(3, 9.8);
@@ -189,8 +182,8 @@ window.addEventListener('load', async () => {
     const hit = document.elementFromPoint(nativeStart.clientX, nativeStart.clientY);
     assert(dom.contains(hit), `native mouse box start hits ${hit?.id || hit?.tagName}`);
     delete dom.setPointerCapture;
-    await mouseDrag(nativeStart, nativeEnd,
-      () => waitFor(() => STATE.draw.boxDrag, 'native mouse box press'));
+    await mouse([mouseMove(nativeStart), mouseButton('mousePressed', nativeStart), { waitFor: 'boxPressed' },
+      mouseMove(nativeEnd, 1), { waitFor: 'boxMoved' }, mouseButton('mouseReleased', nativeEnd)]);
     await waitFor(() => !STATE.draw.boxDrag, 'native mouse box release');
     dom.setPointerCapture = () => {};
     const selected = STATE.draw.boxSelected;

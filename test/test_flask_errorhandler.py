@@ -42,6 +42,9 @@ class _Recorder:
 class FlaskErrorHandlerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        import security
+        cls.enterClassContext(mock.patch.multiple(security, _rate_limit_tokens=float(security.RATE_LIMIT_PER_MIN),
+                                                  _rate_limit_last_refill=time.time()))
         cls._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cls._db = Path(cls._tmpdir.name) / "test_err.db"
         cls._orig_db = trades._db_path

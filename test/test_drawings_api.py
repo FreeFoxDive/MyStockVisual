@@ -7,9 +7,11 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 _VISUAL_DIR = Path(__file__).resolve().parents[1]
 if str(_VISUAL_DIR) not in sys.path:
@@ -38,7 +40,11 @@ class DrawingsApiTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        import security
         import trades
+        # 整套测试共用进程，画线接口测试使用自己的令牌额度。
+        cls.enterClassContext(patch.multiple(security, _rate_limit_tokens=float(security.RATE_LIMIT_PER_MIN),
+                                             _rate_limit_last_refill=time.time()))
         cls._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cls._db = Path(cls._tmpdir.name) / "test_drawings.db"
         cls._orig_db = trades._db_path
