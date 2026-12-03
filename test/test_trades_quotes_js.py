@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""交易页/监控页现价快照兜底的 JS 回归测试。
+"""交易页表单、风控列和交易页/监控页现价快照的 JS 回归测试。
 
 背景 (bug): commit 9f6e9f9 给 LiveMarket 加了时段门控后, 盘后/午休 tick() 直接
 return, 一个行情请求都不发, 交易记录「现价」整列 —; 且交易页翻页/筛选后
@@ -454,6 +454,73 @@ console.log(JSON.stringify(results));
         self.assertIn("收盘线", data["today"]["html"])
         self.assertNotIn("止盈", data["today"]["html"])
         self.assertNotIn("收盘线", data["closed"]["html"])
+
+
+class RepoDaysJsTest(unittest.TestCase):
+    def test_switching_trade_type_fills_repo_days_and_preserves_explicit_values(self):
+        trades = _TRADES_HTML.read_text(encoding="utf-8")
+        functions = ("openModal", "onTypeChange", "onRepoTermsChange", "onRepoDaysInput")
+        script = "\n".join(_extract_fn(trades, name) for name in functions) + """
+const assert = require('node:assert/strict');
+const state = { trades: [
+  { id: 1, type: 'simple' },
+  { id: 2, type: 'batch', legs: [] },
+  { id: 3, type: 'reverse_repo', symbol: '204001.SH', entry_date: '2026-12-03', repo_days: 5 },
+  { id: 4, type: 'reverse_repo', symbol: '204001.SH', entry_date: '2026-12-03', tenor: 1 },
+] };
+const fields = new Map();
+function field(id) {
+  if (!fields.has(id)) fields.set(id, { value: '', style: {}, classList: { add() {} } });
+  return fields.get(id);
+}
+const code = field('t-repo-code');
+code.options = [{ value: '204001.SH', dataset: { days: '1' } }];
+Object.defineProperty(code, 'selectedIndex', { get: () => code.value ? 0 : -1 });
+const date = field('t-repo-date');
+const days = field('t-repo-days');
+const type = { value: 'simple' };
+const document = {
+  getElementById: field,
+  querySelector(selector) {
+    if (selector.endsWith(':checked')) return type;
+    if (selector === '.autocomplete') return field(selector);
+    return { set checked(value) { if (value) type.value = selector.match(/value="([^"]+)"/)[1]; } };
+  },
+};
+const noop = () => {};
+const setTradeDateMaxs = noop, renderModelSelect = noop, refreshChandelierPreview = noop;
+const onStatusChange = noop, seedLegsFromSimple = noop, renderLegs = noop;
+const focusFirstInput = noop, hideSymbolDropdown = noop, repoPreview = noop;
+const todayISO = () => '2026-12-04';
+
+for (const id of [1, 2]) {
+  openModal(id);
+  type.value = 'reverse_repo';
+  onTypeChange();
+  code.value = '204001.SH';
+  onRepoTermsChange();
+  assert.equal(days.value, 1);
+  date.value = '2026-12-03';
+  onRepoTermsChange();
+  assert.equal(days.value, 3);
+  days.value = '4';
+  onRepoDaysInput(days.value);
+  date.value = '2026-12-02';
+  onRepoTermsChange();
+  assert.equal(days.value, '4');
+}
+
+openModal(3);
+assert.equal(days.value, 5);
+date.value = '2026-12-02';
+onRepoTermsChange();
+assert.equal(days.value, 5);
+
+openModal(4);
+assert.equal(days.value, 1);
+console.log('ok');
+"""
+        self.assertEqual(run_node(script), "ok")
 
 
 if __name__ == "__main__":

@@ -556,7 +556,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
       <div class="grid">
         <div class="full">
           <label>代码 <span style="color:var(--up-text)">*</span></label>
-          <select id="t-repo-code" onchange="onRepoCodeChange()"></select>
+          <select id="t-repo-code" onchange="onRepoTermsChange()"></select>
         </div>
         <div>
           <label>成交利率 (%) <span style="color:var(--up-text)">*</span></label>
@@ -568,11 +568,11 @@ td.neg { color: var(--down-text); font-weight: 600; }
         </div>
         <div>
           <label>买入日期 <span style="color:var(--up-text)">*</span></label>
-          <input type="date" id="t-repo-date" onchange="repoPreview()">
+          <input type="date" id="t-repo-date" onchange="onRepoTermsChange()">
         </div>
         <div>
           <label>计息天数 <span style="color:var(--up-text)">*</span></label>
-          <input type="number" id="t-repo-days" min="1" step="1" placeholder="默认=期限，可改" oninput="repoPreview()">
+          <input type="number" id="t-repo-days" min="1" step="1" placeholder="自动填入，可改" oninput="onRepoDaysInput(this.value)">
         </div>
         <div class="full">
           <label>理由 (可选)</label>
@@ -635,6 +635,7 @@ const state = {
   page: 1,
   pageSize: 20,
   editingId: null,
+  repoDaysAutoFill: true,
   selectedSymbol: null,   // {symbol, name}
   legs: [],               // 批次腿编辑器草稿
   quotes: {},             // {symbol: quote|null} 持仓股票现价 (null=超时/失败, 显示 —)
@@ -2220,7 +2221,9 @@ function openModal(id) {
   document.getElementById('t-repo-rate').value = isRepo ? t.entry_price : '';
   document.getElementById('t-repo-principal').value = isRepo ? t.quantity : '';
   document.getElementById('t-repo-date').value = isRepo ? t.entry_date : '';
-  document.getElementById('t-repo-days').value = isRepo ? (t.repo_days || t.tenor || '') : '';
+  const repoDays = isRepo ? (t.repo_days || t.tenor || '') : '';
+  document.getElementById('t-repo-days').value = repoDays;
+  state.repoDaysAutoFill = repoDays === '';
   document.getElementById('t-repo-reason').value = isRepo ? (t.entry_reason || '') : '';
   const typeRadio = document.querySelector(`input[name="t-type"][value="${isRepo ? 'reverse_repo' : (isBatch ? 'batch' : 'simple')}"]`);
   if (typeRadio) typeRadio.checked = true;
@@ -2273,8 +2276,7 @@ function onTypeChange() {
     seedLegsFromSimple();
     renderLegs();
   } else if (repo) {
-    onRepoCodeChange();
-    repoPreview();
+    onRepoTermsChange();
   } else {
     onStatusChange();
   }
@@ -2310,13 +2312,20 @@ function initRepoCodeSelect() {
     `<option value="${r.code}" data-days="${r.days}">${r.name} (${r.code})</option>`).join('');
 }
 
-function onRepoCodeChange() {
+function onRepoTermsChange() {
   const sel = document.getElementById('t-repo-code');
   const opt = sel.options[sel.selectedIndex];
-  const daysInput = document.getElementById('t-repo-days');
-  if (opt && opt.value && !daysInput.value) {
-    daysInput.value = opt.dataset.days;   // 默认=期限, 可改
+  if (opt?.value && state.repoDaysAutoFill) {
+    const entryDate = document.getElementById('t-repo-date').value || todayISO();
+    const isThursday = new Date(`${entryDate}T00:00:00Z`).getUTCDay() === 4;
+    const tenor = Number(opt.dataset.days);
+    document.getElementById('t-repo-days').value = tenor === 1 && isThursday ? 3 : tenor;
   }
+  repoPreview();
+}
+
+function onRepoDaysInput(value) {
+  state.repoDaysAutoFill = value === '';
   repoPreview();
 }
 
