@@ -169,7 +169,9 @@ class PolyNumberPlacementTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能验证段号位置")
     def test_avoids_wick_body_and_previous_labels(self):
         src = INDEX_HTML.read_text(encoding="utf-8")
-        script = _extract_fn(src, "placePolyNumber") + r"""
+        script = "\n".join(_extract_fn(src, name) for name in (
+            "visitDrawingCandleBounds", "drawingLabelFits", "placePolyNumber",
+        )) + r"""
 const assert = require('node:assert/strict');
 const bars = [{ high:80, low:50, open:64, close:55 }];
 const P = { x: i => 60 + i * 30, idxAt: x => (x-60)/30, y: p => 100-p,
@@ -185,6 +187,159 @@ assert(next && (next.right <= placed.left || next.left >= placed.right ||
   next.bottom <= placed.top || next.top >= placed.bottom));
 assert.equal(placePolyNumber(body, 6, P, ctx, 12, [P.grid]), null);
 assert.equal(placePolyNumber([50,50,59,50], 6, P, ctx, 12, []), null);
+"""
+        subprocess.run(["node", "-e", script], check=True)
+
+
+class DrillRectTitleTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "需要 node 才能验证矩形标题避让")
+    def test_title_avoids_candles_and_zhongshu(self):
+        src = INDEX_HTML.read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(src, name) for name in (
+            "visitDrawingCandleBounds", "drawingLabelFits", "findDrillRectTitleSlot",
+            "placeDrillRectTitle", "paintDrillRectTitles",
+        )) + r"""
+const assert = require('node:assert/strict');
+const P = { x: i => 20 + i * 20, idxAt: x => (x - 20) / 20, y: price => 120 - price,
+  grid: { left: 0, right: 180, top: 0, bottom: 120 } };
+const candle = { high: 80, low: 40, open: 65, close: 50 };
+const bars = [{ ...candle, high: 112 }, ...Array(7).fill(candle)];
+const ctx = { bars, n: bars.length };
+const drawingCandleWidth = () => 12;
+const C = () => ({ bg: 'white', text: 'black' });
+const labels = [];
+const c2 = { save() {}, restore() {}, strokeText() {}, measureText: () => ({ width: 44 }),
+  fillText: (text, x, y) => labels.push({ text, x, y }) };
+
+const title = '日K 第 3 段';
+const topRect = { x: 14, y: 30, w: 128, h: 45 };
+const placed = placeDrillRectTitle(topRect, { w: 48, h: 16 }, P, ctx, 12, []);
+assert(placed.bottom < topRect.y && placed.left > P.x(0), 'first candle wick moves the title sideways');
+assert.equal(placeDrillRectTitle({ ...topRect, x: -140 }, { w: 48, h: 16 }, P, ctx, 12, []), null);
+
+const fullHeightRect = { x: 12, y: 0, w: 150, h: 120 };
+const region = { left: 0, right: 7, high: 120, low: 94 };
+const hoverBoxes = [];
+paintDrillRectTitles(c2, [{ rect: fullHeightRect, title }], P, ctx, [region], hoverBoxes);
+assert.deepEqual(labels.map(label => label.text), [title]);
+assert(hoverBoxes[0].top > P.y(region.low) && hoverBoxes[0].bottom <= P.grid.bottom,
+  'the title moves to the lower edge when the upper edge overlaps a zhongshu');
+labels.length = 0;
+paintDrillRectTitles(c2, [{ rect: fullHeightRect, title }], P, ctx, [{ ...region, low: 0 }], []);
+assert.deepEqual(labels, [], 'skip the title when every position intersects the zhongshu');
+
+const upperRegion = { ...region, low: 102 };
+const lowerRegion = { ...region, high: 26, low: 0 };
+const middleBoxes = [];
+paintDrillRectTitles(c2, [{ rect: { x: 0, y: 0, w: 180, h: 120 }, title }],
+  P, ctx, [upperRegion, lowerRegion], middleBoxes);
+assert.deepEqual(labels.map(label => label.text), [title]);
+assert(middleBoxes[0].top >= P.y(upperRegion.low) + 2
+  && middleBoxes[0].bottom <= P.y(lowerRegion.high) - 2, 'find space inside when both edges are blocked');
+
+const wide = { ...P, x: i => i * 20, idxAt: x => x / 20, grid: { ...P.grid, right: 520 } };
+const wideBars = Array.from({ length: 27 }, (_, i) => [2, 13, 24].includes(i)
+  ? { ...candle, high: 108, low: 12 } : candle);
+const wideCtx = { bars: wideBars, n: wideBars.length };
+const wideRect = { x: 10, y: 34, w: 500, h: 52 };
+const betweenWicks = placeDrillRectTitle(wideRect, { w: 60, h: 16 }, wide, wideCtx, 8, []);
+assert(betweenWicks.bottom < wideRect.y && betweenWicks.left > wide.x(2)
+  && betweenWicks.right < wide.x(13), 'search along a frame edge when wicks block every usual column');
+assert(drawingLabelFits(betweenWicks, wide, wideCtx, 8, []));
+"""
+        subprocess.run(["node", "-e", script], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node 才能验证矩形区间去重")
+    def test_same_interval_updates_only_the_original_segment_title(self):
+        src = INDEX_HTML.read_text(encoding="utf-8")
+        start = src.index("function markDrilledSegment(")
+        drawings_path = _VISUAL_DIR / "static" / "js" / "drawings.js"
+        script = f"const Drawings = require({json.dumps(str(drawings_path))});\n"
+        script += src[start:src.index("\nfunction buildDrawMenu(", start)] + r"""
+const assert = require('node:assert/strict');
+const first = '2026-10-15 10:00', last = '2026-10-16 15:00';
+const dates = ['2026-10-14', '2026-10-15', '2026-10-16'];
+const ctx = { dateMap: Drawings.buildDateIndexMap(dates.map(date => ({ date })), '1d'), n: dates.length };
+const [before, a, b] = dates;
+const original = { points: [{ t: a, p: 10 }, { t: b, p: 20 }] };
+const folded = { points: [...original.points, { t: a, p: 30 }] };
+const source = Drawings.polyDrillSource(original, 0, ctx);
+const firstFold = Drawings.polyDrillSource(folded, 0, ctx);
+const secondFold = Drawings.polyDrillSource(folded, 1, ctx);
+assert.equal(source.uniqueInterval, true);
+assert.equal(firstFold.uniqueInterval, false);
+assert.equal(secondFold.uniqueInterval, false);
+assert.equal(source.segmentKey, firstFold.segmentKey);
+assert.notEqual(source.segmentKey, secondFold.segmentKey);
+const repeated = { points: [...original.points, ...original.points] };
+assert.equal(Drawings.polyDrillSource(repeated, 0, ctx).segmentKey, null);
+assert.equal(Drawings.polyDrillSource(repeated, 2, ctx).segmentKey, null);
+const manual = { type: 'rect', rectKind: 'normal', points: [{ t: last, p: 8 }, { t: first, p: 12 }] };
+const data = { segment_window: { first, last } };
+const STATE = { klineData: data, draw: { drawings: [manual], _loadedUserId: 1, undo: [] } };
+const mark = { data, ownerId: 1, direction: 1, title: '日K 第 1 段', sourceDrawingId: 'source-1', ...source };
+let saves = 0;
+function scheduleSave() { saves++; }
+markDrilledSegment(mark);
+assert.equal(STATE.draw.drawings.length, 1);
+assert.equal(manual.text, undefined);
+assert.equal(manual.sourceDrawingId, undefined);
+assert.equal(saves, 0);
+manual.coverBars = true;
+manual.text = mark.title;
+manual.style = { color: '#67c23a' };
+markDrilledSegment(mark);
+assert.equal(manual.sourceSegmentKey, undefined, 'a legacy frame with a different direction is not rebound');
+manual.style.color = '#f56c6c';
+markDrilledSegment({ ...mark, ...firstFold });
+assert.equal(manual.sourceSegmentKey, undefined, 'an ambiguous legacy frame is not rebound');
+assert.equal(saves, 0);
+markDrilledSegment(mark);
+assert.equal(STATE.draw.drawings.length, 1);
+assert.equal(manual.text, mark.title);
+assert.equal(manual.sourceDrawingId, mark.sourceDrawingId);
+assert.equal(manual.sourceSegmentKey, source.segmentKey);
+assert.equal(saves, 1);
+markDrilledSegment({ ...mark, title: '日K 第 2 段', sourceDrawingId: 'source-2' });
+markDrilledSegment({ ...mark, ...secondFold, title: '日K 第 2 段', direction: -1 });
+assert.equal(manual.text, mark.title);
+assert.equal(saves, 1);
+const prepended = { points: [{ t: before, p: 8 }, ...folded.points] };
+const renumbered = { ...mark, ...Drawings.polyDrillSource(prepended, 1, ctx), title: '日K 第 2 段' };
+markDrilledSegment(renumbered);
+markDrilledSegment(renumbered);
+assert.equal(STATE.draw.drawings.length, 1);
+assert.equal(manual.text, renumbered.title);
+assert.equal(saves, 2);
+assert.deepEqual(STATE.draw.undo, []);
+"""
+        subprocess.run(["node", "-e", script], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node 才能验证密集分钟图的标题布局")
+    def test_dense_title_search_reads_each_obstacle_once(self):
+        src = INDEX_HTML.read_text(encoding="utf-8")
+        script = _extract_fn(src, "findDrillRectTitleSlot") + r"""
+const assert = require('node:assert/strict');
+const screen = { left: 0.5, right: 1200.5, top: 0.25, bottom: 600.25 };
+const size = { w: 72, h: 16 };
+const width = screen.right - screen.left;
+const count = 12000;
+let reads = 0;
+const blockers = Array.from({ length: count }, (_, i) => ({
+  left: screen.left + width * i / count - 1,
+  right: screen.left + width * i / count + 1,
+  top: screen.top,
+  get bottom() { reads++; return screen.bottom - (i % 50) / 10; },
+}));
+assert.equal(findDrillRectTitleSlot(screen, size, blockers), null);
+assert.equal(reads, count, 'each blocker registers one rectangle even when no position fits');
+
+// A fractional origin and a blocker touching the title edge still permit a title.
+const hole = { left: 300.5, right: 372.5, top: 260.25, bottom: 276.25 };
+assert.deepEqual(findDrillRectTitleSlot(screen, size, [
+  { ...screen, bottom: hole.top }, { ...screen, top: hole.bottom },
+  { ...screen, right: hole.left }, { ...screen, left: hole.right },
+]), hole);
 """
         subprocess.run(["node", "-e", script], check=True)
 

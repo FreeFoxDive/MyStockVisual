@@ -39,7 +39,7 @@ INDEX_HTML = _VISUAL_DIR / "static" / "index.html"
 # JS 内置 + 浏览器宿主 + 本页依赖的第三方全局 (ECharts/Vue/自研 UMD 模块)
 ALLOWED_GLOBALS = {
     # JS 内置
-    "Array", "Boolean", "Date", "Error", "Function", "Infinity", "Intl", "JSON", "Map", "Math",
+    "Array", "Boolean", "Date", "Error", "Function", "Infinity", "Int32Array", "Intl", "JSON", "Map", "Math",
     "NaN", "Number", "Object", "Promise", "Proxy", "Reflect", "RegExp", "Set", "String",
     "Symbol", "TypeError", "URL", "URLSearchParams", "WeakMap", "WeakSet", "decodeURIComponent",
     "encodeURIComponent", "isFinite", "isNaN", "parseFloat", "parseInt", "undefined", "NaN",

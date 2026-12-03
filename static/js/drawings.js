@@ -76,7 +76,11 @@
     };
     if (d.type === 'rect') {
       out.rectKind = d.rectKind === 'normal' ? 'normal' : 'zhongshu';
-      if (d.coverBars === true) out.coverBars = true;
+      if (d.coverBars === true) {
+        out.coverBars = true;
+        if (typeof d.sourceDrawingId === 'string' && d.sourceDrawingId) out.sourceDrawingId = d.sourceDrawingId;
+        if (typeof d.sourceSegmentKey === 'string' && d.sourceSegmentKey) out.sourceSegmentKey = d.sourceSegmentKey;
+      }
     }
     // 监控趋势线: name 供展示/推送, monitor={enabled, pct, dir} (仅趋势线类可监控)
     if (typeof d.name === 'string' && d.name.trim()) out.name = d.name.trim().slice(0, 50);
@@ -574,6 +578,25 @@
     return pt.t == null ? resolveIdx(pt, ctx.dateMap, ctx.n) : datedIdx(pt, ctx.dateMap);
   }
 
+  function polyDrillSource(d, index, ctx) {
+    const a = d.points[index], b = d.points[index + 1];
+    const ai = polyAnchorIdx(a, ctx), bi = polyAnchorIdx(b, ctx);
+    let segmentKey = JSON.stringify([a.t, a.p, b.t, b.p]);
+    let uniqueInterval = true;
+    for (let i = 1; i < d.points.length; i++) {
+      if (i - 1 === index) continue;
+      const start = d.points[i - 1], end = d.points[i];
+      if (!start.t || !end.t) continue;
+      const si = polyAnchorIdx(start, ctx), ei = polyAnchorIdx(end, ctx);
+      if ((si === ai && ei === bi) || (si === bi && ei === ai)) {
+        uniqueInterval = false;
+        // 相同锚点按同一方向重复连接时，单靠锚点无法追踪原段。
+        if (start.t === a.t && start.p === a.p && end.t === b.t && end.p === b.p) segmentKey = null;
+      }
+    }
+    return { segmentKey, uniqueInterval };
+  }
+
   function drawingAnchorIdx(pt, ctx) {
     // off 相对于最新行情保存，在截取的历史窗口里不能用于有日期的锚点。
     return ctx.historicalWindow ? polyAnchorIdx(pt, ctx) : resolveIdx(pt, ctx.dateMap, ctx.n);
@@ -740,7 +763,7 @@
         bestH = { part: 'h' + i, dist: dist };
       }
     }
-    if (bestH) return bestH;
+    if (bestH && d.type !== 'poly') return g.kind === 'rect' ? { ...bestH, rect: g } : bestH;
     var bd = null;
     function seg(x1, y1, x2, y2) {
       var v = pointSegDist(px, py, x1, y1, x2, y2);
@@ -765,18 +788,24 @@
         break;
       case 'poly': {
         let best = null;
+        let bestLine = null;
         g.segments.forEach((line, i) => {
           const dist = pointSegDist(px, py, ...line);
           if (dist <= hitPx && (!best || dist < best.dist)) {
             best = { part: 'body', dist, segmentIndex: g.segmentIndexes[i], segmentNumber: g.segmentNumbers[i] };
+            bestLine = line;
           }
         });
-        return best;
+        if (!best || !bestH) return best || bestH;
+        // 短线段的触屏手柄范围可能重叠，靠近中间的点击仍应能选中线身。
+        const [x1, y1, x2, y2] = bestLine;
+        const dx = x2 - x1, dy = y2 - y1;
+        const fraction = ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy);
+        return fraction > 1 / 3 && fraction < 2 / 3 && best.dist * 2 < bestH.dist ? best : bestH;
       }
       case 'rect': {
         var inX = px >= g.x && px <= g.x + g.w, inY = py >= g.y && py <= g.y + g.h;
-        if (inX && inY) bd = 0;
-        break;
+        return inX && inY ? { part: 'body', dist: 0, rect: g } : null;
       }
       case 'channel': {
         var c1 = clipSeg(g.a.x, g.a.y, g.b.x, g.b.y, P.grid);
@@ -930,6 +959,7 @@
     zhongshuRegions: zhongshuRegions,
     zhongshuSegments: zhongshuSegments,
     polyAnchorIdx: polyAnchorIdx,
+    polyDrillSource: polyDrillSource,
     rrOf: rrOf,
     geom: geom,
     handlesOf: handlesOf,

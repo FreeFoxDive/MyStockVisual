@@ -1038,6 +1038,11 @@ body {
   /* 按钮满 6 个 (含「数值」): 窄图下换行, 免得整体向右顶出图表 */
   max-width: calc(100% - 8px); flex-wrap: wrap;
 }
+#dm-title {
+  flex: 0 0 100%; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text); font-size: 12px; font-weight: 600;
+}
 #draw-menu .dm-dot { width: 16px; height: 16px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; }
 #draw-menu .dm-dot.active { border-color: var(--text); }
 #draw-menu button { cursor: pointer; border: 1px solid var(--border); background: transparent; color: var(--text); border-radius: 4px; padding: 2px 8px; font-size: 12px; }
@@ -1267,6 +1272,7 @@ body {
     <div id="draw-zhongshu-list"></div>
   </div>
   <div id="draw-menu">
+    <span id="dm-title" hidden></span>
     <span style="font-size:11px;color:var(--text-secondary)">颜色</span>
     <span id="draw-menu-colors" style="display:flex;gap:4px"></span>
     <button id="dm-width" title="线宽 1px/2px">细</button>
@@ -8872,45 +8878,54 @@ function strokeRectAroundBars(c2, P, ctx, g, color, width, dash) {
   c2.stroke(); c2.setLineDash([]);
 }
 
+// 逐个检查给定横向区间内的影线和实体。访问函数返回 true 时提前结束。
+function visitDrawingCandleBounds(P, ctx, candleWidth, left, right, visit) {
+  const reach = candleWidth / 2 + 1;
+  const first = Math.max(0, Math.ceil(P.idxAt(left - reach)));
+  const last = Math.min(ctx.n - 1, Math.floor(P.idxAt(right + reach)));
+  for (let i = first; i <= last; i++) {
+    const bar = ctx.bars[i];
+    if (!bar) continue;
+    const x = P.x(i), open = P.y(bar.open), close = P.y(bar.close);
+    if (visit(x - 1, x + 1, P.y(bar.high) - 1, P.y(bar.low) + 1)
+        || visit(x - reach, x + reach, Math.min(open, close) - 1, Math.max(open, close) + 1)) return true;
+  }
+  return false;
+}
+
+function drawingLabelFits(box, P, ctx, candleWidth, occupied) {
+  const grid = P.grid;
+  const overlaps = (left, right, top, bottom) =>
+    box.left < right && box.right > left && box.top < bottom && box.bottom > top;
+  if (box.left < grid.left || box.right > grid.right || box.top < grid.top || box.bottom > grid.bottom
+      || occupied.some(b => overlaps(b.left, b.right, b.top, b.bottom))) return false;
+  return !visitDrawingCandleBounds(P, ctx, candleWidth, box.left, box.right, overlaps);
+}
+
+function drawingCandleWidth(P) {
+  const layout = chartModel()?.getSeriesByIndex(0)?.getData()?.getLayout('candleWidth');
+  return Number.isFinite(layout) ? layout : Math.max(1, (P.x(1) - P.x(0)) * 0.6);
+}
+
 function placePolyNumber(line, textWidth, P, ctx, candleWidth, occupied) {
   const [x1, y1, x2, y2] = line;
   const dx = x2 - x1, dy = y2 - y1;
   const length = Math.hypot(dx, dy);
   if (length < Math.max(24, textWidth + 8)) return null;
-  const grid = P.grid;
   const halfWidth = textWidth / 2 + 2, halfHeight = 7;
-  const reach = candleWidth / 2 + 1;
-  const overlaps = (box, left, right, top, bottom) =>
-    box.left < right && box.right > left && box.top < bottom && box.bottom > top;
   for (const fraction of [0.5, 0.33, 0.67]) {
     for (const offset of [-12, 12, -18, 18]) {
       const x = x1 + dx * fraction - dy / length * offset;
       const y = y1 + dy * fraction + dx / length * offset;
       const box = { x, y, left: x - halfWidth, right: x + halfWidth, top: y - halfHeight, bottom: y + halfHeight };
-      if (box.left < grid.left || box.right > grid.right || box.top < grid.top || box.bottom > grid.bottom
-          || occupied.some(b => overlaps(box, b.left, b.right, b.top, b.bottom))) continue;
-      const first = Math.max(0, Math.ceil(P.idxAt(box.left - reach)));
-      const last = Math.min(ctx.n - 1, Math.floor(P.idxAt(box.right + reach)));
-      let clear = true;
-      for (let i = first; i <= last; i++) {
-        const bar = ctx.bars[i];
-        if (!bar) continue;
-        const bx = P.x(i), open = P.y(bar.open), close = P.y(bar.close);
-        if (overlaps(box, bx - 1, bx + 1, P.y(bar.high) - 1, P.y(bar.low) + 1)
-            || overlaps(box, bx - reach, bx + reach, Math.min(open, close) - 1, Math.max(open, close) + 1)) {
-          clear = false;
-          break;
-        }
-      }
-      if (clear) return box;
+      if (drawingLabelFits(box, P, ctx, candleWidth, occupied)) return box;
     }
   }
   return null;
 }
 
 function paintPolyNumbers(c2, g, P, ctx, occupied) {
-  const layout = chartModel()?.getSeriesByIndex(0)?.getData()?.getLayout('candleWidth');
-  const candleWidth = Number.isFinite(layout) ? layout : Math.max(1, (P.x(1) - P.x(0)) * 0.6);
+  const candleWidth = drawingCandleWidth(P);
   c2.save();
   c2.font = 'bold 11px monospace';
   c2.textAlign = 'center';
@@ -8930,7 +8945,118 @@ function paintPolyNumbers(c2, g, P, ctx, occupied) {
   c2.restore();
 }
 
-function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions) {
+function findDrillRectTitleSlot(area, size, blockers) {
+  const { w, h } = size;
+  const columns = Math.floor(area.right - (area.left + w)) + 1;
+  const rows = Math.floor(area.bottom - (area.top + h)) + 1;
+  if (columns < 1 || rows < 1) return null;
+  // 按 CSS 像素搜索标题左上角。每个障碍物只登记一次禁止落点的范围。
+  const stride = columns + 1;
+  const delta = new Int32Array(stride * (rows + 1));
+  for (const box of blockers) {
+    const x = Math.max(0, Math.floor(box.left - (area.left + w)) + 1);
+    const y = Math.max(0, Math.floor(box.top - (area.top + h)) + 1);
+    const endX = Math.min(columns, Math.ceil(box.right - area.left));
+    const endY = Math.min(rows, Math.ceil(box.bottom - area.top));
+    if (x >= endX || y >= endY) continue;
+    delta[y * stride + x]++;
+    delta[y * stride + endX]--;
+    delta[endY * stride + x]--;
+    delta[endY * stride + endX]++;
+  }
+  // 累加两个方向的差分，值为零的落点没有遮挡。
+  const coverage = new Int32Array(columns);
+  for (let y = 0; y < rows; y++) {
+    let rowDelta = 0;
+    for (let x = 0; x < columns; x++) {
+      rowDelta += delta[y * stride + x];
+      coverage[x] += rowDelta;
+      if (coverage[x] === 0) {
+        const left = area.left + x, top = area.top + y;
+        return { left, right: left + w, top, bottom: top + h };
+      }
+    }
+  }
+  return null;
+}
+
+function placeDrillRectTitle(rect, size, P, ctx, candleWidth, occupied, layout = null) {
+  const grid = P.grid;
+  const { w, h } = size;
+  const left = Math.max(grid.left, rect.x), right = Math.min(grid.right, rect.x + rect.w);
+  const top = Math.max(grid.top, rect.y), bottom = Math.min(grid.bottom, rect.y + rect.h);
+  if (!(left <= right && top <= bottom) || w > grid.right - grid.left || h > grid.bottom - grid.top) return null;
+  const gap = 4;
+  const columns = [left + gap, (left + right - w) / 2, right - w - gap]
+    .map(x => Math.max(grid.left, Math.min(x, grid.right - w)));
+  const above = rect.y - h - gap, below = rect.y + rect.h + gap;
+  const outerRight = rect.x + rect.w + gap, outerLeft = rect.x - gap - w;
+  const middle = (top + bottom - h) / 2;
+  function atSlots(slots) {
+    for (const [x, y] of slots) {
+      const box = { left: x, top: y, right: x + w, bottom: y + h };
+      if (drawingLabelFits(box, P, ctx, candleWidth, occupied)) return box;
+    }
+    return null;
+  }
+  const outside = atSlots([
+    ...columns.map(x => [x, above]), ...columns.map(x => [x, below]),
+    [outerRight, middle], [outerLeft, middle],
+  ]);
+  if (outside) return outside;
+  let candles = layout?.candles;
+  if (!candles) {
+    candles = [];
+    visitDrawingCandleBounds(P, ctx, candleWidth, grid.left, grid.right, (left, right, top, bottom) => {
+      candles.push({ left, right, top, bottom });
+    });
+    if (layout) layout.candles = candles;
+  }
+  const blockers = occupied.concat(candles);
+  const rowLeft = Math.min(...columns), rowRight = Math.max(...columns) + w;
+  for (const area of [
+    { left: rowLeft, right: rowRight, top: above, bottom: above + h },
+    { left: rowLeft, right: rowRight, top: below, bottom: below + h },
+    { left: outerRight, right: outerRight + w, top, bottom },
+    { left: outerLeft, right: outerLeft + w, top, bottom },
+  ]) {
+    if (area.left < grid.left || area.right > grid.right || area.top < grid.top || area.bottom > grid.bottom) continue;
+    const box = findDrillRectTitleSlot(area, size, blockers);
+    if (box) return box;
+  }
+  return atSlots([...columns.map(x => [x, top + gap]), ...columns.map(x => [x, bottom - h - gap])])
+    || findDrillRectTitleSlot({ left, right, top: top + gap, bottom: bottom - gap }, size, blockers);
+}
+
+function paintDrillRectTitles(c2, titles, P, ctx, regions, hoverBoxes) {
+  const candleWidth = drawingCandleWidth(P);
+  const layout = {};
+  const obstacles = hoverBoxes.concat(regions.map(region => ({
+    left: P.x(region.left) - 2, right: P.x(region.right) + 2,
+    top: P.y(region.high) - 2, bottom: P.y(region.low) + 2,
+  })));
+  c2.save();
+  c2.font = 'bold 11px sans-serif';
+  c2.textAlign = 'center';
+  c2.textBaseline = 'middle';
+  c2.lineWidth = 3;
+  c2.lineJoin = 'round';
+  c2.strokeStyle = C().bg;
+  c2.fillStyle = C().text;
+  for (const { rect, title } of titles) {
+    const size = { w: c2.measureText(title).width + 4, h: 16 };
+    const box = placeDrillRectTitle(rect, size, P, ctx, candleWidth, obstacles, layout);
+    if (!box) continue;
+    const x = box.left + size.w / 2, y = box.top + size.h / 2;
+    c2.strokeText(title, x, y);
+    c2.fillText(title, x, y);
+    obstacles.push(box);
+    hoverBoxes.push(box);
+  }
+  c2.restore();
+}
+
+function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTitles) {
   if (d.type === 'vline') return;
   const g = Drawings.geom(d, P, ctx);
   if (!g) return;
@@ -8989,6 +9115,7 @@ function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions) {
       c2.fillStyle = hexToRgba(color, 0.08);
       c2.fillRect(g.x, g.y, g.w, g.h);
       strokeRectAroundBars(c2, P, ctx, g, color, width, dash);
+      if (d.rectKind === 'normal' && d.text) rectTitles?.push({ rect: g, title: d.text });
       break;
     case 'channel': {
       const c1 = Drawings.clipSeg(g.a.x, g.a.y, g.b.x, g.b.y, P.grid);
@@ -9240,14 +9367,16 @@ function _renderDrawingsNow() {
     c2.clip();
     if (STATE.draw.autoLines) paintAutoLines(c2, P, hoverBoxes);
     const tags = [];  // 贴线框签: 先收集, 全部图形画完再按列错开落笔
+    const rectTitles = [];
     const polyLabels = STATE.draw.polyNumbers ? [] : null;
     const regions = Drawings.zhongshuRegions(STATE.draw.drawings, dctx);
-    STATE.draw.drawings.forEach(d => paintDrawing(c2, d, P, dctx, STATE.draw.selectedId === d.id, tags, polyLabels, regions));
+    STATE.draw.drawings.forEach(d => paintDrawing(c2, d, P, dctx, STATE.draw.selectedId === d.id, tags, polyLabels, regions, rectTitles));
     if (polyLabels) hoverBoxes.push(...polyLabels);
     if (STATE.draw.suggest) paintSuggest(c2, P, dctx);
     if (STATE.draw.draft) paintDraft(c2, P, dctx);
     else paintHoverGhost(c2, P, dctx, tags);
     paintTagLayer(c2, tags, P, hoverBoxes);
+    if (rectTitles.length) paintDrillRectTitles(c2, rectTitles, P, dctx, regions, hoverBoxes);
     if (STATE.draw._touchPreview) paintTouchGuide(c2, P, dctx);
   } finally {
     c2.restore();
@@ -9366,6 +9495,26 @@ function snappedPoint(ptInfo) {
   return { idx: ptInfo.idxF, price: ptInfo.price };
 }
 
+function rectIsInside(inner, outer) {
+  const tolerance = 0.01; // 共边时容许像素投影的舍入误差。
+  return inner.x >= outer.x - tolerance && inner.y >= outer.y - tolerance
+    && inner.x + inner.w <= outer.x + outer.w + tolerance
+    && inner.y + inner.h <= outer.y + outer.h + tolerance
+    && (inner.w + tolerance < outer.w || inner.h + tolerance < outer.h);
+}
+
+function nestedRectAtPointer(outer, info, drawings) {
+  let inner = null;
+  for (let i = drawings.length - 1; i >= 0; i--) {
+    const drawing = drawings[i];
+    if (drawing.type !== 'rect') continue;
+    // 只比较实际框内点击，避免另一个框的手柄命中半径把它抢走。
+    const hit = Drawings.hitTest(drawing, info.P, info.ctx, info.px, info.py, 0, true);
+    if (hit && rectIsInside(hit.rect, inner?.hit.rect ?? outer)) inner = { drawing, hit };
+  }
+  return inner;
+}
+
 function onDrawMouseDown(e) {
   if (!STATE.draw.enabled || !drawSupported()) return;
   if (e.event && (e.event.button === 2)) return; // 右键: cancelDraft 在 contextmenu 处理
@@ -9393,6 +9542,13 @@ function onDrawMouseDown(e) {
     if (d) {
       const hit = Drawings.hitTest(d, info.P, info.ctx, info.px, info.py, drawHitRadius(e));
       if (hit && hit.part.startsWith('h')) {
+        if (hit.rect && hit.dist > Drawings.HANDLE_R) {
+          const inner = nestedRectAtPointer(hit.rect, info, dr.drawings);
+          if (inner) {
+            selectDrawing(inner.drawing.id, inner.hit);
+            return;
+          }
+        }
         const ptIdx = parseInt(hit.part.slice(1), 10);
         dr.drag = { id: d.id, ptIdx, before: JSON.parse(JSON.stringify(d.points)), x: info.px, y: info.py };
         if (d.type === 'poly') {
@@ -9411,15 +9567,20 @@ function onDrawMouseDown(e) {
   }
   if (dr.tool === 'select') {
     if (!dr.visible) return;
-    // 命中任一画线 → 选中
+    // 同时命中内外框时优先选内框。折线线身和端点优先于矩形填充区域。
     let selected = null;
+    const radius = drawHitRadius(e);
     for (let i = dr.drawings.length - 1; i >= 0; i--) {
       const drawing = dr.drawings[i];
-      const hit = Drawings.hitTest(drawing, info.P, info.ctx, info.px, info.py, drawHitRadius(e));
+      const hit = Drawings.hitTest(drawing, info.P, info.ctx, info.px, info.py, radius);
       if (!hit) continue;
-      if (!selected || (hit.segmentIndex != null &&
-          (selected.drawing.type === 'rect' || hit.dist < selected.hit.dist))) selected = { drawing, hit };
-      if (selected.hit.segmentIndex == null && (selected.drawing.type !== 'rect' || selected.hit.part !== 'body')) break;
+      const pickedRect = selected?.hit.rect;
+      const innerRect = hit.rect && pickedRect && rectIsInside(hit.rect, pickedRect);
+      const polyOverRect = pickedRect && drawing.type === 'poly'
+        && (selected.hit.part === 'body' || hit.dist < selected.hit.dist);
+      const closerSegment = hit.segmentIndex != null && hit.dist < selected?.hit.dist;
+      if (!selected || innerRect || polyOverRect || closerSegment) selected = { drawing, hit };
+      if (selected.hit.segmentIndex == null && !selected.hit.rect) break;
     }
     selectDrawing(selected?.drawing.id ?? null, selected?.hit);
     // Touching an endpoint can select and drag it in the same gesture.
@@ -9940,7 +10101,10 @@ async function drillIntoPolySegment() {
     delete data.rows;
     delete data.fields;
     dr._segmentRequest = null;
-    switchPeriod(target.period, { data, ownerId, direction });
+    const sourceLabel = source === '30m' ? '30 分钟' : periodLabel(source) + 'K';
+    const title = `${sourceLabel} 第 ${hit.segmentNumber} 段`;
+    const { segmentKey, uniqueInterval } = Drawings.polyDrillSource(drawing, hit.segmentIndex, ctx);
+    switchPeriod(target.period, { data, ownerId, direction, title, sourceDrawingId: drawing.id, segmentKey, uniqueInterval });
   } catch (e) {
     if (current()) fail(e.message || '历史行情暂时无法加载');
   } finally {
@@ -9951,15 +10115,36 @@ async function drillIntoPolySegment() {
   }
 }
 
-function markDrilledSegment({ data, ownerId, direction }) {
+function markDrilledSegment({ data, ownerId, direction, title, sourceDrawingId, segmentKey, uniqueInterval }) {
   const dr = STATE.draw;
   dr._segmentMark = null;
-  if (data !== STATE.klineData || dr.drawings.some(d => d.type === 'rect' && d.rectKind === 'normal')) return;
+  if (data !== STATE.klineData) return;
   if (ownerId !== dr._loadedUserId) {
     showToast('已定位线段区间，登录账号已更换，未添加普通矩形', { type: 'err' });
     return;
   }
   const { first, last } = data.segment_window;
+  const color = direction > 0 ? '#f56c6c' : '#67c23a';
+  const existing = dr.drawings.find(d => {
+    if (d.type !== 'rect' || d.rectKind !== 'normal' || d.points.length < 2) return false;
+    const [a, b] = d.points;
+    return (a.t === first && b.t === last) || (a.t === last && b.t === first);
+  });
+  if (existing) {
+    if (!existing.coverBars || !segmentKey) return;
+    const sameSegment = existing.sourceDrawingId === sourceDrawingId && existing.sourceSegmentKey === segmentKey;
+    // 旧框须匹配唯一线段、原有颜色和标题，才补记来源。
+    const canLinkLegacy = !existing.sourceSegmentKey && uniqueInterval && existing.style.color === color
+      && (!existing.sourceDrawingId || existing.sourceDrawingId === sourceDrawingId)
+      && (!existing.text || existing.text === title);
+    if (canLinkLegacy || (sameSegment && existing.text !== title)) {
+      existing.sourceDrawingId = sourceDrawingId;
+      existing.sourceSegmentKey = segmentKey;
+      existing.text = title;
+      scheduleSave();
+    }
+    return;
+  }
   const bars = data.klines;
   const left = bars.findIndex(bar => bar.date === first), right = bars.findIndex(bar => bar.date === last);
   let high = -Infinity, low = Infinity;
@@ -9970,7 +10155,8 @@ function markDrilledSegment({ data, ownerId, direction }) {
   const points = [{ t: first, p: high, off: left - bars.length + 1 },
     { t: last, p: low, off: right - bars.length + 1 }];
   const rectangle = Drawings.createDrawing('rect', points, {
-    rectKind: 'normal', coverBars: true, style: { color: direction > 0 ? '#f56c6c' : '#67c23a', width: 2 },
+    rectKind: 'normal', coverBars: true, text: title, sourceDrawingId, sourceSegmentKey: segmentKey,
+    style: { color, width: 2 },
   });
   if (!rectangle) return;
   dr.drawings.push(rectangle);
@@ -10058,6 +10244,11 @@ function showDrawMenu() {
   const d = getSelected();
   const menu = document.getElementById('draw-menu');
   if (!d) { hideDrawMenu(); return; }
+  const title = document.getElementById('dm-title');
+  const text = d.type === 'rect' ? d.text || '' : '';
+  title.textContent = text;
+  title.title = text;
+  title.hidden = !text;
   menu.style.display = 'flex';
   document.querySelectorAll('#draw-menu .dm-dot').forEach(b => {
     b.classList.toggle('active', b.title === d.style.color);

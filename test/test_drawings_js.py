@@ -277,6 +277,25 @@ class TestDrawingsGeom(unittest.TestCase):
         self.assertIsNone(out["gapHit"])
         self.assertEqual(out["afterGapNumbers"], [3])
 
+    def test_short_poly_segment_middle_and_endpoints_can_be_selected_on_touch(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          const ctx = {n: bars.length, dateMap: D.buildDateIndexMap(bars), bars};
+          const P = {x: i => 20 * i, y: p => p, grid: {left: 0, right: 150, top: 0, bottom: 100}};
+          const point = (i, p) => D.pointFromIdx(i, p, ctx.dateMap, ctx.n);
+          const line = {type: 'poly', points: [point(2, 40), point(3, 50)]};
+          return {
+            middle: [8, 12, 24].map(radius => D.hitTest(line, P, ctx, 50, 45, radius)),
+            nearBody: D.hitTest(line, P, ctx, 50, 48, 24),
+            ends: [D.hitTest(line, P, ctx, 40, 40, 24), D.hitTest(line, P, ctx, 60, 50, 24)],
+            nearEnd: D.hitTest(line, P, ctx, 43, 41, 24),
+          };
+        })()""")
+        self.assertEqual([hit.get("segmentNumber") for hit in out["middle"]], [1, 1, 1])
+        self.assertEqual(out["nearBody"]["segmentIndex"], 0)
+        self.assertEqual([hit["part"] for hit in out["ends"]], ["h0", "h1"])
+        self.assertEqual(out["nearEnd"]["part"], "h0")
+
     def test_poly_segment_numbers_follow_time_when_path_doubles_back(self):
         out = run_expr("""(() => {
           const bars = makeK();

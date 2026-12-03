@@ -104,6 +104,7 @@ class ChartBrowserTest(unittest.TestCase):
             "30m": ("2026-10-08 10:00", "2026-10-12 15:00"),
             "5m": ("2026-10-08 10:05", "2026-10-12 14:30"),
         }
+        second_minute_range = ("2026-10-15 10:00", "2026-10-16 15:00")
         drill_dates = {
             "1w": ["2026-09-25", "2026-10-02", "2026-10-09", "2026-10-16", "2026-10-23"],
             "1d": ["2026-09-25", "2026-09-28", "2026-09-29", "2026-09-30", "2026-10-08", "2026-10-09",
@@ -115,7 +116,8 @@ class ChartBrowserTest(unittest.TestCase):
         }
         for period, anchors in {
             "1w": [("2026-10-16", 10.6), ("2026-10-02", 9.4)],
-            "1d": [("2026-10-08", 10.6), ("2026-10-12", 9.4)],
+            "1d": [("2026-10-08", 10.6), ("2026-10-12", 9.4), ("2026-10-15", 9.6), ("2026-10-16", 10.5),
+                   ("2026-10-15", 10.9)],
             "30m": [("2026-10-08 10:30", 9.4), ("2026-10-12 14:30", 10.6)],
         }.items():
             drawings = [{
@@ -128,6 +130,12 @@ class ChartBrowserTest(unittest.TestCase):
         trades.save_chart_drawings(first, drill_symbol, "5m", [{
             "id": "existing-normal", "type": "rect", "rectKind": "normal",
             "points": [{"t": "2026-10-08 10:00", "p": 9.5}, {"t": "2026-10-08 10:05", "p": 10.5}],
+        }, {
+            "id": "existing-zhongshu", "type": "rect", "rectKind": "zhongshu",
+            "points": [{"t": second, "p": price} for second, price in zip(drill_ranges["5m"], (10.5, 9.5))],
+        }, {
+            "id": "inner-rectangle", "type": "rect", "rectKind": "normal", "text": "30 分钟 第 2 段",
+            "points": [{"t": "2026-10-08 10:10", "p": 10.4}, {"t": "2026-10-12 14:25", "p": 9.8}],
         }])
 
         test_app = app.create_app()
@@ -211,6 +219,16 @@ class ChartBrowserTest(unittest.TestCase):
                             return jsonify(error="测试用历史行情失败"), 503
                         payload["segment_window"] = dict(zip(("first", "last"), drill_ranges[period]))
                         payload["segment_more"] = {"before": True, "after": True}
+                        if period == "30m" and request.args["segment_start"] == "2026-10-15":
+                            payload["segment_window"] = dict(zip(("first", "last"), second_minute_range))
+                            payload["rows"].extend(
+                                [stamp, 10, 10.1, high, low, 100, 1010]
+                                for stamp, high, low in (
+                                    ("2026-10-14 15:00", 14, 7), (second_minute_range[0], 11, 9.2),
+                                    ("2026-10-15 15:00", 10.8, 9.1), (second_minute_range[1], 10.9, 9),
+                                    ("2026-10-19 10:00", 14, 7),
+                                )
+                            )
                         if period == "1d":
                             payload["rows"].pop()
                             payload["meta"]["deferred"] = ["premium"]
@@ -285,18 +303,28 @@ class ChartBrowserTest(unittest.TestCase):
                          [f"2026-10-{day:02}" for day in (1, 2, 3, 6, 9, 11, 13)])
         self.assertIn(("1w", "1d", "2026-10-02", "2026-10-16"), drill_queries)
         self.assertIn(("1d", "30m", "2026-10-08", "2026-10-12"), drill_queries)
+        self.assertEqual(drill_queries.count(("1d", "30m", "2026-10-15", "2026-10-16")), 3)
         self.assertIn(("30m", "5m", "2026-10-08 10:30", "2026-10-12 14:30"), drill_queries)
         self.assertEqual({(period, side) for period, side, _ in segment_pages},
                          {(period, side) for period in drill_ranges for side in ("before", "after")})
         self.assertEqual([cursor for period, side, cursor in segment_pages if (period, side) == ("5m", "after")],
                          ["2026-10-12 14:35", "2026-10-12 14:40"])
         self.assertIn(("2026-09-25", "2026-10-16"), premium_queries)
-        for period, color in (("1d", "#f56c6c"), ("30m", "#67c23a")):
-            [rectangle] = [d for d in trades.get_chart_drawings(first, drill_symbol, period) if d["type"] == "rect"]
-            self.assertEqual(rectangle["rectKind"], "normal")
-            self.assertEqual(rectangle["style"]["color"], color)
-            self.assertEqual([(pt["t"], pt["p"]) for pt in rectangle["points"]],
-                             list(zip(drill_ranges[period], (12, 8))))
+        for period, expected in (
+            ("1d", [("周K 第 1 段", "#f56c6c", drill_ranges["1d"], (12, 8))]),
+            ("30m", [("日K 第 1 段", "#67c23a", drill_ranges["30m"], (12, 8)),
+                     ("日K 第 4 段", "#f56c6c", second_minute_range, (11, 9))]),
+            ("5m", [("30 分钟 第 1 段", "#f56c6c", drill_ranges["5m"], (12, 8))]),
+        ):
+            rectangles = [d for d in trades.get_chart_drawings(first, drill_symbol, period) if d.get("coverBars")]
+            self.assertEqual(len(rectangles), len(expected))
+            for rectangle, (title, color, dates, prices) in zip(rectangles, expected):
+                self.assertEqual(rectangle["rectKind"], "normal")
+                self.assertEqual(rectangle["text"], title)
+                self.assertEqual(rectangle["sourceDrawingId"], "drill-" + {"1d": "1w", "30m": "1d", "5m": "30m"}[period])
+                self.assertEqual(len(json.loads(rectangle["sourceSegmentKey"])), 4)
+                self.assertEqual(rectangle["style"]["color"], color)
+                self.assertEqual([(pt["t"], pt["p"]) for pt in rectangle["points"]], list(zip(dates, prices)))
         second_symbols = [entry["symbol"] for entry in trades.get_search_history(second)]
         self.assertIn("222222.SZ", second_symbols)
         self.assertNotIn("111111.SZ", second_symbols)

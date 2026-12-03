@@ -323,23 +323,29 @@ window.addEventListener('load', async () => {
     }
     const menu = document.getElementById('dm-poly-drill');
     const rectangles = () => STATE.draw.drawings.filter(d => d.type === 'rect' && d.rectKind === 'normal');
-    function selectSegment(pointerType) {
+    function clickChartAt(x, y, pointerType = 'mouse', afterDown) {
       const dom = STATE.chart.getDom(), box = dom.getBoundingClientRect();
       const viewport = STATE.chart.getZr().painter.getViewportRoot();
-      const g = Drawings.geom(STATE.draw.drawings[0], drawMapper(), drawCtx());
-      const [x1, y1, x2, y2] = g.segments[0];
-      const pos = { clientX: box.left + (x1 + x2) / 2, clientY: box.top + (y1 + y2) / 2 };
+      const pos = { clientX: box.left + x, clientY: box.top + y };
       dom.setPointerCapture = () => {};
       try {
         for (const type of ['pointerdown', 'pointerup']) {
           viewport.dispatchEvent(new PointerEvent(type, { ...pos, bubbles: true, button: 0,
             isPrimary: true, pointerType, pointerId: 1 }));
+          if (type === 'pointerdown') afterDown?.();
         }
       } finally {
         delete dom.setPointerCapture;
       }
+    }
+    function selectSegment(pointerType, index = 0) {
+      const g = Drawings.geom(STATE.draw.drawings[0], drawMapper(), drawCtx());
+      assert(g.segmentIndexes.includes(index), 'requested polyline segment is visible');
+      const [x1, y1, x2, y2] = g.segments[g.segmentIndexes.indexOf(index)];
+      clickChartAt((x1 + x2) / 2, (y1 + y2) / 2, pointerType);
       positionDrawMenu();
-      assert(!menu.hidden && menu.textContent.startsWith('第 1 段'), 'selected segment has a numbered drill button');
+      assert(!menu.hidden && menu.textContent.startsWith('第 ' + (index + 1) + ' 段'),
+        'selected segment has a numbered drill button');
     }
     function clickDrill(date = '2026-12-02') {
       const now = Date.now;
@@ -361,18 +367,36 @@ window.addEventListener('load', async () => {
 
     function pointOnChart(index, verticalFraction) {
       const P = drawMapper();
-      const dom = STATE.chart.getDom(), box = dom.getBoundingClientRect();
-      const target = STATE.chart.getZr().painter.getViewportRoot();
-      const clientX = box.left + P.x(index);
-      const clientY = box.top + P.grid.top + (P.grid.bottom - P.grid.top) * verticalFraction;
-      dom.setPointerCapture = () => {};
+      clickChartAt(P.x(index), P.grid.top + (P.grid.bottom - P.grid.top) * verticalFraction);
+    }
+
+    function checkSegmentInsideRectangles(outer) {
+      const P = drawMapper(), ctx = drawCtx();
+      const g = Drawings.geom(outer, P, ctx);
+      const idx = Math.round(P.idxAt(g.x + g.w / 2));
+      const x = P.x(idx), y = g.y + g.h * 0.37;
+      const point = (index, py) => Drawings.pointFromIdx(index, P.priceAt(py), ctx.dateMap, ctx.n);
+      const poly = Drawings.createDrawing('poly', [point(idx, y - 11), point(idx, y + 11)]);
+      const inner = Drawings.createDrawing('rect', [point(idx - 1, y - 36), point(idx + 1, y + 36)],
+        { rectKind: 'normal', text: '框内线段测试' });
+      const original = STATE.draw.drawings;
+      STATE.draw.drawings = [...original, poly, inner];
       try {
-        for (const type of ['pointerdown', 'pointerup']) {
-          target.dispatchEvent(new PointerEvent(type, { clientX, clientY, bubbles: true, button: 0,
-            isPrimary: true, pointerType: 'mouse', pointerId: 1 }));
+        for (const pointerType of ['mouse', 'touch']) {
+          clickChartAt(x + 40, y - 27, pointerType);
+          assert(STATE.draw.selectedId === inner.id, pointerType + ' can still select the frame away from the line');
+          clickChartAt(x, y, pointerType);
+          assert(STATE.draw.selectedId === poly.id && STATE.draw.selectedSegment?.segmentNumber === 1
+            && !menu.hidden && menu.textContent.includes('5 分钟'), pointerType + ' can drill from a short segment inside both frames');
         }
+        clickChartAt(x + 40, y - 27, 'mouse');
+        clickChartAt(x, y - 11, 'mouse');
+        assert(STATE.draw.selectedId === poly.id && STATE.draw.selectedPoint === 0,
+          'a polyline endpoint can be edited through the frame fill');
       } finally {
-        delete dom.setPointerCapture;
+        selectDrawing(null);
+        STATE.draw.drawings = original;
+        redrawDrawings();
       }
     }
 
@@ -484,11 +508,67 @@ window.addEventListener('load', async () => {
     clickDrill();
     await checkDestination('30m');
     assert(rectangles().length === 1 && rectangles()[0].style.color === '#67c23a', 'fall creates green rectangle');
+    const firstMinuteRectangle = rectangles()[0];
+    checkSegmentInsideRectangles(firstMinuteRectangle);
     await checkSegmentPaging('30m');
     selectSegment('mouse');
     clickDrill();
     await checkDestination('5m');
-    assert(rectangles().length === 1 && rectangles()[0].id === 'existing-normal', 'existing normal rectangle is preserved');
+    const [untitledRect, innerRect, outerRect] = rectangles();
+    assert(rectangles().length === 3 && untitledRect.id === 'existing-normal'
+      && outerRect.text === '30 分钟 第 1 段'
+      && STATE.draw.drawings.some(d => d.id === 'existing-zhongshu'),
+      'a partially overlapping normal rectangle and same-interval zhongshu allow a new normal rectangle');
+    function selectRectangle(rect, fractionX, fractionY, pointerType = 'mouse') {
+      const g = Drawings.geom(rect, drawMapper(), drawCtx());
+      clickChartAt(g.x + g.w * fractionX, g.y + g.h * fractionY, pointerType);
+    }
+    {
+      const original = STATE.draw.drawings;
+      const P = drawMapper(), ctx = drawCtx();
+      const [first, last] = outerRect.points.map(pt => Drawings.polyAnchorIdx(pt, ctx));
+      const top = P.grid.top + 36;
+      const point = (idx, y) => Drawings.pointFromIdx(idx, P.priceAt(y), ctx.dateMap, ctx.n);
+      const outer = Drawings.createDrawing('rect', [point(first, top), point(last, top + 130)],
+        { rectKind: 'normal' });
+      const inner = Drawings.createDrawing('rect', [point(first, top + 9), point(first + 1, top + 39)],
+        { rectKind: 'normal' });
+      const x = P.x(first);
+      STATE.draw.drawings = [...original, inner, outer];
+      try {
+        selectRectangle(outer, 0.6, 0.55, 'touch');
+        assert(STATE.draw.selectedId === outer.id, 'outer rectangle selected before tapping inner frame');
+        clickChartAt(x + 8, top + 17, 'touch', () => {
+          assert(STATE.draw.selectedId === inner.id && !STATE.draw.drag,
+            'an outer touch handle halo does not start a drag when tapping inside the inner frame');
+        });
+        selectRectangle(outer, 0.6, 0.55, 'touch');
+        clickChartAt(x, top, 'touch', () => {
+          assert(STATE.draw.drag?.id === outer.id && STATE.draw.drag?.ptIdx === 0,
+            'direct touch on the selected outer handle still starts a drag');
+        });
+      } finally {
+        selectDrawing(null);
+        STATE.draw.drawings = original;
+        redrawDrawings();
+      }
+    }
+    for (const pointerType of ['mouse', 'touch']) {
+      selectRectangle(outerRect, 0.5, 0.18, pointerType);
+      assert(STATE.draw.selectedId === outerRect.id, 'the larger rectangle is selectable outside its nested rectangle');
+      selectRectangle(innerRect, 0.5, 0.5, pointerType);
+      assert(STATE.draw.selectedId === innerRect.id, pointerType + ' selects the innermost rectangle');
+    }
+    const menuTitle = document.getElementById('dm-title');
+    assert(menuTitle.getBoundingClientRect().width > 0 && menuTitle.textContent === innerRect.text,
+      'the edit menu displays the selected rectangle title');
+    selectRectangle(outerRect, 0.5, 0.18);
+    assert(STATE.draw.selectedId === outerRect.id && menuTitle.textContent === outerRect.text,
+      'the edit menu updates the title when selecting the outer rectangle');
+    selectRectangle(untitledRect, 0.25, 0.5);
+    assert(STATE.draw.selectedId === untitledRect.id && menuTitle.hidden && !menuTitle.textContent,
+      'an untitled rectangle has no title row');
+    selectDrawing(null);
     const realNow = Date.now;
     const interval = 5 * 60000;
     const clock = Math.floor(realNow() / interval) * interval + 1000;
@@ -516,6 +596,59 @@ window.addEventListener('load', async () => {
     clickDrill();
     await checkDestination('1d');
     assert(rectangles().length === 1 && rectangles()[0].coverBars, 'returning to a marked interval creates no duplicate');
+    assert(rectangles()[0].text === '周K 第 1 段', 'daily rectangle keeps its source title after reload');
+
+    selectSegment('mouse', 2);
+    clickDrill();
+    await checkDestination('30m');
+    const [first, second] = rectangles();
+    assert(rectangles().length === 2 && first.id === firstMinuteRectangle.id && second.text === '日K 第 3 段'
+      && first.points[1].t < second.points[0].t, 'a different interval creates its own rectangle and source title');
+    const canvas = document.getElementById('draw-overlay').getContext('2d');
+    const painted = [], fillText = canvas.fillText;
+    canvas.fillText = function(text, ...args) {
+      painted.push(text);
+      fillText.call(this, text, ...args);
+    };
+    try {
+      _renderDrawingsNow();
+    } finally {
+      delete canvas.fillText;
+    }
+    assert(painted.includes(second.text), 'source title is drawn on the chart');
+
+    await changePeriod('1d');
+    selectSegment('mouse', 2);
+    const source = STATE.draw.drawings[0];
+    const P = drawMapper(), ctx = drawCtx();
+    clickChartAt(P.x(ctx.dateMap.map[source.points[0].t]), P.y(source.points[0].p));
+    const continueButton = document.getElementById('dm-poly-continue');
+    positionDrawMenu();
+    assert(STATE.draw.selectedPoint === 0 && continueButton.title.includes('首点'), 'select start of source polyline');
+    continueButton.click();
+    const magnet = STATE.draw.magnet;
+    STATE.draw.magnet = false;
+    pointOnChart(ctx.dateMap.map['2026-09-30'], 0.45);
+    STATE.draw.magnet = magnet;
+    key('Enter');
+    assert(source.points[0].t === '2026-09-30', 'prepend onto source polyline');
+    selectSegment('mouse', 3);
+    clickDrill();
+    await checkDestination('30m');
+    assert(rectangles().length === 2 && rectangles()[1].id === second.id && rectangles()[1].text === '日K 第 4 段'
+      && rectangles()[1].sourceDrawingId === source.id, 'same interval and source update the original rectangle title');
+    await changePeriod('1d');
+    await changePeriod('30m');
+    assert(rectangles()[1].id === second.id && rectangles()[1].text === '日K 第 4 段',
+      'the new title is restored from saved drawings');
+    await changePeriod('1d');
+    selectSegment('mouse', 4);
+    clickDrill();
+    await checkDestination('30m');
+    assert(rectangles().length === 2 && rectangles()[1].id === second.id
+      && rectangles()[1].text === '日K 第 4 段' && rectangles()[1].style.color === '#f56c6c',
+      'drilling the falling segment over the same interval preserves the original rising segment title and color');
+    await changePeriod('1d');
     premiumPanel.checked = wasPremiumEnabled;
     toggleDrawMode();
   }
