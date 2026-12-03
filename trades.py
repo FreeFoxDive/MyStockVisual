@@ -2616,11 +2616,7 @@ def _insert_legs(conn, trade_id, legs):
 
 
 class TradeValidationError(ValueError):
-    """_clean 的固定校验文案。client_error 可回传客户端, 不是异常栈。"""
-
-    def __init__(self, client_error):
-        super().__init__(client_error)
-        self.client_error = client_error
+    """交易字段未通过校验。"""
 
 
 def validate_trade(data, existing=None):
@@ -2632,9 +2628,17 @@ def validate_trade(data, existing=None):
 
 
 def create_trade(user_id, data):
+    trade, error = try_create_trade(user_id, data)
+    if error:
+        raise TradeValidationError(error)
+    return trade
+
+
+def try_create_trade(user_id, data):
+    """创建交易，返回 (交易, 校验文案)。"""
     clean, err = _clean(data)
     if err:
-        raise TradeValidationError(err)
+        return None, err
     now = _now_iso()
     conn = get_conn()
     try:
@@ -2661,16 +2665,24 @@ def create_trade(user_id, data):
         conn.commit()
     finally:
         conn.close()
-    return get_trade(user_id, tid)
+    return get_trade(user_id, tid), None
 
 
 def update_trade(user_id, tid, data):
+    trade, error = try_update_trade(user_id, tid, data)
+    if error:
+        raise TradeValidationError(error)
+    return trade
+
+
+def try_update_trade(user_id, tid, data):
+    """更新交易，返回 (交易, 校验文案)。记录不存在时两项均为空。"""
     existing = get_trade(user_id, tid)
     if not existing:
-        return None
+        return None, None
     clean, err = _clean(data, existing)
     if err:
-        raise TradeValidationError(err)
+        return None, err
     conn = get_conn()
     try:
         conn.execute(
@@ -2704,7 +2716,7 @@ def update_trade(user_id, tid, data):
         conn.commit()
     finally:
         conn.close()
-    return get_trade(user_id, tid)
+    return get_trade(user_id, tid), None
 
 
 def delete_trade(user_id, tid):

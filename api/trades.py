@@ -69,16 +69,14 @@ def trades_create():
     if body is None:
         return _error("请求体无效 JSON", 400)
     try:
-        trade = trades.create_trade(user["id"], body)
-    except trades.TradeValidationError as e:
-        # client_error 是 _clean 固定文案, 不是异常栈 (CodeQL py/stack-trace-exposure)。
-        log.warning("创建交易校验拒绝 symbol=%s: %s",
-                    _sanitize_error(body.get("symbol", "")),
-                    _sanitize_error(e.client_error))
-        return _error(e.client_error, 400)
+        trade, error = trades.try_create_trade(user["id"], body)
     except ValueError as e:
         log.warning("创建交易失败: %s", _sanitize_error(e))
         return _error("交易数据无效", 400)
+    if error:
+        log.warning("创建交易校验拒绝 symbol=%s: %s",
+                    _sanitize_error(body.get("symbol", "")), _sanitize_error(error))
+        return _error(error, 400)
     return _json({"trade": trade}, 201)
 
 
@@ -94,15 +92,14 @@ def trades_update(tid):
     if not existing:
         return _error("记录不存在", 404)
     try:
-        trade = trades.update_trade(user["id"], tid, body)
-    except trades.TradeValidationError as e:
-        log.warning("更新交易校验拒绝 id=%s symbol=%s: %s",
-                    tid, _sanitize_error(body.get("symbol", existing["symbol"])),
-                    _sanitize_error(e.client_error))
-        return _error(e.client_error, 400)
+        trade, error = trades.try_update_trade(user["id"], tid, body)
     except ValueError as e:
         log.warning("更新交易失败 id=%s: %s", tid, _sanitize_error(e))
         return _error("交易数据无效", 400)
+    if error:
+        log.warning("更新交易校验拒绝 id=%s symbol=%s: %s",
+                    tid, _sanitize_error(body.get("symbol", existing["symbol"])), _sanitize_error(error))
+        return _error(error, 400)
     if trade is None:
         return _error("记录不存在", 404)
     return _json({"trade": trade})

@@ -601,6 +601,18 @@ class TestAnalysisApi(unittest.TestCase):
             self.assertEqual(response.status_code, 400, query)
             self.assertIn(message, response.get_json()["error"])
 
+    def test_analysis_validation_exception_details_stay_out_of_response(self):
+        for path, compute in (
+            ("/api/analysis/quant", "compute_quant_analysis"),
+            ("/api/analysis/model-position-stats", "compute_model_position_stats"),
+        ):
+            with self.subTest(path=path), mock.patch.object(
+                quant_analysis, compute, side_effect=quant_analysis.AnalysisError("internal-db-path"),
+            ):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.get_json(), {"error": "分析参数无效"})
+
     def test_returns_curve_for_account(self):
         created = self.client.post(
             "/api/trades",

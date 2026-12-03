@@ -164,6 +164,37 @@ class DrawingsApiTest(unittest.TestCase):
                             headers=self._csrf(self.client))
         self.assertEqual(r.status_code, 400)
 
+    def test_drawing_conflicts_do_not_return_exception_details(self):
+        import trades
+
+        url = "/api/drawings"
+        scope = {"symbol": "600008.SH", "period": "5m"}
+        state = self.client.get(url, query_string=scope).get_json()
+        headers = self._csrf(self.client)
+        with patch.object(trades, "update_chart_drawings", side_effect=trades.DrawingConflict("internal-db-path")):
+            responses = [
+                self.client.put(url, json={**scope, "drawings": []}, headers=headers),
+                self.client.delete(url, query_string=scope, headers=headers),
+            ]
+        for response in responses:
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.get_json(), {"error": "画线已在其他页面更新，请重新加载", "code": "revision"})
+
+        drill = {"symbol": scope["symbol"], "source_period": scope["period"],
+                 "user_id": state["user_id"], "revision": state["revision"],
+                 "drawing_id": "poly", "start_id": "a", "end_id": "b"}
+        interval = {"first": "2026-10-08 10:01", "last": "2026-10-08 10:05", "high": 12,
+                    "low": 9, "direction": 1, "segment_number": 1}
+        with patch.object(trades, "get_drawing_drill", side_effect=trades.DrawingConflict("internal-db-path")), \
+             patch.object(trades, "save_drawing_drill", side_effect=trades.DrawingConflict("internal-db-path")):
+            responses = [
+                self.client.get(url + "/drill", query_string=drill),
+                self.client.post(url + "/drill", json={**drill, **interval}, headers=headers),
+            ]
+        for response in responses:
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.get_json(), {"error": "画线关联已变更，请重新加载画线后再下钻"})
+
     def test_drill_reuses_edited_rectangle_and_restores_it_after_parent_undo(self):
         symbol = "600004.SH"
         headers = self._csrf(self.client)

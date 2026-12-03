@@ -134,6 +134,21 @@ class TradesApiTest(unittest.TestCase):
         self.assertEqual(r.status_code, 404)
         self.assertEqual(r.get_json()["error"], "记录不存在")
 
+    def test_trade_validation_exception_details_stay_out_of_response(self):
+        import trades
+
+        created = self._create()
+        self.assertEqual(created.status_code, 201)
+        tid = created.get_json()["trade"]["id"]
+        with mock.patch.object(trades, "_clean", side_effect=trades.TradeValidationError("internal-db-path")):
+            responses = [
+                self._create(),
+                self.client.put(f"/api/trades/{tid}", json={"entry_price": 11}, headers=self._csrf(self.client)),
+            ]
+        for response in responses:
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.get_json(), {"error": "交易数据无效"})
+
     def test_missing_bar_validation_is_logged_before_write(self):
         created = self._create(symbol="588200.SH", name="科创芯片ETF嘉实")
         self.assertEqual(created.status_code, 201, created.data)

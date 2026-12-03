@@ -19,6 +19,7 @@ import math
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from enum import StrEnum
 
 import market_hours
 import trades
@@ -40,8 +41,21 @@ _COMPARE_KEYS = (
 )
 
 
+class AnalysisValidation(StrEnum):
+    INVALID_START = "起始日期无效"
+    INVALID_END = "结束日期无效"
+    INVALID_TODAY = "今天无效"
+    FUTURE_END = "结束日期不能晚于今天"
+    EARLY_START = "起始日期过早"
+    REVERSED_RANGE = "起始日期不能晚于结束日期"
+    INVALID_CAPITAL = "初始资金须在 1000 到 1000000000 之间"
+    INVALID_MODE = "净值口径无效"
+    INVALID_MODEL = "模型参数无效"
+    MODEL_REQUIRED = "请选择有效的模型"
+
+
 class AnalysisError(Exception):
-    """参数不合法。message 是可直接回给前端的固定文案。"""
+    """量化分析参数校验失败。"""
 
     def __init__(self, message):
         super().__init__(message)
@@ -73,13 +87,13 @@ def compute_quant_analysis(
     capital = _parse_capital(capital)
     mode = _parse_mode(mode)
     model_key = _parse_model_id(model_id)
-    start_d = _parse_day(start, "起始日期")
-    end_d = _parse_day(end, "结束日期")
-    today_d = _parse_day(today, "今天") if today else market_hours.now().date()
+    start_d = _parse_day(start, AnalysisValidation.INVALID_START)
+    end_d = _parse_day(end, AnalysisValidation.INVALID_END)
+    today_d = _parse_day(today, AnalysisValidation.INVALID_TODAY) if today else market_hours.now().date()
     if end_d and end_d > today_d:
-        raise AnalysisError("结束日期不能晚于今天")
+        raise AnalysisError(AnalysisValidation.FUTURE_END)
     if start_d and start_d < _EARLIEST:
-        raise AnalysisError("起始日期过早")
+        raise AnalysisError(AnalysisValidation.EARLY_START)
 
     if deduct_fees and fee_config is None:
         fee_config = trades.get_user_fees(user_id)
@@ -146,7 +160,7 @@ def compute_model_position_stats(user_id, model_id, *, cache=None):
     """全历史已平仓统计，同量化报告的扣费、胜负口径；保留原精度供仓位计算。"""
     model_key = _parse_model_id(model_id)
     if model_key == "all" or (isinstance(model_key, int) and model_key > 2**63 - 1):
-        raise AnalysisError("请选择有效的模型")
+        raise AnalysisError(AnalysisValidation.MODEL_REQUIRED)
     today = market_hours.now().date().isoformat()
     cache_key = (user_id, model_key, today)
     if cache is not None:
@@ -1291,7 +1305,7 @@ def _resolve_range(rows, model_key, start_d, end_d, today_d):
                     picked.append(leg["date"])
         start_d = date.fromisoformat(min(picked)) if picked else end_d
     if start_d > end_d:
-        raise AnalysisError("起始日期不能晚于结束日期")
+        raise AnalysisError(AnalysisValidation.REVERSED_RANGE)
     return start_d, end_d
 
 
@@ -1326,13 +1340,13 @@ def _model_label(model_id, models):
 
 def _parse_capital(value):
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise AnalysisError("初始资金须在 1000 到 1000000000 之间")
+        raise AnalysisError(AnalysisValidation.INVALID_CAPITAL)
     try:
         number = float(value)
     except (TypeError, ValueError):
-        raise AnalysisError("初始资金须在 1000 到 1000000000 之间")
+        raise AnalysisError(AnalysisValidation.INVALID_CAPITAL)
     if not math.isfinite(number) or number < _CAPITAL_MIN or number > _CAPITAL_MAX:
-        raise AnalysisError("初始资金须在 1000 到 1000000000 之间")
+        raise AnalysisError(AnalysisValidation.INVALID_CAPITAL)
     return float(number)
 
 
@@ -1341,7 +1355,7 @@ def _parse_mode(value):
         return "realized"
     if value == "mtm":
         return "mtm"
-    raise AnalysisError("净值口径无效")
+    raise AnalysisError(AnalysisValidation.INVALID_MODE)
 
 
 def _parse_model_id(value):
@@ -1350,17 +1364,17 @@ def _parse_model_id(value):
     if value in ("none", "null"):
         return "none"
     if isinstance(value, bool):
-        raise AnalysisError("模型参数无效")
+        raise AnalysisError(AnalysisValidation.INVALID_MODEL)
     try:
         number = int(value)
     except (TypeError, ValueError):
-        raise AnalysisError("模型参数无效")
+        raise AnalysisError(AnalysisValidation.INVALID_MODEL)
     if number <= 0:
-        raise AnalysisError("模型参数无效")
+        raise AnalysisError(AnalysisValidation.INVALID_MODEL)
     return number
 
 
-def _parse_day(value, label):
+def _parse_day(value, invalid_message):
     if value is None or value == "":
         return None
     if isinstance(value, datetime):
@@ -1371,7 +1385,7 @@ def _parse_day(value, label):
     try:
         return date.fromisoformat(text)
     except ValueError:
-        raise AnalysisError(f"{label}无效")
+        raise AnalysisError(invalid_message)
 
 
 def _r(value, digits):

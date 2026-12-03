@@ -13,6 +13,7 @@ from logger import sanitize_error as _sanitize_error
 from market import TTLCache
 
 log = logging.getLogger("api")
+_VALIDATION_MESSAGES = {reason: reason.value for reason in quant_analysis.AnalysisValidation}
 
 
 @api_bp.record_once
@@ -45,7 +46,7 @@ def analysis_quant():
             fee_config=trades.get_user_fees(user["id"]),
         )
     except quant_analysis.AnalysisError as exc:
-        return _error(exc.message, 400)
+        return _error(_VALIDATION_MESSAGES.get(exc.message, "分析参数无效"), 400)
     except Exception as exc:
         log.warning("量化分析失败 uid=%s: %s", user["id"], _sanitize_error(exc))
         return _error("分析失败", 500)
@@ -63,7 +64,7 @@ def model_position_stats():
             cache=current_app.extensions["model_position_stats_cache"],
         )
     except quant_analysis.AnalysisError as exc:
-        return _error(exc.message, 400)
+        return _error(_VALIDATION_MESSAGES.get(exc.message, "分析参数无效"), 400)
     except Exception as exc:
         log.warning("仓位模型统计失败 uid=%s: %s", user["id"], _sanitize_error(exc))
         return _error("模型统计失败", 500)

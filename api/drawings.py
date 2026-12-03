@@ -14,6 +14,7 @@ from api.common import _error, _json, _read_json_body, _require_user
 from logger import sanitize_error as _sanitize_error
 
 log = logging.getLogger("api")
+_REVISION_CONFLICT = "画线已在其他页面更新，请重新加载"
 
 
 @api_bp.route("/api/drawings", methods=["GET"])
@@ -54,8 +55,8 @@ def drawings_put():
     drawings = body.get("drawings")
     try:
         revision = trades.update_chart_drawings(user["id"], symbol, period, drawings, revision)
-    except trades.DrawingConflict as e:
-        return _json({"error": str(e), "code": "revision"}, 409)
+    except trades.DrawingConflict:
+        return _json({"error": _REVISION_CONFLICT, "code": "revision"}, 409)
     except ValueError as e:
         log.warning("保存画线失败 %s %s: %s", symbol, period, _sanitize_error(e))
         return _error("画线数据无效", 400)
@@ -76,8 +77,8 @@ def drawings_delete():
         return _error("无效的画线版本")
     try:
         revision = trades.update_chart_drawings(user["id"], symbol, period, [], revision)
-    except trades.DrawingConflict as e:
-        return _json({"error": str(e), "code": "revision"}, 409)
+    except trades.DrawingConflict:
+        return _json({"error": _REVISION_CONFLICT, "code": "revision"}, 409)
     return _json({"ok": True, "revision": revision})
 
 
@@ -122,7 +123,7 @@ def drawings_drill():
             segment_number=segment_number,
         )
         return _json({"rectangle": rectangle, "created": created})
-    except trades.DrawingConflict as e:
-        return _error(str(e), 409)
+    except trades.DrawingConflict:
+        return _error("画线关联已变更，请重新加载画线后再下钻", 409)
     except (ValueError, OverflowError):
         return _error("矩形数据无效或超过画线上限")
