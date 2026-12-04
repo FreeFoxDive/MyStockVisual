@@ -454,7 +454,7 @@ process.stdout.write(JSON.stringify({
         script = "\n".join(_extract_fn(self.src, name) for name in functions) + """
 const noop = () => {}, closePriceInput = noop, flushPendingSave = noop, leaveDrawingView = noop, syncSymbolUrl = noop,
       ensureQuoteStream = noop, applySidePanels = noop, markFirstChart = noop,
-      redrawDrawings = noop, cacheGridRects = noop, refreshPriceTagLayout = noop,
+      redrawDrawings = noop, cacheGridRects = noop, refreshPriceTagLayout = noop, updateSymbolLink = noop,
       fetchDepth = noop, _cleanLocalStorage = noop, showToast = message => { throw Error(message); };
 const STATE = {symbol: '000001.SH', period: '1d'}, ALL_PERIODS = ['1d', 'intraday'];
 const marketClock = {state: {phase: 'trading', today: '2026-11-25'}};

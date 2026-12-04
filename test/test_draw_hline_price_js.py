@@ -356,9 +356,7 @@ assert.deepEqual(saved.points, [1,2,3]);
         # 浏览器返回/前进换标的: 也必须先收会话 + flush, 否则收尾的保存会把上一只
         # 的画线写到新标的名下 (drawings 的 fetch 还没回来或请求失败时)
         pop = self.src[self.src.index("addEventListener('popstate'"):][:900]
-        self.assertLess(pop.index("closePriceInput(false)"), pop.index("STATE.symbol = s"),
-                        "popstate 换股分支要在改 STATE.symbol 之前收会话")
-        self.assertLess(pop.index("flushPendingSave()"), pop.index("STATE.symbol = s"))
+        self.assertIn("switchSymbol(s, false)", pop)
 
 
 class DrawSaveKeyTest(unittest.TestCase):

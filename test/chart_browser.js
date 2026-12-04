@@ -25,6 +25,123 @@ window.addEventListener('load', async () => {
     document.querySelector('#btn-refresh').click();
   }
   function hasLine(id) { return STATE.draw.drawings[0]?.id === id; }
+  async function checkFullHistorySymbolSwitch() {
+    const etf = '512980.SH', stock = '600003.SH';
+    const originalFetch = window.fetch;
+    let holdEtf = false, holdStock = true, failStock = false, releaseEtf, releaseStock, releaseIntraday;
+    const date = i => new Date(Date.UTC(2018, 0, i + 1)).toISOString().slice(0, 10);
+    const fields = ['date', 'open', 'close', 'high', 'low', 'volume', 'ma5', 'ma10', 'ma20', 'vol_ma5', 'atr14', 'atr20'];
+    window.fetch = async (url, ...args) => {
+      const { pathname, searchParams } = new URL(url, location.href);
+      const symbol = searchParams.get('symbol');
+      if (pathname === '/api/drawings' && symbol === etf) {
+        return Response.json({ user_id: 1, revision: 1, drawings: [
+          { id: 'etf-vline', type: 'vline', points: [{ t: date(1300), p: 1 }] },
+        ] });
+      }
+      if (pathname === '/api/intraday' && [etf, stock].includes(symbol)) {
+        if (symbol === etf) await new Promise(r => { releaseIntraday = r; });
+        return Response.json({ symbol, date: date(1500), is_index: false, is_etf: symbol === etf,
+          bars: [{ time: '09:31', open: 1, close: 1, high: 1.1, low: 0.9, volume: 100, avg_price: 1 }] });
+      }
+      if (pathname !== '/api/kline' || ![etf, stock].includes(symbol)) return originalFetch(url, ...args);
+      if (symbol === etf && holdEtf) await new Promise(r => { releaseEtf = r; });
+      if (symbol === stock && holdStock) await new Promise(r => { releaseStock = r; });
+      if (symbol === stock && failStock) return Response.json({ error: 'offline fixture' }, { status: 503 });
+      const before = searchParams.has('before');
+      const start = symbol === etf && !before ? 1200 : 0;
+      const count = symbol === stock ? 100 : before ? 1200 : 300;
+      const p = symbol === etf ? 1 : 35;
+      const atr = symbol === etf ? 0.05 : 2;
+      return Response.json({ symbol, period: '1d', meta: { adjust: 'forward' }, is_etf: symbol === etf,
+        history_cursor: true, has_more: start > 0, history_end: start ? null : date(0), fields,
+        rows: Array.from({ length: count }, (_, i) =>
+          [date(start + i), p, p, p + 0.1, p - 0.1, p * 100, p, p, p, p * 100, atr, atr]) });
+    };
+    try {
+      switchChart(etf);
+      await waitFor(() => STATE._drawnKlineWindow?.dates.length === 300 && !STATE._foregroundLoading, 'ETF preview');
+      document.getElementById('btn-full-history').click();
+      await waitFor(() => STATE._drawnKlineWindow?.dates.length === 1500 && !STATE._historyPending, 'ETF full history');
+      await waitFor(() => STATE.draw._verticalLayer, 'ETF vertical drawing painted');
+      const series = name => STATE.chart.getOption().series.find(s => s.name === name);
+      assert(series('MA5').data[0] === 1 && chartModel().getComponent('dataZoom', 0).option.startValue === 0, 'ETF MA in overview');
+
+      holdEtf = true;
+      const staleRefresh = fetchData({ silent: true });
+      await waitFor(() => releaseEtf, 'old ETF refresh in flight');
+      switchChart(stock);
+      await waitFor(() => releaseStock, 'waiting for stock');
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      assert(!chartModel().getSeries().length && !STATE.klineData && !STATE.draw.drawings.length && !STATE.draw._verticalLayer,
+        'the pending stock has no ETF series or drawings');
+      const cv = document.getElementById('draw-overlay');
+      assert(!cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data.some(v => v),
+        'no old legend or annotation pixels during the switch');
+      assert(document.getElementById('info-code').textContent === '600003'
+        && document.getElementById('info-price').textContent === '—'
+        && document.getElementById('lbl-premium').style.display === 'none', 'quote header cleared');
+      releaseStock();
+      await waitFor(() => STATE.klineData?.symbol === stock && !STATE._foregroundLoading, 'stock chart');
+      releaseEtf();
+      await staleRefresh;
+      for (const name of ['MA5', 'MA10', 'MA20', 'VOL MA5']) {
+        const expected = name === 'VOL MA5' ? 3500 : 35;
+        const values = series(name).data;
+        assert(values.length === 100 && values.every(v => v === expected), name + ' belongs to the stock');
+      }
+      assert(chartModel().getComponent('dataZoom', 0).option.startValue === 20, 'stock opens on its own latest 80 bars');
+
+      openPosCalcModal();
+      const entry = document.getElementById('pc-entry');
+      const atr = document.getElementById('pc-atr');
+      assert(entry.value === '35' && atr.value === '2', 'calculator follows stock entry price and ATR');
+      entry.value = '37';
+      entry.dispatchEvent(new Event('input', { bubbles: true }));
+      holdEtf = false;
+      history.back();
+      await waitFor(() => STATE.klineData?.symbol === etf && !STATE._foregroundLoading, 'back to ETF');
+      assert(series('MA5').data.at(-1) === 1, 'back restores ETF moving averages');
+      assert(!posCalcModalOpen(), 'browser back closes the previous symbol calculator');
+      openPosCalcModal();
+      assert(entry.value === '1' && atr.value === '0.05', 'reopened calculator follows ETF entry price and ATR');
+      closePosCalcModal();
+      localStorage.removeItem('vk_' + stock + '_1d_forward');
+      holdStock = false;
+      failStock = true;
+      history.forward();
+      const retry = () => [...document.querySelectorAll('#toast-box .err')].find(el => el.textContent.includes('offline fixture'))?.querySelector('button');
+      await waitFor(retry, 'recoverable stock failure');
+      assert(STATE.symbol === stock && !STATE.klineData && !chartModel().getSeries().length, 'failed navigation keeps the old chart cleared');
+      failStock = false;
+      retry().click();
+      await waitFor(() => STATE.klineData?.symbol === stock && !STATE._foregroundLoading, 'retry loads stock');
+      assert(series('MA5').data.at(-1) === 35, 'retry draws stock indicators');
+
+      document.getElementById('btn-intraday').click();
+      await waitFor(() => STATE.intradayData?.symbol === stock && !STATE._intradayLoading, 'stock intraday');
+      localStorage.removeItem('vi_v5_' + etf + '_1m');
+      const symbolLink = document.getElementById('info-sym');
+      switchChart(etf);
+      await waitFor(() => releaseIntraday, 'waiting for ETF intraday');
+      assert(!symbolLink.hasAttribute('href'), 'stock forum link clears while the ETF is loading');
+      releaseIntraday();
+      await waitFor(() => STATE.intradayData?.symbol === etf && !STATE._intradayLoading, 'ETF intraday');
+      assert(symbolLink.getAttribute('href') === 'https://guba.eastmoney.com/list,sh512980.html',
+        'the new ETF forum link works directly in the intraday view');
+      switchChart(stock);
+      await waitFor(() => STATE.intradayData?.symbol === stock && !STATE._intradayLoading, 'back to stock intraday');
+      assert(symbolLink.getAttribute('href') === 'https://guba.eastmoney.com/list,600003.html',
+        'stock intraday restores the regular stock forum link');
+      document.getElementById('btn-1d').click();
+      await waitFor(() => STATE.klineData?.symbol === stock && !STATE._foregroundLoading, 'back to daily stock');
+    } finally {
+      releaseEtf?.();
+      releaseStock?.();
+      releaseIntraday?.();
+      window.fetch = originalFetch;
+    }
+  }
   function report(result) {
     return fetch('/browser-result', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(result) });
@@ -1197,6 +1314,7 @@ window.addEventListener('load', async () => {
            table.rows[1].cells[1].firstChild.rel.includes('noopener'), 'announcement links');
 
     await waitFor(() => hasLine('A'), 'initial drawing');
+    await checkFullHistorySymbolSwitch();
     await editSavedPolyline();
     await checkPolylineDrill();
     switchChart(a);

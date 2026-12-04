@@ -240,12 +240,12 @@ def serialize_bars(df, period, *, packed=False):
     return out
 
 
-def _intraday_response(symbol, period, count, day, bars, *, is_index, timestamp_phase=None):
+def _intraday_response(symbol, period, count, day, bars, *, is_index, is_etf, timestamp_phase=None):
     fields = list(bars[0])
     rows = [list(bar.values()) for bar in bars]
     _compact_chart_rows(fields, rows)
     encoded = json.dumps(rows, separators=(",", ":")).encode()
-    context = (day, is_index, timestamp_phase)
+    context = (day, is_index, is_etf, timestamp_phase)
     version = hashlib.blake2b(json.dumps(context).encode() + encoded, digest_size=12).hexdigest()
     key = (symbol, period, count, version)
     previous = request.args.get("since")
@@ -260,7 +260,7 @@ def _intraday_response(symbol, period, count, day, bars, *, is_index, timestamp_
     if delta:
         previous_rows = {row[0]: row for row in old[1]}
         rows = [row for row in rows if previous_rows.get(row[0]) != row]
-    return _json({"symbol": symbol, "period": period, "date": day, "is_index": is_index, "version": version,
+    return _json({"symbol": symbol, "period": period, "date": day, "is_index": is_index, "is_etf": is_etf, "version": version,
                   "timestamp_phase": timestamp_phase, "delta": delta, "fields": fields, "rows": rows}, compact=True)
 
 
@@ -1408,12 +1408,14 @@ def intraday():
                 "vol_ma10": _safe_float(row.get("vol_ma10")),
                 "vol_ma20": _safe_float(row.get("vol_ma20")),
             })
+        is_etf = _is_etf(symbol)
         if request.args.get("format") == "rows":
             return _intraday_response(symbol, period, count, last_day.strftime("%Y-%m-%d"), bars,
-                                      is_index=is_index is True, timestamp_phase=timestamp_phase)
+                                      is_index=is_index is True, is_etf=is_etf, timestamp_phase=timestamp_phase)
         return _json({
             "symbol": symbol,
             "is_index": is_index is True,
+            "is_etf": is_etf,
             "timestamp_phase": timestamp_phase,
             "period": period,
             # 当日日期: bar 只有 HH:MM, 而图表左上角标题要「分时 · 2026-09-18」这种口径;

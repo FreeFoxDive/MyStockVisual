@@ -630,7 +630,8 @@ class ChartTransportTest(unittest.TestCase):
     def test_intraday_delta_revises_older_minutes_and_resets_across_days(self):
         def get(day, bars, since=""):
             with self.app.test_request_context(f"/?since={since}"):
-                return kline._intraday_response("000792.SZ", "1m", 240, day, bars, is_index=False).get_json()
+                return kline._intraday_response("000792.SZ", "1m", 240, day, bars,
+                                                is_index=False, is_etf=False).get_json()
 
         base = get("2026-11-23", [{"time": "09:31", "close": 10}, {"time": "09:32", "close": 11}])
         fixed = [{"time": "09:31", "close": 11}, {"time": "09:32", "close": 11}]

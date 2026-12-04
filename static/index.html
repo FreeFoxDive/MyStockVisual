@@ -6045,7 +6045,7 @@ async function fetchIntraday(opts) {
       localStorage.setItem(_cacheKey, JSON.stringify({ ts: Date.now(), data: id }));
       _cleanLocalStorage();
     } catch(e) { /* ignore */ }
-  } catch(e) { if (loading) showToast('分时数据获取失败: ' + e.message, { type: 'err', actionLabel: '重试', onAction: () => fetchIntraday() }); }
+  } catch(e) { if (loading && still()) showToast('分时数据获取失败: ' + e.message, { type: 'err', actionLabel: '重试', onAction: () => fetchIntraday() }); }
   finally {
     if (STATE._intradayPending === task) STATE._intradayPending = null;
     if (STATE._intraFetchTs === fetchTs) {
@@ -6057,6 +6057,8 @@ async function fetchIntraday(opts) {
 
 function renderIntraday(data) {
   const chart = STATE.chart;
+  // 旧分时缓存可能没有 ETF 类型，等新响应后再为它设置股吧地址。
+  if (data.symbol === STATE.symbol && (data.is_index || typeof data.is_etf === 'boolean')) updateSymbolLink(data);
   // 侧栏(基本信息) + 五档 显隐；五档手机在右缘且只分时
   applySidePanels();
   if (sidePanelOn() && !STATE.stockInfo) fetchStockInfo();
@@ -8031,7 +8033,7 @@ function normalizeChartSymbol(input) {
   return symbol + '.SH';
 }
 
-function switchSymbol(symbol) {
+function switchSymbol(symbol, pushUrl = true) {
   symbol = normalizeChartSymbol(symbol);
   if (!symbol) return false;
   document.getElementById('symbol-input').value = symbol;
@@ -8042,9 +8044,72 @@ function switchSymbol(symbol) {
   closePriceInput(false);
   flushPendingSave();
   leaveDrawingView();
+  closePosCalcModal();
   STATE.symbol = symbol;
-  try { history.pushState({ symbol }, '', chartUrl(symbol, STATE.period)); } catch (e) { /* ignore */ }
+  resetSymbolChart();
+  if (pushUrl) {
+    try { history.pushState({ symbol }, '', chartUrl(symbol, STATE.period)); } catch (e) { /* ignore */ }
+  }
   return true;
+}
+
+function resetSymbolChart() {
+  // 分时和 K 线各有请求序号。即使下一只打开的是另一种视图，旧请求也应失效。
+  STATE._fetchTs = ++STATE._requestSeq;
+  STATE._klineAbort?.abort();
+  STATE._intraFetchTs = (STATE._intraFetchTs || 0) + 1;
+  STATE._intradayPending = null;
+  STATE._intradayLoading = false;
+  STATE._foregroundLoading = false;
+  document.getElementById('btn-refresh').classList.remove('loading');
+  STATE._prevAdjust = null;
+  cancelPremium();
+  STATE.klineData = null;
+  STATE.intradayData = null;
+  STATE.intradayAxis = null;
+  STATE._drawnKlineWindow = null;
+  STATE._maCache = null;
+  STATE._patternCache = null;
+  STATE.premium = null;
+  STATE.chips = null;
+  STATE._chipsPending = null;
+  STATE._chip = null;
+  STATE._gaps = [];
+  STATE._gridRects = null;
+  STATE._tagSlots = null;
+  STATE._tagKeys = '';
+  STATE._pointerPrice = null;
+  STATE.hoveredGrid = -1;
+  STATE._checkZoomHistory = false;
+  STATE._klineZoomRevision++;
+  syncHistoryLoading();
+
+  // 图表系列、zrender 垂直线和独立的画线/图例 canvas 各自持有已绘制的内容。
+  STATE.draw._labels = [];
+  STATE.draw._hoverBoxes = [];
+  STATE.draw._dateMapBars = null;
+  STATE.draw._dateMap = null;
+  if (STATE.chart) {
+    syncVerticalLines(STATE.chart, null, null);
+    STATE.chart.hideLoading();
+    STATE.chart.clear();
+    drawOverlayCtx();
+  }
+  closeInfoMore();
+  document.getElementById('info-code').textContent = STATE.symbol.replace(/\.(SH|SZ|BJ)$/, '');
+  document.getElementById('info-name').textContent = '—';
+  updateSymbolLink(null);
+  for (const [id, cls, label] of [
+    ['price', 'price', '—'], ['change', 'change', '—'], ['open', 'oh', '开 —'],
+    ['high', 'oh', '高 —'], ['low', 'oh', '低 —'],
+  ]) {
+    const el = document.getElementById('info-' + id);
+    el.className = cls;
+    el.textContent = label;
+  }
+  document.getElementById('info-premium').style.display = 'none';
+  document.getElementById('lbl-premium').style.display = 'none';
+  updateFundInfo(null);
 }
 
 /** 规范化当前 URL 为 /?symbol=[&period=] (入口加载/周期切换用 replaceState, 不产生新历史) */
@@ -11396,6 +11461,7 @@ function buildPriceInput() {
 
 // ── 文本标注输入 ──
 function openTextInput(info, pt) {
+  STATE.draw._closeTextInput?.();
   const anchor = Drawings.pointFromIdx(pt.idx, pt.price, info.ctx.dateMap, info.ctx.n);
   const box = document.getElementById('draw-text-input');
   const field = document.getElementById('draw-text-field');
@@ -11405,7 +11471,7 @@ function openTextInput(info, pt) {
   box.style.top = Math.max(4, info.py - 14) + 'px';
   field.value = '';
   // mousedown 处理器内同步 focus 仍可能被浏览器默认行为覆盖, 延迟到下一拍再聚焦
-  setTimeout(() => field.focus(), 0);
+  const focusTimer = setTimeout(() => field.focus(), 0);
   const commit = () => {
     const text = field.value.trim();
     cleanup();
@@ -11417,9 +11483,11 @@ function openTextInput(info, pt) {
     redrawDrawings();
   };
   const cleanup = () => {
-    box.style.display = 'none';
+    clearTimeout(focusTimer);
+    STATE.draw._closeTextInput = null;
     field.removeEventListener('keydown', onKey);
     field.removeEventListener('blur', commit);
+    box.style.display = 'none';
   };
   const onKey = (ev) => {
     if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
@@ -11427,6 +11495,7 @@ function openTextInput(info, pt) {
   };
   field.addEventListener('keydown', onKey);
   field.addEventListener('blur', commit);
+  STATE.draw._closeTextInput = cleanup;
 }
 
 function onDrawEscape() {
@@ -11464,6 +11533,7 @@ function pendingDrawingWrites(symbol) {
 
 function leaveDrawingView() {
   const dr = STATE.draw;
+  dr._closeTextInput?.();
   if (dr._zhongshuPointer) clearZhongshuTooltip();
   dr._read = null;
   dr._failedKey = null;
@@ -11476,7 +11546,7 @@ function leaveDrawingView() {
   dr.drawings = [];
   dr.undo = [];
   dr.draft = null;
-  dr.drag = null;
+  cancelDrawGesture();
   dr._autoLines = null;
   document.getElementById('btn-draw-reload').hidden = true;
   selectDrawing(null);
@@ -12069,7 +12139,7 @@ function openPosCalcModal() {
 }
 
 function closePosCalcModal() {
-  // 点关闭、点遮罩或按 Esc 都不会再触发 change, 未失焦的本金/风险/倍数要先收下
+  // 关闭或换股时先保存未失焦的本金、风险比例和 ATR 倍数。
   if (posCalcModalOpen() && typeof VisualPosCalc !== 'undefined') {
     const cfg = VisualPosCalc.normalizePosCalcConfig(STATE.posCalc);
     const partial = {};
@@ -12452,13 +12522,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const periodChanged = nextPeriod !== STATE.period;
     if (!symbolChanged && !periodChanged) return;
     if (symbolChanged) {
-      // 与 switchSymbol/switchPeriod 同口径: 换标的前先收掉画线数值编辑并立刻落库,
-      // 否则收尾时的保存会按新标的名下写出上一只的 drawings (fetch 未回来或失败时)
-      closePriceInput(false);
-      flushPendingSave();
-      leaveDrawingView();
-      STATE.symbol = s;
-      document.getElementById('symbol-input').value = s;
+      switchSymbol(s, false);
       applyPeriodUI(nextPeriod);
       loadCurrent();
     } else {
