@@ -24,6 +24,9 @@ const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 for (const name of [
   'loadOlderKlines', 'unpackChartRows', 'renderFetchedKline', 'klineRenderKey', 'sameKlineBars',
   'readOlderKlinePage', 'prependOlderKlinePage', 'rebuildHistoryIndicators',
+  'historyRequest', 'historyViewIsCurrent', 'syncHistoryLoading', 'cancelHistoryLoading',
+  'runHistoryTask', 'commitOlderHistory', 'rebaseDrawingDraft',
+  'toggleFullKlineHistory', 'historyPageWithQuotaRetry',
   'chartWindowKey', 'klineZoomWindow', 'segmentZoomWindow', 'updateChart', 'applyFutureSlots', 'buildFutureZoneMarkArea', 'mergeFutureZone',
   'buildOhlcPoint', 'isHaltBar', 'buildVolPoint', 'calcGridLayout', 'fmtVolume',
   'requestBarPatchDraw', 'patchLastBarOnChart', 'patchIndicatorLastPoints', 'buildMacdHistPoint',
@@ -35,9 +38,11 @@ for (const name of [
   vm.runInThisContext(source[0]);
 }
 const noop = () => {};
+const overlay = {hidden: true, firstElementChild: {}}, fullButton = {};
 Object.assign(globalThis, {
   STATE: {}, window: { Drawings, addEventListener: noop }, Drawings,
-  document: { createElement: () => null, getElementById: id => ({ checked: id === 'chk-volume' }) },
+  document: { createElement: () => null, getElementById: id => id === 'chart-history-loading' ? overlay
+    : id === 'btn-full-history' ? fullButton : ({ checked: id === 'chk-volume' }) },
   C: () => ({ up: '#f00', down: '#090' }), panelGridLeft: () => 60, panelGridRight: () => 20,
   effectiveMaBoll: () => ({ ma: [] }), maLineColors: () => [],
   isChipPeriod: () => false, drawNeedsFuture: () => STATE.draw.autoLines,
@@ -102,16 +107,20 @@ async function probe(period, position, panels = []) {
   const chart = realEcharts.init(null, null, { renderer: 'svg', ssr: true, width: 1100, height: 600 });
   try {
     const minutes = period.endsWith('m');
+    const minuteOverview = position === 'resetMinuteOverview';
     const step = minutes ? parseInt(period, 10) * 60000 : (period === '1w' ? 7 : 1) * 86400000;
     const date = i => new Date(period === '1M' ? Date.UTC(1940, i, 1)
       : Date.UTC(2000, 0, 1) + i * step).toISOString().slice(0, minutes ? 16 : 10);
-    const all = Array.from({ length: 900 }, (_, i) => ({
+    const all = Array.from({ length: minuteOverview ? 1500 : 900 }, (_, i) => ({
       date: date(i),
       open: 10, close: 11, low: 9, high: 12, volume: 80,
     }));
     const symbol = '300413.SZ', meta = { adjust: 'forward' };
     const initialCount = position === 'resetNearLeft' ? 245 : 300;
     const data = { symbol, period, meta, klines: all.slice(-initialCount), request_count: 900, has_more: true };
+    const historyModes = [];
+    if (minuteOverview) Object.assign(data, { minute_history: true, history_cursor: true, history_remote: true,
+      request_count: 1200, minute_recent_start: all[300].date });
     Object.assign(STATE, { chart, symbol, period, adjust: 'forward', klineData: data,
       draw: { autoLines: ['future', 'resetFuture', 'liveAppendFuture'].includes(position) }, _periodSwitching: true, _initResized: true,
       _drawnKlineWindow: null, _klineZoomRevision: 0 });
@@ -120,11 +129,14 @@ async function probe(period, position, panels = []) {
       requests++;
       const q = new URL(url, 'http://localhost').searchParams;
       const end = all.findIndex(bar => bar.date === q.get('before'));
-      const page = all.slice(Math.max(0, end - Number(q.get('limit'))), end);
+      const mode = q.get('history');
+      historyModes.push(mode);
+      const page = all.slice(Math.max(mode === 'local' && minuteOverview ? 300 : 0, end - Number(q.get('limit'))), end);
       const fields = Object.keys(page[0]);
       await new Promise(resolve => { deliver = resolve; });
       return { ok: true, json: async () => ({ symbol, period, meta, fields,
-        has_more: end > page.length, rows: page.map(b => fields.map(f => b[f])) }) };
+        has_more: end > page.length, rows: page.map(b => fields.map(f => b[f])),
+        ...(minuteOverview ? { history_remote: true, history_extended: true } : {}) }) };
     };
     if (position.startsWith('reset')) {
       // 让主页的真实 dblclick / dataZoom 监听器绑定到这个 SSR 图表。
@@ -199,6 +211,20 @@ async function probe(period, position, panels = []) {
       return { duplicate, patched, corrected, restored, repeated: receive(65) };
     }
     renderFetchedKline(data);
+    if (position === 'full') {
+      const initial = viewport();
+      const pending = toggleFullKlineHistory();
+      const visible = !overlay.hidden && fullButton.textContent === '取消加载';
+      deliver();
+      await nextFrame();
+      const during = viewport();
+      deliver();
+      await pending;
+      const full = viewport();
+      await toggleFullKlineHistory();
+      return { initial, visible, during, full, requests, hidden: overlay.hidden,
+        button: fullButton.textContent, first: all[0].date, last: all.at(-1).date };
+    }
     if (position === 'polyHistory') {
       // 首屏为 600..899。第 1 页还取不到第 250 根上的起点，第 2 页才取到。
       const points = [[250, 9.5], [850, 11.5], [870, 10.5]].map(([i, p]) => ({t: date(i), p}));
@@ -226,6 +252,22 @@ async function probe(period, position, panels = []) {
       const pressKey = tagName => onKeyDown({ key, target: { tagName }, preventDefault: noop });
       const zoomTo = (left, right) => chart.dispatchAction({ type: 'dataZoom', startValue: left, endValue: right });
       const overview = () => chart.getZr().trigger('dblclick', { offsetX: 200, offsetY: 150 });
+      if (minuteOverview) {
+        zoomTo(0, 39);
+        await nextFrame();
+        const page = STATE._historyPending.done;
+        deliver();
+        await page;
+        const partial = data.klines.length;
+        overview();
+        const local = STATE._historyPending?.done;
+        if (local) deliver();
+        await local;
+        await nextFrame();
+        overview();
+        await nextFrame();
+        return { partial, covered: viewport(), historyModes, firstRecent: all[300].date };
+      }
       if (position === 'resetGesture') {
         const gestures = [];
         const settle = () => new Promise(resolve => setTimeout(resolve, 180));
@@ -347,7 +389,9 @@ async function probe(period, position, panels = []) {
   for (const pos of ['liveAppend', 'liveAppendFuture', 'liveAppendHistory']) {
     liveAppend[pos] = await probe('1d', pos, ['macd', 'kdj']);
   }
-  console.log(JSON.stringify({ pages: results, roundTrips, resets, nearLeft, gestureReset, indicators, correction, polyHistory, liveAppend }));
+  const full = await probe('1d', 'full');
+  const minuteOverview = await probe('1m', 'resetMinuteOverview');
+  console.log(JSON.stringify({ pages: results, roundTrips, resets, nearLeft, gestureReset, indicators, correction, polyHistory, liveAppend, full, minuteOverview }));
 })().catch(error => { console.error(error.stack); process.exit(1); });
 """
 
@@ -365,6 +409,284 @@ class KlineHistoryZoomTest(unittest.TestCase):
                 self.assertTrue(frame["complete"])
                 self.assertEqual(frame["curveAnimation"], step == "first")
                 self.assertEqual(frame["lastK"], 90 if step == "first" else 75)
+
+    def test_full_history_only_expands_after_the_last_page(self):
+        result = self.results["full"]
+        self.assertTrue(result["visible"])
+        self.assertTrue(result["hidden"])
+        self.assertEqual(result["button"], "全历史")
+        self.assertEqual(result["requests"], 2)
+        self.assertEqual(result["during"], result["initial"])
+        self.assertEqual(result["full"]["first"], result["first"])
+        self.assertEqual(result["full"]["last"], result["last"])
+
+    def test_double_click_minute_overview_fills_recent_window_after_remote_page(self):
+        result = self.results["minuteOverview"]
+        self.assertEqual(result["partial"], 600)
+        self.assertEqual(result["covered"]["candles"], 1200)
+        self.assertEqual(result["covered"]["first"], result["firstRecent"])
+        self.assertEqual(result["historyModes"], ["remote", "local"])
+
+    def test_history_timeout_rate_limit_cancel_and_late_response(self):
+        html = (VISUAL / "static" / "index.html").read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(html, name) for name in (
+            "historyRequest", "historyViewIsCurrent", "syncHistoryLoading", "cancelHistoryLoading",
+            "runHistoryTask", "loadOlderKlines", "commitOlderHistory", "toggleFullKlineHistory",
+            "historyPageWithQuotaRetry", "readOlderKlinePage", "prependOlderKlinePage",
+            "rebuildHistoryIndicators", "mergeKlineWindows", "chartWindowKey", "unpackChartRows",
+            "shiftSegmentObv", "updateHistoryObv",
+        ))
+        run_node(script + r"""
+const assert = require('node:assert/strict');
+const schedule = setTimeout;
+const delays = [];
+globalThis.setTimeout = (callback, ms) => { delays.push(ms); return schedule(callback, ms >= 30000 ? 5 : ms); };
+const overlay = {hidden: true, firstElementChild: {}}, button = {};
+const document = {getElementById: id => id === 'chart-history-loading' ? overlay : button};
+const fields = ['date', 'open', 'close', 'high', 'low', 'volume', 'obv'];
+const dates = ['09:31', '09:32', '09:33', '09:34'].map(time => '2026-11-25 ' + time);
+const row = i => [dates[i], i + 1, i + 1, i + 1, i + 1, 100, i * 100];
+const view = symbol => ({symbol, period: '1m', meta: {adjust: 'forward'}, minute_history: true,
+  history_cursor: true, history_remote: true, has_more: true, klines: unpackChartRows({fields, rows: [row(3)]})});
+let zooms = 0, notices = [], renders = 0;
+const STATE = {symbol: '600001.SH', period: '1m', adjust: 'forward', chart: {dispatchAction() { zooms++; }}};
+STATE.klineData = view(STATE.symbol);
+const showToast = (message, options) => notices.push({message, options});
+const renderFetchedKline = () => { renders++; };
+const fetchPremium = () => {}, rebaseDrawingDraft = () => {}, scheduleChartZoomSync = () => {};
+const ok = json => ({ok: true, json: async () => json});
+const page = (start, end, more) => ok({symbol: STATE.symbol, period: STATE.period, meta: {adjust: STATE.adjust},
+  fields, rows: dates.slice(start, end).map((_, i) => row(start + i)), history_extended: true,
+  has_more: more, history_remote: true, history_warmup: [], history_end: more ? undefined : dates[0]});
+const stall = signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+let fetch = (_, {signal}) => stall(signal);
+(async () => {
+  const timed = loadOlderKlines();
+  assert.equal(overlay.hidden, false);
+  await timed;
+  assert.equal(overlay.hidden, true);
+  assert.match(notices.at(-1).message, /超时/);
+  assert.equal(STATE.klineData.klines.length, 1);
+  fetch = async (_, opts) => opts.method === 'POST' ? stall(opts.signal) : page(2, 3, true);
+  notices.at(-1).options.onAction();
+  await STATE._historyPending.done;
+  assert.equal(overlay.hidden, true);
+  assert.equal(STATE.klineData.klines.length, 1);
+  assert.match(notices.at(-1).message, /超时/);
+
+  let counts = 0, blocked;
+  const cursors = [];
+  fetch = async (url, opts) => {
+    assert.notEqual(opts.method, 'POST');
+    const params = new URL(url, 'http://localhost').searchParams;
+    cursors.push(params.get('before'));
+    assert.equal(params.get('history'), 'full');
+    if (++counts <= 2) return {ok: false, status: 429, json: async () => ({})};
+    if (counts === 3) return page(2, 3, true);
+    blocked();
+    return stall(opts.signal);
+  };
+  const waiting = new Promise(resolve => { blocked = resolve; });
+  const full = toggleFullKlineHistory();
+  await waiting;
+  assert.equal(button.textContent, '取消加载');
+  await toggleFullKlineHistory();
+  await full;
+  assert.deepEqual(delays.filter(ms => ms === 60000), [60000, 60000]);
+  assert.deepEqual(cursors, [dates[3], dates[3], dates[3], dates[2]]);
+  assert.deepEqual(STATE.klineData.klines.map(b => b.date), dates.slice(2));
+  assert.equal(zooms, 0);
+  assert.equal(overlay.hidden, true);
+
+  fetch = async (url, opts) => {
+    if (opts.method === 'POST') return ok({fields: ['obv'], rows: [[0], [100], [200], [300]]});
+    assert.equal(new URL(url, 'http://localhost').searchParams.get('before'), dates[2]);
+    return page(0, 2, false);
+  };
+  await toggleFullKlineHistory();
+  assert.equal(zooms, 1);
+  assert.deepEqual(STATE.klineData.klines.map(b => b.date), dates);
+  const recent = view(STATE.symbol);
+  mergeKlineWindows(STATE.klineData, recent, 1200);
+  assert.deepEqual(recent.klines.map(b => b.date), dates);
+  assert.equal(recent.has_more, false);
+
+  const previous = STATE.klineData = view(STATE.symbol);
+  let oldResponse;
+  fetch = () => new Promise(resolve => { oldResponse = resolve; });
+  const old = loadOlderKlines();
+  cancelHistoryLoading();
+  STATE.symbol = '600002.SH';
+  const next = STATE.klineData = view(STATE.symbol);
+  fetch = (_, {signal}) => stall(signal);
+  const pending = loadOlderKlines();
+  oldResponse(page(2, 3, true));
+  await old;
+  assert.equal(overlay.hidden, false);
+  await pending;
+  assert.equal(overlay.hidden, true);
+  assert.equal(previous.klines.length, 1);
+  assert.equal(next.klines.length, 1);
+  assert.equal(renders, 2);
+})().catch(error => { console.error(error); process.exit(1); });
+""")
+
+    def test_large_minute_indicator_history_overlaps_chunks_and_stitches_obv(self):
+        html = (VISUAL / "static" / "index.html").read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(html, name) for name in (
+            "rebuildHistoryIndicators", "unpackChartRows", "shiftSegmentObv",
+        ))
+        run_node(script + r"""
+const assert = require('node:assert/strict');
+const count = 80500;
+const klines = Array.from({length: count}, (_, i) => ({open: i, high: i, low: i, close: i, volume: 10}));
+const data = {period: '1m', klines, history_warmup: []};
+let requests = 0;
+const historyRequest = async (_, {body, signal}) => {
+  signal.throwIfAborted();
+  const {rows, warmup, period} = JSON.parse(body);
+  assert.equal(period, '1m');
+  assert.ok(Buffer.byteLength(body) < 1_000_000);
+  assert.equal(warmup, requests++ ? 248 : 0);
+  return { fields: ['obv', 'maobv', 'ma5'], rows: rows.map((row, i) => [i * 10,
+    i >= 29 ? (i - 14.5) * 10 : null, i >= 4 ? row[3] - 2 : null]).slice(warmup) };
+};
+(async () => {
+  await rebuildHistoryIndicators(data, new AbortController().signal);
+  assert.equal(requests, 12);
+  for (const [i, bar] of data.klines.entries()) {
+    assert.equal(bar.obv, i * 10);
+    assert.equal(bar.maobv, i >= 29 ? (i - 14.5) * 10 : null);
+    assert.equal(bar.ma5, i >= 4 ? i - 2 : null);
+  }
+})().catch(error => { console.error(error); process.exit(1); });
+""")
+
+    def test_minute_refresh_recovers_rolled_history_and_preserves_overlap_indicators(self):
+        html = (VISUAL / "static" / "index.html").read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(html, name) for name in (
+            "fetchData", "chartWarmup", "mergeKlineWindows", "restoreHistoryWindow", "chartWindowKey",
+            "readOlderKlinePage", "prependOlderKlinePage", "rebuildHistoryIndicators", "historyRequest",
+            "unpackChartRows", "shiftSegmentObv",
+        ))
+        run_node(script + r"""
+const assert = require('node:assert/strict');
+const MINUTE_PERIODS = ['1m', '15m'], MINUTE_COUNTS = {'1m': 1200, '15m': 320};
+const document = {getElementById: () => ({})}, localStorage = {setItem() {}};
+const marketClock = {state: {phase: 'trading'}}, liveQuotes = {get: () => null};
+const noop = () => {}, cancelPremium = noop, gapsEnabledForPeriod = noop, beginMinuteViewRequest = noop,
+  finishMinuteViewRequest = noop, markClosedDailyBar = noop, syncAdjustMeta = noop, ensureQuoteStream = noop,
+  adoptKlineQuoteStamp = noop, applyPremiumToKlines = noop, reconcileLiveBars = noop, _cleanLocalStorage = noop,
+  updateInfo = noop, fetchPremium = noop, renderFetchedKline = noop;
+const STATE = {symbol: 'AAPL', period: '1m', adjust: 'forward', _requestSeq: 0};
+const notices = [], showToast = message => notices.push(message);
+const bar = (date, close, volume = 100) => ({date, open: close, high: close, low: close, close, volume});
+const view = (klines, options) => ({symbol: STATE.symbol, period: STATE.period, meta: {adjust: STATE.adjust},
+  minute_history: true, history_cursor: true, history_remote: true, has_more: true, klines, ...options});
+const old = bar('2025-12-01 09:31', 1), lastBeforeSleep = bar('2026-11-30 16:00', 5);
+const firstAvailable = bar('2025-12-03 09:31', 2), newest = bar('2026-12-03 16:00', 9);
+STATE.klineData = view([old, lastBeforeSleep], {history_end: old.date, has_more: false, history_warmup: []});
+let recent = [bar('2026-12-03 15:59', 8), newest];
+const fetchKlineWithRetry = async () => view(recent.map(row => ({...row})));
+const posts = [], gets = [];
+const ok = json => ({ok: true, json: async () => json});
+async function fetch(url, options) {
+  if (options.method === 'POST') {
+    const request = JSON.parse(options.body);
+    posts.push(request);
+    let volume = 0;
+    const sums = request.rows.map((row, index) => (volume += index ? row[4] : 0));
+    return ok({fields: ['obv', 'maobv', 'rsi24'], rows: sums.map((sum, index) => [sum,
+      index >= 29 ? sums.slice(index - 29, index + 1).reduce((a, b) => a + b, 0) / 30 : null,
+      index >= 24 ? 100 : null]).slice(request.warmup)});
+  }
+  const params = new URL(url, 'http://localhost').searchParams;
+  gets.push(params.get('before'));
+  assert.equal(params.get('history'), 'full');
+  const fields = Object.keys(firstAvailable);
+  return ok({...view([]), fields, rows: [Object.values(firstAvailable)],
+    has_more: false, history_end: firstAvailable.date, history_warmup: [], history_extended: true});
+}
+(async () => {
+  await fetchData({silent: true});
+  assert.deepEqual(gets, [recent[0].date]);
+  assert.equal(STATE.klineData.klines[0].date, firstAvailable.date);
+  assert.equal(STATE.klineData.klines.at(-1).date, newest.date);
+  assert.equal(STATE.klineData.history_end, firstAvailable.date);
+  assert.equal(STATE.klineData.has_more, false);
+  assert.deepEqual(posts[0].rows.map(row => row[3]), [2, 8, 9]);
+
+  STATE.period = '15m';
+  const series = Array.from({length: 501}, (_, i) => ({
+    ...bar(new Date(Date.UTC(2026, 10, 25, 9, 30 + 15 * i)).toISOString().slice(0, 16).replace('T', ' '), i + 1),
+    obv: i * 100, rsi24: 100, maobv: (i - 14.5) * 100,
+  }));
+  const established = series.slice(0, 500);
+  STATE.klineData = view(established, {history_extended: true, history_warmup: []});
+  recent = series.slice(201).map(row => ({...row, rsi24: null, maobv: null, obv: 0}));
+  recent[498 - 201].volume = 180;
+  await fetchData({silent: true});
+  const loaded = STATE.klineData.klines;
+  assert.equal(loaded[201], established[201]);
+  assert.equal(loaded[201].rsi24, 100);
+  assert.equal(loaded[201].maobv, 18650);
+  assert.equal(loaded[498].volume, 180);
+  assert.equal(loaded[498].obv, 49880);
+  assert.equal(loaded[500].obv, 50080);
+  assert.equal(loaded[500].maobv, 48558);
+  assert.equal(posts[1].warmup, 248);
+  assert.equal(posts[1].rows.length, 249 + 3);
+  await fetchData({silent: true});
+  assert.equal(posts.length, 2);
+  assert.deepEqual(notices, []);
+})().catch(error => { console.error(error); process.exit(1); });
+""")
+
+    def test_full_segment_history_probes_expired_right_edge(self):
+        html = (VISUAL / "static" / "index.html").read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(html, name) for name in (
+            "toggleFullKlineHistory", "canLoadSegmentAfter", "nextSegmentAfterCheck", "extendSegmentHistory",
+            "runHistoryTask", "syncHistoryLoading", "historyViewIsCurrent", "historyPageWithQuotaRetry",
+            "historyRequest", "chartWindowKey", "unpackChartRows", "shiftSegmentObv",
+        ))
+        run_node(script + r"""
+const assert = require('node:assert/strict');
+const MINUTE_PERIODS = ['5m'];
+const document = {getElementById: () => null};
+const scheduleChartZoomSync = () => {}, renderFetchedKline = () => {}, fetchPremium = () => {};
+const showToast = message => { throw new Error(message); };
+let now = 900001, zooms = 0;
+Date.now = () => now;
+const dates = ['09:30', '09:35', '09:40'].map(time => '2026-12-03 ' + time);
+const identity = {symbol: 'AAPL', period: '5m', meta: {adjust: 'forward'}};
+const data = {...identity, klines: [{date: dates[0], close: 10}],
+  segment_more: {before: false, after: false}, segment_window: {first: dates[0], last: dates[0]},
+  _segmentAfterCheckAt: now - 1};
+const STATE = {...identity, adjust: 'forward', klineData: data, chart: {dispatchAction() { zooms++; }}};
+const cursors = [];
+const fetch = async url => {
+  const params = new URL(url, 'http://localhost').searchParams;
+  assert.equal(params.get('history'), 'full');
+  assert.equal(params.has('segment_before'), false);
+  cursors.push(params.get('segment_after'));
+  const next = dates[cursors.length];
+  return {ok: true, json: async () => ({...identity, fields: ['date', 'close'],
+    rows: next ? [[next, 10]] : [], has_more: cursors.length === 1})};
+};
+(async () => {
+  await toggleFullKlineHistory();
+  assert.deepEqual(cursors, dates.slice(0, 2));
+  assert.deepEqual(data.klines.map(row => row.date), dates);
+  assert.equal(data.segment_more.after, false);
+  assert.equal(zooms, 1);
+  await toggleFullKlineHistory();
+  assert.equal(cursors.length, 2);
+  now = data._segmentAfterCheckAt;
+  await toggleFullKlineHistory();
+  assert.deepEqual(cursors, dates);
+  assert.equal(zooms, 3);
+})().catch(error => { console.error(error); process.exit(1); });
+""")
 
     def test_segment_reset_excludes_prediction_slots_from_padding(self):
         html = (VISUAL / "static" / "index.html").read_text(encoding="utf-8")

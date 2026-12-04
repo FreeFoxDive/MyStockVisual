@@ -72,7 +72,8 @@ class ChipPeriodTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "需要 node")
     def test_refresh_preserves_chips_until_the_current_views_data_changes(self):
-        script = "\n".join(_extract_fn(self.src, fn) for fn in ("fetchData", "fetchChips", "isChipPeriod")) + r"""
+        script = "\n".join(_extract_fn(self.src, fn) for fn in (
+            "fetchData", "fetchChips", "isChipPeriod", "cancelHistoryLoading")) + r"""
 const assert = require('node:assert/strict');
 const STATE = {symbol: '000001.SZ', period: '1d', _requestSeq: 0};
 const marketClock = {state: {phase: 'trading', today: '2026-09-18'}};

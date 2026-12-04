@@ -54,11 +54,17 @@ window.addEventListener('load', async () => {
     assert(buttons.map(button => button.id.slice(4)).join() === 'intraday,1d,1w,1M,5m,30m,1m,15m,60m',
       'period button order');
   }
+  function fullHistoryButtonFits(doc) {
+    const button = doc.getElementById('btn-full-history');
+    const { left, right, height } = button.getBoundingClientRect();
+    return !button.hidden && height > 0 && left >= 0 && right <= doc.documentElement.clientWidth;
+  }
   async function editSavedPolyline() {
     const symbol = '600002.SH';
     switchChart(symbol);
     await waitFor(() => hasLine('saved-poly') && STATE.klineData?.symbol === symbol && drawMapper(), 'loaded polyline');
     checkPeriodOrder(document);
+    assert(fullHistoryButtonFits(document), 'desktop full history button fits');
     toggleDrawMode();
     await waitFor(() => drawMapper() && STATE.draw._input, 'drawing input');
     const drawing = STATE.draw.drawings[0], original = JSON.stringify(drawing.points);
@@ -492,6 +498,10 @@ window.addEventListener('load', async () => {
       'reload continued drawing and segment setting');
     const doc = frame.contentDocument, viewport = doc.getElementById('period-viewport');
     checkPeriodOrder(doc);
+    frame.style.width = '320px';
+    await waitFor(() => fullHistoryButtonFits(doc), 'full history button fits a phone');
+    key('4', doc);
+    assert(doc.getElementById('btn-full-history').hidden, 'intraday hides the full history action');
     doc.getElementById('period-scroll-right').click();
     await waitFor(() => viewport.scrollLeft > 0, 'narrow period scroller');
     key('6', doc);

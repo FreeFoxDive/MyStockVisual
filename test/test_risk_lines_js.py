@@ -210,18 +210,22 @@ class RiskLinesBehaviorTest(unittest.TestCase):
     def setUpClass(cls):
         cls.src = INDEX_HTML.read_text(encoding="utf-8")
 
+    history_helpers = ("historyRequest", "historyViewIsCurrent", "syncHistoryLoading",
+                       "runHistoryTask", "commitOlderHistory", "rebaseDrawingDraft")
+
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
     def test_compact_history_keeps_indicators_trade_dates_and_symbol_identity(self):
         script = "\n".join(_extract_fn(self.src, name) for name in (
             "chartWarmup", "clientSma", "clientBoll", "effectiveMaBoll", "matchBarIndex",
             "normalizeChartSymbol", "chartWindowKey", "loadOlderKlines",
             "readOlderKlinePage", "prependOlderKlinePage", "rebuildHistoryIndicators",
+            *self.history_helpers,
         )) + """
 const assert = require('node:assert/strict');
 const all = Array.from({length: 1006}, (_, i) => i + 1);
 const bars = all.slice(-300).map(close => ({close}));
 const STATE = {symbol: normalizeChartSymbol('002935'), period: '1d', adjust: 'forward',
-  maPeriods: [5, 10, 250], bollParams: {n: 250, k: 2}};
+  draw: {}, maPeriods: [5, 10, 250], bollParams: {n: 250, k: 2}};
 STATE.klineData = {symbol: '002935.SZ', period: '1d', meta: {adjust: 'forward'}, request_count: 1006,
   has_more: true, klines: bars, warmup_closes: all.slice(-549, -300)};
 bars[0].date = '2026-11-25';
@@ -244,6 +248,7 @@ const fetch = async url => {
   return {ok: true, json: async () => ({symbol: '002935.SZ', period: '1d', meta: {adjust: 'forward'},
     has_more: true, warmup_closes: all.slice(-550, -301)})};
 };
+const document = {getElementById: () => null};
 function unpackChartRows() { return older; }
 function renderFetchedKline() {}
 function fetchPremium() {}
@@ -259,10 +264,11 @@ loadOlderKlines().then(() => {
         script = "\n".join(_extract_fn(self.src, name) for name in (
             "chartWindowKey", "chartWarmup", "mergeKlineWindows", "loadOlderKlines",
             "readOlderKlinePage", "prependOlderKlinePage", "rebuildHistoryIndicators",
+            *self.history_helpers,
         )) + """
 const assert = require('node:assert/strict');
-const STATE = {symbol: '002935.SZ', period: '1m', adjust: 'forward'};
-const bars = (start, count = 300) => Array.from({length: count}, (_, i) => ({date: start + i, close: start + i}));
+const STATE = {symbol: '002935.SZ', period: '1m', adjust: 'forward', draw: {}};
+const bars = (start, count = 300) => Array.from({length: count}, (_, i) => ({date: String(start + i).padStart(3, '0'), close: start + i}));
 const windowData = (start, has_more) => ({symbol: STATE.symbol, period: STATE.period, meta: {adjust: 'forward'},
   request_count: 1200, has_more, klines: bars(start), warmup_closes: [-2, -1]});
 const previous = windowData(1, false);
@@ -281,6 +287,7 @@ const fetch = async url => {
   return {ok: true, json: async () => windowData(301, true)};
 };
 function unpackChartRows(data) { return data.klines; }
+const document = {getElementById: () => null};
 function renderFetchedKline() {}
 function fetchPremium() {}
 loadOlderKlines().then(() => assert.deepEqual(recent.klines, bars(301, 600)));
@@ -292,9 +299,10 @@ loadOlderKlines().then(() => assert.deepEqual(recent.klines, bars(301, 600)));
         script = "\n".join(_extract_fn(self.src, name) for name in (
             "chartWindowKey", "unpackChartRows", "mergeKlineWindows", "loadOlderKlines",
             "readOlderKlinePage", "prependOlderKlinePage", "rebuildHistoryIndicators",
+            *self.history_helpers,
         )) + """
 const assert = require('node:assert/strict');
-const STATE = {symbol: '300413.SZ', period: '1M', adjust: 'forward'};
+const STATE = {symbol: '300413.SZ', period: '1M', adjust: 'forward', draw: {}};
 const identity = {symbol: STATE.symbol, period: STATE.period, meta: {adjust: 'forward'}};
 const partial = {date: '2022-09-30', close: 10, volume: 9};
 const recent = {date: '2022-10-31', close: 11, volume: 50};
@@ -318,6 +326,7 @@ const fetch = async url => {
   return {ok: true, json: async () => page};
 };
 function showToast() {}
+const document = {getElementById: () => null};
 function renderFetchedKline() {}
 function fetchPremium() {}
 (async () => {
@@ -356,6 +365,7 @@ function fetchPremium() {}
             "chartWindowKey", "chartWarmup", "unpackChartRows", "mergeKlineWindows", "fetchData",
             "readOlderKlinePage", "prependOlderKlinePage", "rebuildHistoryIndicators",
             "restoreHistoryWindow", "klineZoomWindow",
+            "historyRequest", "cancelHistoryLoading",
         )) + """
 const assert = require('node:assert/strict');
 const bar = (date, close) => ({date, open: close, high: close, low: close, close, volume: 100});

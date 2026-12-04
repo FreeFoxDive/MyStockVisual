@@ -447,7 +447,7 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(intra.count("interval: 29"), 2)
 
     def test_switch_period_renders_cached_intraday_while_update_is_pending(self):
-        functions = ("switchPeriod", "klineRenderKey", "sameKlineBars", "renderFetchedKline", "renderIntraday",
+        functions = ("switchPeriod", "cancelHistoryLoading", "klineRenderKey", "sameKlineBars", "renderFetchedKline", "renderIntraday",
                      "intradaySessionSlots", "intradayPad", "intradayAvgLabel",
                      "fetchIntraday", "unpackChartRows", "minuteViewSessionKey",
                      "beginMinuteViewRequest", "finishMinuteViewRequest")

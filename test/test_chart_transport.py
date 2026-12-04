@@ -736,6 +736,80 @@ class ChartTransportTest(unittest.TestCase):
                 self.assertEqual(len(result.get_json()["rows"]), 2)
             self.assertEqual(upstream.call_count, 3)
 
+    def test_minute_history_pages_through_retention_and_short_pages(self):
+        now = datetime(2026, 12, 3, 8)
+        sessions = pd.bdate_range("2025-11-24", "2026-12-02")
+        floor = pd.Timestamp("2025-12-02")
+        fmt = "%Y-%m-%d %H:%M"
+        for period in kline.MINUTE_PERIODS:
+            with self.subTest(period=period):
+                step = int(period[:-1])
+                days = sessions if step == 1 else sessions[-3:]
+                dates = pd.DatetimeIndex([day + pd.Timedelta(minutes=570 + offset)
+                                          for day in days for offset in range(step, 391, step)])
+                frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100), index=dates)
+                pages = []
+
+                def provider(symbol, target, count, adjust, end_time, *, minute_symbol):
+                    self.assertEqual((symbol, target, adjust, minute_symbol), ("AAPL", period, "forward", True))
+                    self.assertEqual(count, 5000)
+                    end = pd.Timestamp(end_time, unit="ms", tz="America/New_York").tz_localize(None)
+                    return frame.loc[:end].tail(4000)
+
+                def get(cursor, close=11):
+                    with self.app.test_request_context("/api/kline", query_string={
+                        "symbol": "AAPL", "period": period, "history": "remote", "format": "rows",
+                        "before": cursor, "limit": 9999, "anchor_close": close,
+                    }):
+                        return kline.kline()
+
+                with patch.object(kline.market_hours, "now", return_value=now), \
+                     patch.object(kline, "_history_cache", market.TTLCache()), \
+                     patch.object(kline, "fetch_af_history", side_effect=provider) as upstream:
+                    cursor = dates[-1].strftime(fmt)
+                    self.assertEqual(get(cursor, 99).status_code, 503)
+                    while True:
+                        response = get(cursor)
+                        self.assertEqual(response.status_code, 200, response.get_json())
+                        page = response.get_json()
+                        if page["rows"]:
+                            pages.append([row[0] for row in page["rows"]])
+                            cursor = pages[-1][0]
+                        if not page["has_more"]:
+                            self.assertEqual(page["history_end"], cursor)
+                            break
+                    self.assertGreater(upstream.call_count, 2)
+                expected = dates[(dates >= floor) & (dates < dates[-1])].strftime(fmt).tolist()
+                self.assertEqual([stamp for page in reversed(pages) for stamp in page], expected)
+                if step == 1:
+                    self.assertGreater(len(expected), 80000)
+
+    def test_minute_history_busy_is_retryable(self):
+        with patch.object(kline, "fetch_af_history", side_effect=market.kline_source.SourceBusy("test")), \
+             patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2, 17)), \
+             self.app.test_request_context("/api/kline?symbol=600002.SH&period=15m&format=rows"
+                                           "&history=1&before=2026-12-02+15:00&anchor_close=9"):
+            self.assertEqual(kline.kline().status_code, 429)
+
+    def test_minute_overview_fills_only_the_recent_window(self):
+        dates = pd.date_range("2026-12-02 09:35", periods=60, freq="5min")
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100), index=dates)
+        cursor = dates[45].strftime("%Y-%m-%d %H:%M")
+        with patch.object(kline, "fetch_kline_ex", return_value=(frame, "stock", "test")), \
+             patch.object(kline, "fetch_af_history") as upstream, patch.object(kline, "_attach_quote"), \
+             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2, 17)), \
+             self.app.test_request_context("/api/kline", query_string={
+                 "symbol": "600003.SH", "period": "5m", "history": "local", "format": "rows",
+                 "before": cursor, "limit": 1500, "anchor_close": 11,
+             }):
+            page = kline.kline().get_json()
+        upstream.assert_not_called()
+        self.assertTrue(page["history_extended"])
+        self.assertTrue(page["has_more"])
+        self.assertEqual(page["minute_recent_start"], dates[0].strftime("%Y-%m-%d %H:%M"))
+        self.assertEqual([row[0] for row in page["rows"]], dates[:45].strftime("%Y-%m-%d %H:%M").tolist())
+
     def test_local_history_cache_validates_each_anchor_close(self):
         frame = pd.DataFrame({"open": 8., "high": 11., "low": 7., "close": 9.,
                               "volume": 10000, "amount": 90000.},

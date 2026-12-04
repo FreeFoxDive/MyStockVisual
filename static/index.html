@@ -171,6 +171,7 @@ body {
   color: var(--text-secondary); font-size: 18px; line-height: 1; flex: 0 0 auto;
 }
 #toolbar .period-nav .period-scroll:disabled { opacity: .35; cursor: default; }
+#toolbar #btn-full-history { flex: none; margin-left: 4px; white-space: nowrap; }
 #toolbar .period-group {
   display: flex;
   align-items: center;
@@ -522,6 +523,23 @@ body {
   min-height: 0;
   position: relative;
 }
+#chart-history-loading:not([hidden]) {
+  position: absolute;
+  inset: 0;
+  z-index: 13;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  background: rgba(0, 0, 0, .14);
+}
+#chart-history-loading span {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--strong-text);
+  font-size: 13px;
+}
 
 /* ═══════════════ 左侧栏: 基本信息 + 五档盘口 (所有周期) ═══════════════ */
 #side-panel {
@@ -704,7 +722,7 @@ body {
     flex: 1 1 100%;
     order: 10;
   }
-  #toolbar .period-viewport { width: min(252px, calc(100vw - 68px)); }
+  #toolbar .period-viewport { width: min(252px, calc(100vw - 156px)); }
   #toolbar .period-group button { flex-shrink: 0; }
   /* 平板宽度先摘掉次要行情字段 (原本到 768px 才摘, 窄屏早已是 480px 再摘一批):
      信息行留出余量, 功能组就不会被挤在换行阈值上 */
@@ -1174,6 +1192,7 @@ body {
       </span>
       </span>
       <button type="button" class="period-scroll" id="period-scroll-right" aria-label="向右滚动周期" title="向右滚动周期">›</button>
+      <button type="button" id="btn-full-history" onclick="toggleFullKlineHistory()" title="加载当前周期全部可用历史">全历史</button>
     </span>
     <span class="separator"></span>
     <button id="btn-refresh" class="icon-btn" onclick="refresh()" title="手动刷新数据 (盘中自动刷新)" aria-label="刷新"><svg class="ico-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
@@ -1253,6 +1272,7 @@ body {
 <!-- ═══════════════ Chart ═══════════ -->
 <div id="chart-wrap">
   <div id="chart-container"></div>
+  <div id="chart-history-loading" role="status" aria-live="polite" hidden><span></span></div>
   <canvas id="draw-overlay" style="position:absolute;left:0;top:0;pointer-events:none;z-index:12"></canvas>
   <div id="side-panel">
     <div class="sp-sec" id="info-sec">
@@ -2754,7 +2774,8 @@ function renderFetchedKline(data) {
 }
 
 function unpackChartRows(data) {
-  if (!Array.isArray(data.fields) || !Array.isArray(data.rows)) return null;
+  if (!Array.isArray(data?.fields) || !Array.isArray(data.rows)) return null;
+  if (data.rows.some(row => !Array.isArray(row) || row.length !== data.fields.length)) return null;
   return data.rows.map(row => Object.fromEntries(data.fields.map((field, i) => [field, row[i]])));
 }
 
@@ -2782,7 +2803,19 @@ function mergeKlineWindows(previous, data, count) {
         && previous.klines[overlap].date === previous.history_anchor) {
       data.klines[0] = previous.klines[overlap];
     }
-    data.klines = previous.klines.slice(0, overlap).concat(data.klines);
+    let unchanged = 0;
+    if (data.minute_history && Array.isArray(previous.history_warmup)) {
+      // 保留已有长历史指标。从首根修订或新增的柱开始，用接缝之前的行情预热。
+      const keys = ['date', 'open', 'high', 'low', 'close', 'volume', 'amount'];
+      while (unchanged < data.klines.length) {
+        const prior = previous.klines[overlap + unchanged];
+        const next = data.klines[unchanged];
+        if (!prior || !keys.every(key => prior[key] === next[key])) break;
+        unchanged++;
+      }
+    }
+    const recalculateFrom = overlap + unchanged;
+    data.klines = previous.klines.slice(0, recalculateFrom).concat(data.klines.slice(unchanged));
     data.count = data.klines.length;
     data.warmup_closes = previous.warmup_closes;
     data.history_warmup = previous.history_warmup;
@@ -2792,7 +2825,8 @@ function mergeKlineWindows(previous, data, count) {
     data.history_extended = previous.history_extended;
     data.history_anchor = previous.history_anchor;
     data._historyEndShown = previous._historyEndShown;
-    return;
+    data._historyNeedsIndicators = previous._historyNeedsIndicators;
+    return data.minute_history ? recalculateFrom : undefined;
   }
   if (!data.has_more || previous?.request_count !== count || chartWindowKey(previous) !== chartWindowKey(data)) return;
   const first = data.klines[0]?.date;
@@ -2809,27 +2843,37 @@ function mergeKlineWindows(previous, data, count) {
 
 async function readOlderKlinePage(current, full, signal) {
   const anchor = current.klines[0];
+  const local = full === true;
   const query = new URLSearchParams({ symbol: current.symbol, period: current.period,
     count: current.request_count, adjust: current.meta.adjust, format: 'rows',
-    before: anchor.date, limit: full ? 1500 : 300, warmup: 249 });
+    before: anchor.date, limit: local ? 1500 : 300, warmup: 249 });
   if (current.history_cursor) {
-    query.set('history', full ? 'local' : current.history_remote ? 'remote' : '1');
+    query.set('history', local ? 'local' : current.history_remote ? 'remote' : '1');
     query.set('anchor_close', anchor.close);
+    if (full === 'all' && current.minute_history) {
+      query.set('history', 'full');
+      query.delete('limit');
+    }
   }
-  const response = await fetch('/api/kline?' + query, { signal });
-  if (!response.ok) throw new Error('history request failed');
-  return response.json();
+  return historyRequest('/api/kline?' + query, { signal });
 }
 
 function prependOlderKlinePage(current, data, full) {
-  if (chartWindowKey(data) !== chartWindowKey(current)) throw new Error('history view changed');
+  if (chartWindowKey(data) !== chartWindowKey(current)) throw new Error('补页行情与当前图表无法对齐');
   const older = unpackChartRows(data);
-  if (!older) throw new Error('invalid history rows');
+  if (!older || typeof data.has_more !== 'boolean') throw new Error('历史行情格式无效');
   const anchor = current.klines[0];
   let newer = current.klines;
+  if (older.some((bar, i) => typeof bar.date !== 'string' || !Number.isFinite(bar.close) || bar.date >= anchor.date
+      || (i && bar.date <= older[i - 1].date))
+      || (!older.length && data.has_more && !(full && data.history_remote))) {
+    throw new Error('历史行情游标未前进');
+  }
   if (current.history_cursor) {
-    if (older.some((bar, i) => bar.date >= anchor.date || (i && bar.date <= older[i - 1].date))
-        || (!older.length && !data.history_end && !full)) throw new Error('history cursor did not advance');
+    if (!data.has_more && data.history_end !== (older[0]?.date || anchor.date)) throw new Error('历史行情结束日期无效');
+    if (data.anchor_row && (data.anchor_row[0] !== anchor.date || data.anchor_row.length !== data.fields.length)) {
+      throw new Error('补页行情与当前图表无法对齐');
+    }
     if (data.anchor_row?.[0] === anchor.date) {
       const replacement = unpackChartRows({ fields: data.fields, rows: [data.anchor_row] })[0];
       newer = [replacement, ...newer.slice(1)];
@@ -2838,6 +2882,7 @@ function prependOlderKlinePage(current, data, full) {
     current.history_remote = data.history_remote;
     current.history_extended ||= data.history_extended;
     current.history_end = data.history_end;
+    if (data.minute_recent_start) current.minute_recent_start = data.minute_recent_start;
   }
   current.klines = older.concat(newer);
   if (older.length || Array.isArray(data.history_warmup)) {
@@ -2848,29 +2893,137 @@ function prependOlderKlinePage(current, data, full) {
   current.has_more = data.has_more;
 }
 
-async function rebuildHistoryIndicators(data, signal) {
+async function rebuildHistoryIndicators(data, signal, startIndex = 0) {
   if (!Array.isArray(data.history_warmup)) return;
   const inputFields = ['open', 'high', 'low', 'close', 'volume'];
-  const inputs = data.klines.map(bar => inputFields.map(field => bar[field]));
-  const response = await fetch('/api/kline', {
-    method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ period: data.period, warmup: data.history_warmup.length,
-      rows: data.history_warmup.concat(inputs) }),
-  });
-  if (!response.ok) throw new Error('history indicator request failed');
-  const corrected = unpackChartRows(await response.json());
-  if (corrected?.length !== data.klines.length) throw new Error('invalid history indicators');
-  data.klines = data.klines.map((bar, i) => inputFields.every((field, j) => bar[field] === inputs[i][j])
-    ? { ...bar, ...corrected[i] } : { ...bar });
+  const corrected = [];
+  const chunkSize = 7000, warmupSize = 249; // 五列数值与预热合计不得超过 1 MB 请求体上限。
+  const inputStart = Math.max(0, startIndex - warmupSize);
+  const inputs = data.klines.slice(inputStart).map(bar => inputFields.map(field => bar[field]));
+  for (let start = startIndex; start < data.klines.length; start += chunkSize) {
+    const offset = start - inputStart;
+    const earlier = inputs.slice(Math.max(0, offset - warmupSize), offset);
+    const seed = earlier.length === warmupSize ? earlier : data.history_warmup.concat(earlier).slice(-warmupSize);
+    const rows = inputs.slice(offset, offset + chunkSize);
+    const overlap = start ? 1 : 0;
+    const page = await historyRequest('/api/kline', {
+      method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ period: data.period, warmup: seed.length - overlap, rows: seed.concat(rows) }),
+    });
+    const bars = unpackChartRows(page);
+    if (bars?.length !== rows.length + overlap) throw new Error('历史指标格式无效');
+    if (overlap) {
+      const seam = bars.shift();
+      const prior = corrected.length ? corrected.at(-1) : data.klines[start - 1];
+      shiftSegmentObv(bars, prior.obv, seam.obv);
+    }
+    corrected.push(...bars);
+  }
+  const updated = data.klines.slice(startIndex).map((bar, i) =>
+    inputFields.every((field, j) => bar[field] === inputs[startIndex - inputStart + i][j])
+      ? { ...bar, ...corrected[i] } : { ...bar });
+  data.klines = data.klines.slice(0, startIndex).concat(updated);
 }
 
 async function restoreHistoryWindow(data, earliest, signal, isCurrent) {
   while (data.klines[0].date > earliest && data.has_more) {
-    const page = await readOlderKlinePage(data, false, signal);
+    const page = await readOlderKlinePage(data, data.minute_history ? 'all' : false, signal);
     if (!isCurrent()) return;
     prependOlderKlinePage(data, page, false);
   }
-  if (data.klines[0].date > earliest) throw new Error('history window no longer covered');
+  const oldest = data.klines[0].date;
+  // 分钟历史随交易日滚动。确认新边界后，允许刷新到最新行情。
+  if (data.minute_history && data.has_more === false && data.history_end === oldest) return;
+  if (oldest > earliest) throw new Error('history window no longer covered');
+}
+
+async function historyRequest(url, options) {
+  const controller = new AbortController();
+  const parent = options.signal;
+  const abort = () => controller.abort();
+  if (parent?.aborted) abort();
+  parent?.addEventListener('abort', abort, { once: true });
+  let timedOut = false;
+  const timeout = setTimeout(() => { timedOut = true; abort(); }, 30000);
+  try {
+    controller.signal.throwIfAborted();
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    if (response.ok) {
+      const body = await response.json();
+      controller.signal.throwIfAborted();
+      return body;
+    }
+    const body = await response.json?.().catch(() => null);
+    if (controller.signal.aborted) throw controller.signal.reason;
+    const error = new Error(body?.error || `历史行情请求失败（HTTP ${response.status}）`);
+    error.status = response.status;
+    const retryAfter = response.headers?.get('Retry-After');
+    if (retryAfter) error.retryAfter = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
+    throw error;
+  } catch (error) {
+    if (timedOut) throw new Error('历史行情加载超时');
+    if (error.name === 'SyntaxError') throw new Error('历史行情响应格式无效');
+    if (error instanceof TypeError) throw new Error('历史行情连接失败');
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    parent?.removeEventListener('abort', abort);
+  }
+}
+
+function historyViewIsCurrent(data) {
+  return !!data?.klines.length && STATE.klineData === data && data.symbol === STATE.symbol
+    && data.period === STATE.period && STATE.adjust === data.meta.adjust;
+}
+
+function syncHistoryLoading() {
+  const task = STATE._historyPending;
+  const visible = task?.visible && historyViewIsCurrent(task.data);
+  const overlay = document.getElementById('chart-history-loading');
+  if (overlay?.firstElementChild) {
+    if (visible) overlay.firstElementChild.textContent = task.message || '正在加载历史 K 线…';
+    overlay.hidden = !visible;
+  }
+  const button = document.getElementById('btn-full-history');
+  if (button) {
+    button.hidden = STATE.period === 'intraday';
+    button.textContent = visible && task.all ? '取消加载' : '全历史';
+    button.title = visible && task.all ? '取消加载，保留已取得的历史'
+      : STATE.klineData?.minute_history ? '加载近 365 天内全部可用 K 线' : '加载当前周期全部可用历史';
+  }
+}
+
+function cancelHistoryLoading() {
+  const task = STATE._historyPending;
+  if (task) {
+    STATE._historyPending = null;
+    task.controller.abort();
+    syncHistoryLoading();
+  }
+}
+
+async function runHistoryTask(data, options, run) {
+  let finish;
+  const task = { ...options, data, done: new Promise(resolve => { finish = resolve; }),
+    controller: new AbortController() };
+  const signal = task.controller.signal;
+  const current = () => STATE._historyPending === task && historyViewIsCurrent(data);
+  STATE._historyPending = task;
+  syncHistoryLoading();
+  try {
+    return await run(task, signal, current);
+  } catch (error) {
+    if (current() && !signal.aborted) {
+      options.onError(error);
+    }
+  } finally {
+    if (STATE._historyPending === task) {
+      STATE._historyPending = null;
+      syncHistoryLoading();
+    }
+    finish();
+  }
+  return false;
 }
 
 function markFirstChart() {
@@ -2892,85 +3045,79 @@ function nextSegmentAfterCheck(period, requestedAt) {
 
 async function loadSegmentKlinePage(side) {
   const current = STATE.klineData;
-  const controller = STATE._klineAbort;
-  const stillCurrent = () => STATE.klineData === current && current.symbol === STATE.symbol
-    && current.period === STATE.period && STATE.adjust === current.meta.adjust && STATE._klineAbort === controller;
   const before = side === 'before';
   if (!(before ? current?.segment_more?.before : canLoadSegmentAfter(current))
-      || !stillCurrent() || current._segmentRetryAt?.[side] > Date.now()) return;
+      || !historyViewIsCurrent(current) || current._segmentRetryAt?.[side] > Date.now()) return;
   const pending = STATE._historyPending;
   if (pending?.data === current) {
-    if (pending.side !== side) {
+    if (!pending.all && pending.side !== side) {
       await pending.done;
-      if (stillCurrent()) await loadSegmentKlinePage(side);
+      if (historyViewIsCurrent(current)) await loadSegmentKlinePage(side);
     }
     return;
   }
-  let finish;
-  const task = { data: current, side, done: new Promise(resolve => { finish = resolve; }) };
-  STATE._historyPending = task;
-  const anchor = before ? current.klines[0] : current.klines.at(-1);
-  const aggregate = current.period === '1w' || current.period === '1M';
-  const previous = !before && aggregate ? current.klines.at(-2) : null;
-  try {
-    const requestedAt = Date.now();
-    const query = new URLSearchParams({ symbol: current.symbol, period: current.period, adjust: current.meta.adjust,
-      [before ? 'segment_before' : 'segment_after']: anchor.date, anchor_close: anchor.close });
-    if (previous) {
-      query.set('anchor_prev_date', previous.date);
-      query.set('anchor_prev_close', previous.close);
-    }
-    const response = await fetch('/api/kline?' + query, { signal: controller?.signal });
-    const page = await response.json();
-    if (!stillCurrent()) return;
-    if (!response.ok) throw new Error(page?.error || '历史行情暂时无法加载');
-    const bars = unpackChartRows(page);
-    const replacement = page.anchor_row && unpackChartRows({ fields: page.fields, rows: [page.anchor_row] })?.[0];
-    const seam = replacement || anchor;
-    if (chartWindowKey(page) !== chartWindowKey(current) || typeof page.has_more !== 'boolean'
-        || !bars || (!replacement && !bars.length && page.has_more)
-        || (page.anchor_row && (!replacement || before || !aggregate
-          || typeof replacement.date !== 'string' || replacement.date <= anchor.date
-          || Drawings.periodBucket(replacement.date, current.period) !== Drawings.periodBucket(anchor.date, current.period)))
-        || bars.some((bar, i) => typeof bar.date !== 'string' || (before ? bar.date >= seam.date : bar.date <= seam.date)
-          || (i && bar.date <= bars[i - 1].date))) throw new Error('补页行情与当前图表无法对齐');
-    current.segment_more[side] = page.has_more;
-    if (!before && !page.has_more) current._segmentAfterCheckAt = nextSegmentAfterCheck(current.period, requestedAt);
-    if (!replacement && !bars.length) {
+  await runHistoryTask(current, { side, visible: true, onError: error => {
+    (current._segmentRetryAt ||= {})[side] = Date.now() + 1500;
+    showToast(error.message, { type: 'err', actionLabel: '重试', onAction: () => {
+      if (!historyViewIsCurrent(current)) return;
+      current._segmentRetryAt[side] = 0;
+      loadSegmentKlinePage(side);
+    } });
+  } }, async (_, signal, isCurrent) => {
+    const added = await extendSegmentHistory(current, side, signal, isCurrent);
+    if (!isCurrent()) return;
+    if (!added) {
       if (!before) updateChart(false);
       showToast(!before ? '已到最新行情' : MINUTE_PERIODS.includes(current.period) ? '已到可用分钟历史的最早行情' : '已到最早行情');
       return;
     }
-    if (replacement) {
-      shiftSegmentObv([replacement, ...bars], previous?.obv, page.previous_obv);
-      current.klines = [...current.klines.slice(0, -1), replacement, ...bars];
-      for (const endpoint of ['first', 'last']) {
-        if (current.segment_window[endpoint] === anchor.date) current.segment_window[endpoint] = replacement.date;
-      }
-    } else {
-      shiftSegmentObv(bars, anchor.obv, page.anchor_obv);
-      current.klines = before ? bars.concat(current.klines) : current.klines.concat(bars);
-    }
-    if (before) {
-      current.warmup_closes = page.warmup_closes || [];
-      rebaseDrawingDraft(bars.length);
-    }
-    current.count = current.klines.length;
+    if (before) rebaseDrawingDraft(added);
     renderFetchedKline(current);
     fetchPremium(current.symbol, current.period, current.count, STATE._fetchTs, true);
-  } catch (error) {
-    if (stillCurrent() && error.name !== 'AbortError') {
-      (current._segmentRetryAt ||= {})[side] = Date.now() + 1500;
-      showToast(error.message, { type: 'err', actionLabel: '重试', onAction: () => {
-        if (!stillCurrent()) return;
-        current._segmentRetryAt[side] = 0;
-        loadSegmentKlinePage(side);
-      } });
-    }
-  } finally {
-    if (STATE._historyPending === task) STATE._historyPending = null;
-    finish();
+  });
+}
+
+async function extendSegmentHistory(current, side, signal, isCurrent, all = false) {
+  const before = side === 'before';
+  const anchor = before ? current.klines[0] : current.klines.at(-1);
+  const aggregate = current.period === '1w' || current.period === '1M';
+  const previous = !before && aggregate ? current.klines.at(-2) : null;
+  const requestedAt = Date.now();
+  const query = new URLSearchParams({ symbol: current.symbol, period: current.period, adjust: current.meta.adjust,
+    [before ? 'segment_before' : 'segment_after']: anchor.date, anchor_close: anchor.close });
+  if (all) query.set('history', 'full');
+  if (previous) {
+    query.set('anchor_prev_date', previous.date);
+    query.set('anchor_prev_close', previous.close);
   }
+  const page = await historyRequest('/api/kline?' + query, { signal });
+  if (!isCurrent() || signal.aborted) return 0;
+  const bars = unpackChartRows(page);
+  const replacement = page.anchor_row && unpackChartRows({ fields: page.fields, rows: [page.anchor_row] })?.[0];
+  const seam = replacement || anchor;
+  if (chartWindowKey(page) !== chartWindowKey(current) || typeof page.has_more !== 'boolean'
+      || !bars || (!replacement && !bars.length && page.has_more)
+      || (page.anchor_row && (!replacement || before || !aggregate
+        || typeof replacement.date !== 'string' || replacement.date <= anchor.date
+        || Drawings.periodBucket(replacement.date, current.period) !== Drawings.periodBucket(anchor.date, current.period)))
+      || bars.some((bar, i) => typeof bar.date !== 'string' || (before ? bar.date >= seam.date : bar.date <= seam.date)
+        || (i && bar.date <= bars[i - 1].date))) throw new Error('补页行情与当前图表无法对齐');
+  current.segment_more[side] = page.has_more;
+  if (!before && !page.has_more) current._segmentAfterCheckAt = nextSegmentAfterCheck(current.period, requestedAt);
+  if (!replacement && !bars.length) return 0;
+  if (replacement) {
+    shiftSegmentObv([replacement, ...bars], previous?.obv, page.previous_obv);
+    current.klines = [...current.klines.slice(0, -1), replacement, ...bars];
+    for (const endpoint of ['first', 'last']) {
+      if (current.segment_window[endpoint] === anchor.date) current.segment_window[endpoint] = replacement.date;
+    }
+  } else {
+    shiftSegmentObv(bars, anchor.obv, page.anchor_obv);
+    current.klines = before ? bars.concat(current.klines) : current.klines.concat(bars);
+  }
+  if (before) current.warmup_closes = page.warmup_closes || [];
+  current.count = current.klines.length;
+  return bars.length || 1;
 }
 
 function shiftSegmentObv(bars, oldObv, newObv) {
@@ -2984,7 +3131,7 @@ function shiftSegmentObv(bars, oldObv, newObv) {
 
 async function loadOlderKlines(full = false, overviewRevision = null) {
   const current = STATE.klineData;
-  if (!current?.klines.length || current.symbol !== STATE.symbol || current.period !== STATE.period) return;
+  if (!historyViewIsCurrent(current)) return;
   if (current.segment_window) {
     if (!full) await loadSegmentKlinePage('before');
     return;
@@ -2996,64 +3143,196 @@ async function loadOlderKlines(full = false, overviewRevision = null) {
     }
     return;
   }
-  if (full && current.history_cursor && current.history_remote) return;
-  if (current._historyRetryAt > Date.now()) return;
+  if (full && current.history_cursor && current.history_remote) {
+    if (!current.minute_history) return;
+    const recentCovered = current.minute_recent_start ? current.klines[0].date <= current.minute_recent_start
+      : current.klines.length >= current.request_count;
+    if (recentCovered) return;
+  }
+  if (current._historyRetryAt > Date.now()) return false;
   const pending = STATE._historyPending;
   if (pending?.data === current) {
+    if (pending.all) return false;
+    if (!full || overviewRevision !== null) {
+      pending.visible = true;
+      syncHistoryLoading();
+    }
     await pending.done;
     if (full && !pending.full && STATE.klineData === current
         && (overviewRevision === null || STATE._klineZoomRevision === overviewRevision)) {
-      await loadOlderKlines(true, overviewRevision);
+      return loadOlderKlines(true, overviewRevision);
     }
     return;
   }
-  let finish;
-  const task = { data: current, full, done: new Promise(resolve => { finish = resolve; }) };
-  STATE._historyPending = task;
-  const controller = STATE._klineAbort;
-  const stillCurrent = () => STATE.klineData === current && current.symbol === STATE.symbol
-    && current.period === STATE.period && STATE.adjust === current.meta.adjust && STATE._klineAbort === controller;
-  try {
-    const data = await readOlderKlinePage(current, full, controller?.signal);
+  return runHistoryTask(current, { full, visible: !full || overviewRevision !== null, onError: error => {
+    current._historyRetryAt = Date.now() + 1500;
+    showToast(error.message, { type: 'err', actionLabel: '重试', onAction: () => {
+      if (!historyViewIsCurrent(current)) return;
+      current._historyRetryAt = 0;
+      loadOlderKlines(full, overviewRevision);
+    } });
+  } }, async (_, signal, stillCurrent) => {
+    const data = await readOlderKlinePage(current, full, signal);
     if (!stillCurrent()) return;
     const sourceLength = current.klines.length;
     const candidate = { ...current };
     prependOlderKlinePage(candidate, data, full);
     if (candidate.klines.length !== sourceLength || data.anchor_row) {
-      await rebuildHistoryIndicators(candidate, controller?.signal);
+      await rebuildHistoryIndicators(candidate, signal);
     }
     if (!stillCurrent()) return;
-    // 计算期间到达的实时末根保留，后台整段刷新则由 stillCurrent 拦下旧页。
-    candidate.klines.push(...current.klines.slice(sourceLength));
-    if (Array.isArray(candidate.history_warmup)) {
-      for (let i = Math.max(1, candidate.klines.length - 1 - (current.klines.length - sourceLength));
-        i < candidate.klines.length; i++) updateHistoryObv(candidate.klines, i);
-    }
-    current.klines = candidate.klines;
-    current.warmup_closes = candidate.warmup_closes;
-    current.history_warmup = candidate.history_warmup;
-    current.count = candidate.klines.length;
-    current.has_more = candidate.has_more;
-    current.history_remote = candidate.history_remote;
-    current.history_extended = candidate.history_extended;
-    current.history_anchor = candidate.history_anchor;
-    current.history_end = candidate.history_end;
+    commitOlderHistory(current, candidate, sourceLength);
     if (current.history_end && !current._historyEndShown) {
       current._historyEndShown = true;
       showToast('已到最早行情 · ' + current.history_end);
     }
     renderFetchedKline(current);
     fetchPremium(current.symbol, current.period, current.request_count, STATE._fetchTs, true);
-  } catch (error) {
-    if (current.history_cursor && stillCurrent() && error.name !== 'AbortError') {
-      current._historyRetryAt = Date.now() + 1500;
-      showToast('历史行情暂时无法加载，请稍后继续向左拖动', { type: 'err' });
+    return true;
+  });
+}
+
+function commitOlderHistory(current, candidate, sourceLength) {
+  const added = candidate.klines.length - sourceLength;
+  const appended = current.klines.slice(sourceLength);
+  const tail = candidate.klines[added + sourceLength - 1];
+  const liveTail = current.klines[sourceLength - 1];
+  // 指标计算期间的实时更新可能在原数组里追加或修正末根。
+  if (tail && liveTail && !['date', 'open', 'high', 'low', 'close', 'volume'].every(key => tail[key] === liveTail[key])
+      && sourceLength > 1) candidate.klines[added + sourceLength - 1] = liveTail;
+  candidate.klines.push(...appended);
+  if (Array.isArray(candidate.history_warmup)) {
+    for (let i = Math.max(1, candidate.klines.length - 1 - appended.length); i < candidate.klines.length; i++) {
+      updateHistoryObv(candidate.klines, i);
     }
   }
-  finally {
-    if (STATE._historyPending === task) STATE._historyPending = null;
-    finish();
+  for (const field of ['klines', 'warmup_closes', 'history_warmup', 'has_more', 'history_remote',
+    'history_extended', 'history_anchor', 'history_end', 'minute_recent_start', '_historyNeedsIndicators']) {
+    current[field] = candidate[field];
   }
+  current.count = current.klines.length;
+  if (added) rebaseDrawingDraft(added);
+}
+
+async function historyPageWithQuotaRetry(task, signal, read) {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    try {
+      return await read();
+    } catch (error) {
+      if (error.status !== 429 || attempt >= 2) throw error;
+      const delay = Number.isFinite(error.retryAfter) ? Math.max(0, error.retryAfter) : 60000;
+      const progress = task.message;
+      task.message = '行情额度暂忙 · ' + Math.ceil(delay / 1000) + ' 秒后续载';
+      syncHistoryLoading();
+      await new Promise((resolve, reject) => {
+        function cancel() {
+          clearTimeout(timer);
+          reject(signal.reason);
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', cancel);
+          resolve();
+        }, delay);
+        signal.addEventListener('abort', cancel, { once: true });
+        if (signal.aborted) cancel();
+      });
+      task.message = progress;
+      syncHistoryLoading();
+    }
+  }
+}
+
+async function toggleFullKlineHistory() {
+  const current = STATE.klineData;
+  if (!historyViewIsCurrent(current) || STATE._foregroundLoading || !STATE.chart) return;
+  const pending = STATE._historyPending;
+  if (pending?.data === current) {
+    if (pending.all) {
+      pending.controller.abort();
+      return;
+    }
+    await pending.done;
+    if (!historyViewIsCurrent(current) || STATE._historyPending) return;
+  }
+  const revision = STATE._klineZoomRevision;
+  const showFullRange = () => {
+    STATE.chart.dispatchAction({ type: 'dataZoom', start: 0, end: 100 }, { silent: true });
+    scheduleChartZoomSync(false);
+  };
+  const segment = current.segment_window;
+  const complete = segment ? !current.segment_more.before && !canLoadSegmentAfter(current)
+    : !current.has_more && !current._historyNeedsIndicators;
+  if (complete) {
+    showFullRange();
+    return;
+  }
+  await runHistoryTask(current, { all: true, visible: true, onError: error => {
+    showToast(error.message, { type: 'err', actionLabel: '重试', onAction: () => {
+      if (historyViewIsCurrent(current)) toggleFullKlineHistory();
+    } });
+  } }, async (task, signal, isCurrent) => {
+    const sourceLength = current.klines.length;
+    const candidate = { ...current, klines: current.klines.slice() };
+    let prepended = 0;
+    const showProgress = () => {
+      task.message = '正在加载历史 K 线… · ' + candidate.klines.length.toLocaleString()
+        + ' 根 · 最早 ' + candidate.klines[0].date;
+      syncHistoryLoading();
+    };
+    try {
+      showProgress();
+      if (segment) {
+        candidate.segment_window = { ...segment };
+        candidate.segment_more = { ...current.segment_more };
+        for (const side of ['before', 'after']) {
+          const shouldLoad = side === 'before' ? candidate.segment_more.before : canLoadSegmentAfter(candidate);
+          if (!shouldLoad) continue;
+          do {
+            const added = await historyPageWithQuotaRetry(task, signal,
+              () => extendSegmentHistory(candidate, side, signal, isCurrent, true));
+            if (!isCurrent()) return;
+            signal.throwIfAborted();
+            if (side === 'before') prepended += added;
+            showProgress();
+          } while (candidate.segment_more[side]);
+        }
+      } else {
+        while (candidate.has_more) {
+          const page = await historyPageWithQuotaRetry(task, signal,
+            () => readOlderKlinePage(candidate, 'all', signal));
+          if (!isCurrent()) return;
+          signal.throwIfAborted();
+          prependOlderKlinePage(candidate, page, false);
+          candidate._historyNeedsIndicators ||= !!page.rows.length || !!page.anchor_row;
+          showProgress();
+        }
+        if (candidate._historyNeedsIndicators) {
+          await rebuildHistoryIndicators(candidate, signal);
+          candidate._historyNeedsIndicators = false;
+        }
+      }
+    } finally {
+      if (isCurrent()) {
+        if (segment) {
+          for (const field of ['klines', 'count', 'warmup_closes', 'segment_window',
+            'segment_more', '_segmentAfterCheckAt']) current[field] = candidate[field];
+          if (prepended) rebaseDrawingDraft(prepended);
+        } else {
+          if (candidate._historyNeedsIndicators && Array.isArray(candidate.history_warmup)) {
+            // 已校验的页立即可用，续载后再统一重算其余指标。
+            for (let i = 1; i < candidate.klines.length; i++) updateHistoryObv(candidate.klines, i);
+          }
+          commitOlderHistory(current, candidate, sourceLength);
+        }
+        renderFetchedKline(current);
+        fetchPremium(current.symbol, current.period, segment ? current.count : current.request_count, STATE._fetchTs, true);
+      }
+    }
+    if (isCurrent() && !signal.aborted && STATE._klineZoomRevision === revision) {
+      showFullRange();
+    }
+  });
 }
 
 // ── 慢派生字段: ETF 溢价 (/api/kline/deferred) ──
@@ -3232,7 +3511,8 @@ async function fetchKlineWithRetry(url, signal, fetchTs, attempts = 3) {
 
 async function fetchData(opts) {
   const silent = !!(opts && opts.silent);
-  if (silent && STATE._foregroundLoading) return;
+  if (silent && (STATE._foregroundLoading || STATE._historyPending)) return;
+  if (!silent) cancelHistoryLoading();
   if (silent && STATE.klineData?.segment_window && STATE.klineData.symbol === STATE.symbol
       && STATE.klineData.period === STATE.period) return;
   const retainPanels = !!(opts && opts.retainPanels);
@@ -3255,7 +3535,7 @@ async function fetchData(opts) {
     STATE.chips = null;
     STATE._chipsPending = null;
   }
-  const cacheKey = `vk_${symbol}_${period}_${STATE.adjust}`;
+  const cacheKey = `vk_${symbol}_${period}_${STATE.adjust}${MINUTE_PERIODS.includes(period) ? '_history' : ''}`;
   // SSE 快照流由 loadCurrent()/ensureQuoteStream() 统一管理, 此处不再随 fetchData 重启
 
   // ── 浏览器缓存: 命中→立即渲染, 后台刷新 ──
@@ -3291,8 +3571,7 @@ async function fetchData(opts) {
 
   const adjParam = MINUTE_PERIODS.includes(period) ? '' : `&adjust=${STATE.adjust}`;
   const gapParam = gapsEnabledForPeriod() ? '&gaps=1' : '';
-  const historyParam = MINUTE_PERIODS.includes(period) ? '' : '&history=1';
-  const url = `/api/kline?symbol=${encodeURIComponent(symbol)}&period=${period}&count=${count}${adjParam}&format=rows&limit=300&warmup=249${gapParam}${historyParam}`;
+  const url = `/api/kline?symbol=${encodeURIComponent(symbol)}&period=${period}&count=${count}${adjParam}&format=rows&limit=300&warmup=249${gapParam}&history=1`;
   const sameView = STATE.klineData && STATE.klineData.period === period && STATE.klineData.symbol === symbol;
   // 换股/切周期取消浏览器在途请求，减少废弃响应的接收与解析。
   // 不会自动终止 Flask 执行；后端另有实际工作数上限。
@@ -3321,16 +3600,23 @@ async function fetchData(opts) {
     const previousBars = previous?.klines;
     const earliest = previousBars?.[0]?.date;
     const refreshIsCurrent = () => STATE._fetchTs === fetchTs && STATE.period === period
-      && STATE.symbol === symbol && STATE.klineData === previous && previous?.klines === previousBars;
+      && STATE.symbol === symbol && STATE.klineData === previous && previous?.klines === previousBars
+      && !STATE._historyPending;
     try {
       if (data.meta?.adjust_fallback && previous?.history_warmup && previous.symbol === symbol
           && previous.period === period && previous.meta.adjust === STATE.adjust) {
         throw new Error('history adjustment changed');
       }
-      const needsReload = mergeKlineWindows(previous, data, count) === false;
+      const mergeResult = mergeKlineWindows(previous, data, count);
+      const needsReload = mergeResult === false;
       if (needsReload) await restoreHistoryWindow(data, earliest, STATE._klineAbort?.signal, refreshIsCurrent);
       if (!refreshIsCurrent()) return;
-      if (Array.isArray(data.history_warmup)) await rebuildHistoryIndicators(data, STATE._klineAbort?.signal);
+      const indicatorStart = (!data.minute_history || needsReload || data._historyNeedsIndicators)
+        ? 0 : (mergeResult ?? data.klines.length);
+      if (Array.isArray(data.history_warmup) && indicatorStart < data.klines.length) {
+        await rebuildHistoryIndicators(data, STATE._klineAbort?.signal, indicatorStart);
+        data._historyNeedsIndicators = false;
+      }
       if (!refreshIsCurrent()) return;
     } catch (error) {
       if (error.name !== 'AbortError' && refreshIsCurrent()) {
@@ -3357,7 +3643,7 @@ async function fetchData(opts) {
       try {
         const entry = JSON.stringify({ ts: Date.now(), data: {
           ...recent, klines: recent.klines.slice(-300), has_more: recent.has_more || recent.klines.length > 300,
-          history_remote: recent.klines.length <= 300 && recent.history_remote,
+          history_remote: recent.minute_history || (recent.klines.length <= 300 && recent.history_remote),
           history_end: recent.klines.length <= 300 ? recent.history_end : undefined,
           warmup_closes: chartWarmup(recent, Math.max(0, recent.klines.length - 300)),
         } });
@@ -6580,8 +6866,8 @@ function initChart() {
     const data = STATE.klineData;
     if (!data || data.period !== STATE.period || data.symbol !== STATE.symbol) return;
     const revision = STATE._klineZoomRevision;
-    loadOlderKlines(true, revision).then(() => {
-      if (STATE._klineZoomRevision !== revision || STATE.klineData !== data
+    loadOlderKlines(true, revision).then(result => {
+      if (result === false || STATE._klineZoomRevision !== revision || STATE.klineData !== data
           || STATE.period !== data.period || STATE.symbol !== data.symbol) return;
       try { STATE.chart.dispatchAction({ type: 'dataZoom', start: 0, end: 100 }); } catch (e) { /* ignore */ }
     });
@@ -7610,6 +7896,7 @@ function updateChart(reTheme) {
 /** 同步周期相关的按钮/标签/侧栏显隐 (不触发数据请求) */
 function applyPeriodUI(period) {
   STATE.period = period;
+  syncHistoryLoading();
   ensurePeriodVisible(period);
   ALL_PERIODS.forEach(p => {
     const btn = document.getElementById('btn-' + p);
@@ -7666,6 +7953,7 @@ function switchPeriod(period, drill = null) {
     if (period !== 'intraday') resetKlineZoom();
     return;
   }
+  cancelHistoryLoading();
   // 换周期前收掉画线数值编辑并立刻落库 (画线按 代码+周期 分库, 换完再存会记到新周期名下)
   closePriceInput(false);
   flushPendingSave();
@@ -7748,6 +8036,7 @@ function switchSymbol(symbol) {
   if (!symbol) return false;
   document.getElementById('symbol-input').value = symbol;
   if (symbol === STATE.symbol) return false;
+  cancelHistoryLoading();
   // 换股前收掉画线数值编辑并立刻落库: 保存按当时的 STATE.symbol 归属,
   // 换完再存会把上一只的画线写到新标的名下 (flushPendingSave 见画线同步一节)。
   closePriceInput(false);

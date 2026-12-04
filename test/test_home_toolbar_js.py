@@ -1241,7 +1241,7 @@ function isPhoneUi() { return false; }
 function applySidePanels() {}
 function applyIndSheet() {}
 """ + "\n".join(_extract_fn(self.src, fn) for fn in (
-            "isChipPeriod", "isElderPeriod", "applyPeriodUI", "getIndicatorPanels")) + """
+            "isChipPeriod", "isElderPeriod", "applyPeriodUI", "getIndicatorPanels", "syncHistoryLoading")) + """
 const out = [];
 for (const rsi of [false, true]) {
   for (const kdj of [false, true]) {

@@ -335,7 +335,7 @@ def _history_warmup(bars, limit, warmup):
 def kline_history_indicators():
     """用已拼接的 OHLCV 重算整段指标，不取行情或写入数据。"""
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or data.get("period") not in HISTORY_PERIODS:
+    if not isinstance(data, dict) or data.get("period") not in (*HISTORY_PERIODS, *MINUTE_PERIODS):
         return _error("无效的历史周期")
     rows, warmup = data.get("rows"), data.get("warmup")
     if (not isinstance(rows, list) or not 1 <= len(rows) <= 20_000
@@ -411,8 +411,11 @@ def _history_response(symbol, period, adjust, cursor, anchor_close, limit, warmu
 
     if leader:
         try:
-            payload = _fetch_history_page(*key)
-            _history_cache.set(key, payload)
+            fetch_page = _fetch_minute_history_page if period in MINUTE_PERIODS else _fetch_history_page
+            payload = fetch_page(*key)
+            # 整段分钟历史可以连续取到数十个大页，沿用在途合并，缓存只留小页。
+            if len(payload["rows"]) <= SEGMENT_PAGE_SIZE:
+                _history_cache.set(key, payload)
             pending.set_result(payload)
         except Exception as exc:
             pending.set_exception(exc)
@@ -422,7 +425,9 @@ def _history_response(symbol, period, adjust, cursor, anchor_close, limit, warmu
                 del _history_pending[key]
     try:
         return _json(pending.result(timeout=10), compact=True)
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, kline_source.SourceBusy) or getattr(exc, "status_code", None) == 429:
+            return _error("AlphaFeed 行情额度暂忙，请稍后重试", 429)
         return _error("历史行情暂时无法加载，请重试", 503)
 
 
@@ -558,6 +563,36 @@ def _segment_clock(symbol, period):
     return now, retention
 
 
+def _fetch_minute_history_page(symbol, period, adjust, cursor, anchor_close, limit, warmup):
+    now, retention = _segment_clock(symbol, period)
+    payload = {"symbol": symbol, "period": period, "meta": {"adjust": adjust, "source": "alphafeed"},
+               "history_cursor": True, "history_remote": True, "history_extended": True,
+               "minute_history": True, "fields": ["date", *(name for name, _ in _BAR_FIELDS)],
+               "rows": [], "has_more": False}
+    if cursor <= retention:
+        return {**payload, "history_end": _bar_date(cursor, period)}
+    count = limit + max(SEGMENT_WARMUP_BARS, warmup) + 1
+    end_ms = int(cursor.replace(tzinfo=now.tzinfo).timestamp() * 1000)
+    frame = fetch_af_history(symbol, period, count, adjust, end_ms, minute_symbol=True)
+    if frame is None or frame.empty:
+        raise ValueError("分钟历史缺少接缝行情")
+    frame = frame.loc[retention:cursor]
+    if cursor not in frame.index or not _history_close_matches(frame.at[cursor, "close"], anchor_close):
+        raise ValueError("分钟历史与当前图表无法对齐")
+    if len(frame) == 1:
+        return {**payload, "history_end": _bar_date(cursor, period)}
+    bars, _ = compute_all_indicators(frame.iloc[:-1], period, serialize=False)
+    older = bars.tail(limit)
+    more = older.index[0] > retention
+    payload.update(rows=serialize_bars(older, period, packed=True), has_more=more,
+                   history_warmup=_history_warmup(bars, limit, warmup),
+                   warmup_closes=[_short_chart_price(_safe_float(close))
+                                  for close in bars["close"].iloc[:-limit].tail(warmup)])
+    if not more:
+        payload["history_end"] = _bar_date(older.index[0], period)
+    return payload
+
+
 def _segment_page_anchor(frame, period, cursor, before):
     if frame is None or frame.empty:
         return None
@@ -575,9 +610,9 @@ def _segment_previous_bar_matches(frame, index, previous):
     return index > 0 and frame.index[index - 1] == day and _history_close_matches(frame["close"].iloc[index - 1], close)
 
 
-def _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, now, retention, previous):
+def _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, now, retention, previous,
+                        limit=SEGMENT_PAGE_SIZE):
     """取紧邻游标的一页，复用日周月线历史来源和按标的分钟接口。"""
-    limit = SEGMENT_PAGE_SIZE
     if period in ("1d", "1w", "1M"):
         local, _, _ = fetch_kline_ex(symbol, period, DAILY_COUNT, adjust=adjust, quote_fresh=False)
         anchor = _segment_page_anchor(local, period, cursor, before)
@@ -667,6 +702,8 @@ def _segment_page_response(symbol, period, adjust):
     value = request.args["segment_before" if before else "segment_after"]
     previous = None
     try:
+        limit = (MINUTE_SYMBOL_MAX_BARS - SEGMENT_WARMUP_BARS - 1
+                 if period in MINUTE_PERIODS and request.args.get("history") == "full" else SEGMENT_PAGE_SIZE)
         cursor = datetime.strptime(value, fmt)
         anchor_close = float(request.args.get("anchor_close", ""))
         if cursor.strftime(fmt) != value or not np.isfinite(anchor_close):
@@ -696,7 +733,8 @@ def _segment_page_response(symbol, period, adjust):
         return _json(payload, compact=True)
 
     try:
-        frame, more_after = _segment_page_frame(symbol, period, adjust, cursor, anchor_close, before, now, retention, previous)
+        frame, more_after = _segment_page_frame(symbol, period, adjust, cursor, anchor_close,
+                                                before, now, retention, previous, limit)
         anchor = _segment_page_anchor(frame, period, cursor, before)
         if anchor is None:
             return _error("补页行情与已加载的 K 线无法对齐", 409)
@@ -707,12 +745,12 @@ def _segment_page_response(symbol, period, adjust):
         if not matches:
             return _error("补页行情与已加载的 K 线无法对齐", 409)
         if before:
-            start, stop = max(0, index - SEGMENT_PAGE_SIZE), index
+            start, stop = max(0, index - limit), index
             first = frame.index[start]
             floor = retention.date() if retention is not None else _listing_day(symbol)
             more = start > 0 or (stop > start and (floor is None or first.date() > floor))
         else:
-            start, stop = index + 1, min(len(frame), index + 1 + SEGMENT_PAGE_SIZE)
+            start, stop = index + 1, min(len(frame), index + 1 + limit)
             more = stop < len(frame) or more_after
         if start == stop and not rollover:
             return _json(payload, compact=True)
@@ -874,7 +912,25 @@ def _kline_body(timing):
 
     packed = request.args.get("format") == "rows"
     before = request.args.get("before") if packed else None
-    history = request.args.get("history") if packed and period in HISTORY_PERIODS else None
+    history_mode = request.args.get("history")
+    minute_history = packed and period in MINUTE_PERIODS and history_mode in ("1", "local", "remote", "full")
+    minute_cursor = minute_anchor_close = None
+    if minute_history and before:
+        try:
+            minute_cursor = datetime.strptime(before, "%Y-%m-%d %H:%M")
+            minute_anchor_close = float(request.args.get("anchor_close", ""))
+            if _bar_date(minute_cursor, period) != before or not np.isfinite(minute_anchor_close):
+                raise ValueError
+            max_limit = MINUTE_SYMBOL_MAX_BARS - SEGMENT_WARMUP_BARS - 1
+            default_limit = max_limit if history_mode == "full" else SEGMENT_PAGE_SIZE
+            limit = max(1, min(max_limit, int(request.args.get("limit", default_limit))))
+        except ValueError:
+            return _error("无效的分钟历史游标、接缝价格或分页大小")
+        if minute_cursor > _segment_clock(symbol, period)[0].replace(tzinfo=None):
+            return _error("分钟历史游标超出已交易时段")
+        if history_mode != "local":
+            return _history_response(symbol, period, adjust, minute_cursor, minute_anchor_close, limit, SEGMENT_WARMUP_BARS)
+    history = history_mode if packed and period in HISTORY_PERIODS else None
     history_cursor = history in ("1", "local", "remote")
     cursor = None
     anchor_close = None
@@ -903,6 +959,8 @@ def _kline_body(timing):
     cache_key = f"{symbol}:{period}:{count}:{kline_source.adjust_tag(adjust)}"
     if packed:
         cache_key += f":rows:{limit}:{before or ''}:{int(with_gap_seed)}:{warmup}"
+        if minute_history:
+            cache_key += f":minute_history:{minute_anchor_close}"
         if history_cursor:
             cache_key += f":history:{history}:{anchor_close}"
     trading_day = period in HISTORY_PERIODS and market_hours.is_trading_day(
@@ -986,6 +1044,11 @@ def _kline_body(timing):
         premium.request(symbol, period, count, df=df)
         deferred.append("premium")
 
+    if minute_cursor is not None:
+        local_close = _safe_float(df.at[minute_cursor, "close"]) if minute_cursor in df.index else None
+        if not _history_close_matches(local_close, minute_anchor_close):
+            return _error("分钟历史与当前图表无法对齐", 503)
+
     with perf.Span(timing, "serialize_ms"):
         last_date = _bar_date(df.index[-1], period) if len(df) else None
         window = df
@@ -1041,6 +1104,14 @@ def _kline_body(timing):
                 resp["history_end"] = first.isoformat()
             if cursor and klines:
                 resp["history_warmup"] = _history_warmup(df.loc[df.index.date < cursor], limit, warmup)
+        if minute_history:
+            resp.update(minute_history=True, history_cursor=True, history_remote=True, has_more=True)
+            if not df.empty:
+                resp["minute_recent_start"] = _bar_date(df.index[0], period)
+            if minute_cursor is not None:
+                resp["history_extended"] = True
+                if klines:
+                    resp["history_warmup"] = _history_warmup(df.loc[df.index < minute_cursor], limit, warmup)
         if warmup:
             resp["warmup_closes"] = [_short_chart_price(_safe_float(value)) for value in warmup_closes]
         if with_gap_seed and has_more:
