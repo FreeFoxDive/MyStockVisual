@@ -125,6 +125,15 @@ def _try_source(name, symbol, period, count, adj, category, idx, chain):
         log.warning("数据源 %s 获取 %s %s 异常: %s", name, symbol, period, e)
         why = f"异常 {type(e).__name__}"
         df = None
+    if df is not None and category == "minute":
+        now = market_hours.now()
+        if market_hours.is_auction(now):
+            # 集合竞价时上游可能已经附上今日首柱（如 5m 标 09:35）。
+            # 先取开盘前可展示的历史，再按原规则检查最后一根历史柱。
+            index = df.index
+            if index.tz is not None:
+                index = index.tz_convert("Asia/Shanghai")
+            df = df.loc[index.date < now.date()]
     if df is not None and df.empty:
         df = None
     if df is not None and period.endswith("m") and not _minute_fresh(
@@ -458,7 +467,7 @@ def _overseas_sessions(market, day):
     return calendar.schedule(start_date=day - timedelta(days=45), end_date=day)
 
 
-def _minute_fresh(df, *, symbol="", period="1m", intraday=False):
+def _minute_fresh(df, *, symbol="", period="1m", intraday=False, now=None):
     """分时须匹配最近交易时段；多日分钟图允许最近完整交易日，历史游标不走此门。"""
     if df is None or len(df) == 0:
         return False
@@ -466,7 +475,7 @@ def _minute_fresh(df, *, symbol="", period="1m", intraday=False):
         import af_intraday
         market = af_intraday.market_of(symbol)
         zone = ZoneInfo("America/New_York" if market == "us" else "Asia/Shanghai")
-        now = market_hours.now().replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(zone)
+        now = (now or market_hours.now()).replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(zone)
         stamp = df.index[-1]
         stamp = stamp.replace(tzinfo=zone) if stamp.tzinfo is None else stamp.astimezone(zone)
         if stamp > now:

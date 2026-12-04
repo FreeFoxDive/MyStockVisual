@@ -163,6 +163,94 @@ class FakeIntradaySource:
 
 
 class IntradayRouteTest(unittest.TestCase):
+    def test_preopen_returns_full_previous_session_then_switches_to_today(self):
+        symbol = "000636.SZ"
+        url = f"/api/intraday?symbol={symbol}&period=1m&count=241&format=rows"
+        previous = pd.concat([_avg_minute_df([34], [1000], day=PREV_DAY), _session_df(240, day=PREV_DAY)])
+        today = pd.concat([_avg_minute_df([35], [1000]), _session_df(1, base=35)])
+        windows = pd.concat([previous, today])
+        previous_close_ms = int(pd.Timestamp(f"{PREV_DAY} 15:00", tz="Asia/Shanghai").timestamp() * 1000)
+        af = mock.Mock()
+        af.klines.intraday.return_value = today
+
+        def batch(symbols, *, count, end_time=None, **params):
+            available = windows
+            if end_time is not None:
+                cutoff = pd.Timestamp(end_time, unit="ms", tz="UTC").tz_convert("Asia/Shanghai").tz_localize(None)
+                available = windows.loc[windows.index <= cutoff]
+            return {symbol: available.tail(count)}
+
+        af.klines.batch.side_effect = batch
+        with (
+            mock.patch.object(market, "get_af", return_value=af),
+            mock.patch.object(market, "_intraday_budget", mock.Mock()),
+            mock.patch.object(market, "_take_af_minute_kline_token"),
+            mock.patch.object(market.af_intraday, "available", return_value=True),
+            mock.patch.object(market.market_hours, "now") as clock,
+            mock.patch.dict("os.environ", {"KLINE_SOURCE_INTRADAY": "alphafeed_intraday"}),
+        ):
+            for time in ("09:10", "09:25"):
+                with self.subTest(time=time):
+                    clock.return_value = pd.Timestamp(f"{DAY} {time}")
+                    response = self.client.get(url)
+                    self.assertEqual(response.status_code, 200, response.data)
+                    body = response.get_json()
+                    self.assertEqual(body["date"], PREV_DAY)
+                    self.assertEqual(body["timestamp_phase"], "end_with_auction")
+                    self.assertEqual([row[0] for row in body["rows"]], previous.index.strftime("%H:%M").tolist())
+            af.klines.intraday.assert_not_called()
+            expected_batch = mock.call([symbol], period="1m", count=241, adjust="forward",
+                                       to_dataframe=True, end_time=previous_close_ms)
+            self.assertEqual(af.klines.batch.call_args_list, [expected_batch, expected_batch])
+
+            clock.return_value = pd.Timestamp(f"{DAY} 09:30:05")
+            response = self.client.get(url + "&since=" + body["version"])
+            self.assertEqual(response.status_code, 200, response.data)
+            opened = response.get_json()
+            self.assertEqual(opened["date"], DAY)
+            self.assertFalse(opened["delta"])
+            self.assertEqual([row[0] for row in opened["rows"]], ["09:30", "09:31"])
+            af.klines.intraday.assert_called_once()
+            self.assertEqual(af.klines.batch.call_count, 2)
+
+    def test_preopen_batch_budget_exhaustion_uses_fresh_previous_session(self):
+        symbol = "000636.SZ"
+        url = f"/api/intraday?symbol={symbol}&period=1m&count=241&format=rows"
+        af = mock.Mock()
+        intraday_budget = mock.Mock()
+        cases = (
+            ("09:10", PREV_DAY, 200),
+            ("09:25", PREV_DAY, 200),
+            ("09:25", DAY, 404),
+            ("09:25", "2026-09-16", 404),
+        )
+        with (
+            mock.patch.object(market, "get_af", return_value=af),
+            mock.patch.object(market, "_intraday_budget", intraday_budget),
+            mock.patch.object(market, "_take_af_minute_kline_token",
+                              side_effect=market.kline_source.SourceBusy("分钟K共享额度暂不可用")) as batch_token,
+            mock.patch.object(market.af_intraday, "available", return_value=True),
+            mock.patch.object(market.market_hours, "now") as clock,
+            mock.patch.dict("os.environ", {"KLINE_SOURCE_INTRADAY": "alphafeed_intraday"}),
+        ):
+            for time, day, status in cases:
+                with self.subTest(time=time, upstream_day=day):
+                    clock.return_value = pd.Timestamp(f"{DAY} {time}")
+                    af.klines.intraday.return_value = _session_df(240, day=day)
+                    response = self.client.get(url)
+                    self.assertEqual(response.status_code, status, response.data)
+                    if status == 200:
+                        body = response.get_json()
+                        self.assertEqual(body["date"], PREV_DAY)
+                        self.assertEqual(len(body["rows"]), 240)
+                        self.assertEqual(body["rows"][-1][0], "15:00")
+        self.assertEqual(batch_token.call_count, len(cases))
+        af.klines.batch.assert_not_called()
+        self.assertEqual(intraday_budget.try_acquire.call_count, len(cases))
+        self.assertEqual(af.klines.intraday.call_args_list, [
+            mock.call(symbol, period="1m", count=241, to_dataframe=True)
+        ] * len(cases))
+
     def test_real_source_chain_rejects_old_and_future_bars(self):
         frame = _minute_df()
         stamp = frame.index[-1]

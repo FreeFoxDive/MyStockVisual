@@ -1152,14 +1152,14 @@ def _af_adjust(adj):
 
 
 def _fetch_intraday_kline(symbol, period, count, adjust="forward"):
-    """分时取数: 优先日内走势接口 (/v1/klines/intraday), 不可用则退回分钟K批量。
+    """A 股开盘前优先取截至昨收的批量分钟 K，失败时尝试日内走势，其余时段反向回退。
 
     两个接口的差异 (2026-09-18 实测, 见 docs/alphafeed-limits.md 的日内走势实测一节;
     复跑: probe_feed.py --only-intraday):
       * intraday 只回当日、无 adjust 参数; 当日 qfq 与 raw 本就相同, 实测与
         `klines.batch(period, adjust=forward)` 重叠 240 根逐列差 0 —— 所以分时图
         口径不变, 换的是额度账本: intraday 60/min 与「分钟K批量 30/min」互相独立,
-        分时轮询不再和 1m/5m/15m/30m/60m 分钟K视图抢同一份额度。
+        盘中日内走势请求与分钟 K 线视图各用一份额度。
       * 权限被拒 (403 等) 记**该市场**当日熔断, 之后同一市场一律走原接口, 不反复重试;
         其余异常/空数据只本次回退 —— 开盘前、偶发超时不该把一整天都降级。
         (权限按市场分级: 实测本套餐 A股可日内走势、港/美股 403, 所以熔断按市场记,
@@ -1170,11 +1170,29 @@ def _fetch_intraday_kline(symbol, period, count, adjust="forward"):
     或某个当日没数据的代码, 就能把 A股 的分时一起打成 404。判据: 上游**答了**(HTTP 200,
     哪怕 0 根) 或**明确没权限**, 都算能力缺口; 只有真出错/超时才返回 None 记故障。
     """
-    denied = not af_intraday.available(symbol)
+    market = _symbol_market(symbol)
+    now = market_hours.now()
+    previous_close = None
+    if market == "cn" and market_hours.session_phase(now) in ("pre", "auction"):
+        previous_close = market_hours.minute_chart_target(now)
+
     # 「上游答了」的两个标记: 只有答了(而不是抛错/超时)才说明"是没这个市场/没这根数据"
     answered = [False, False]
+    batch_busy = None
+    if previous_close is not None:
+        # 上游可能提前返回今日首柱。限定到昨收，保留上一交易日完整分时。
+        end_time = int(pd.Timestamp(previous_close, tz="Asia/Shanghai").timestamp() * 1000)
+        try:
+            out, answered[1] = _fetch_af_minute(
+                symbol, period, count, adjust=adjust, min_bars=1, end_time=end_time)
+            if kline_source._minute_fresh(out, symbol=symbol, period=period, intraday=True, now=now):
+                return out
+        except kline_source.SourceBusy as e:
+            batch_busy = e
+
+    denied = not af_intraday.available(symbol)
     if not denied:
-        _take_af_market_kline_token(_symbol_market(symbol))
+        _take_af_market_kline_token(market)
         # 新增取数路径按 af_limits 折算取令牌 (90% × 60 = 54/min), 桶空则本次用原接口
         if _intraday_budget.try_acquire():
             try:
@@ -1192,16 +1210,22 @@ def _fetch_intraday_kline(symbol, period, count, adjust="forward"):
             if df is not None and len(df) > 0:
                 out = _normalize(df, prefer_time=True, min_bars=1)
                 if out is not None and kline_source._minute_fresh(
-                        out, symbol=symbol, period=period, intraday=True):
+                        out, symbol=symbol, period=period, intraday=True,
+                        now=now if previous_close is not None else None):
                     return out
-                log.info("日内走势数据不足或已滞后，回退分钟K批量 %s %s", symbol, period)
+                log.info("日内走势数据不足或已滞后 %s %s", symbol, period)
             else:
-                log.info(f"日内走势无当日数据 {symbol} {period}, 回退分钟K批量")
+                log.info("日内走势无数据 %s %s", symbol, period)
         else:
             perf.bump("intraday_budget_skip")
-    out, answered[1] = _fetch_af_minute(symbol, period, count, adjust=adjust, min_bars=1)
-    if out is not None:
-        return out
+    if previous_close is None:
+        out, answered[1] = _fetch_af_minute(symbol, period, count, adjust=adjust, min_bars=1)
+        if out is not None:
+            return out
+    elif batch_busy is not None:
+        raise batch_busy
+    elif answered[1]:
+        raise kline_source.SourceSkip(f"上一交易日无可用分时数据 (symbol={symbol} {period})")
     if denied or all(answered):
         raise kline_source.SourceSkip(
             f"{'本市场当日无日内走势权限' if denied else '上游答复但该标的无数据'}"
@@ -1220,21 +1244,16 @@ def _take_af_minute_kline_token():
         raise kline_source.SourceBusy("分钟K共享额度暂不可用")
 
 
-def _fetch_af_minute(symbol, period, count, adjust="forward", *, min_bars=5):
+def _fetch_af_minute(symbol, period, count, adjust="forward", *, min_bars=5, end_time=None):
     """分钟K批量取数, 返回 (标准 df 或 None, 上游是否答复)。
 
     第二个返回值给分时源用来区分"能力缺口"与"上游故障": 异常/超时 → False (要记故障),
     HTTP 200 但 0 根 → True (这个标的没数据, 不该惩罚源)。分钟K视图只要取到没取到。
     """
-    adj = _af_adjust(adjust)
-    _take_af_market_kline_token(_symbol_market(symbol))
-    _take_af_minute_kline_token()
     try:
-        af = get_af()
-        dfs = af.klines.batch(
-            [symbol], period=period, count=count, adjust=adj, to_dataframe=True
-        )
-        df = dfs.get(symbol) if dfs else None
+        df = _fetch_af_kline_frame(symbol, period, count, adjust, end_time=end_time)
+    except kline_source.SourceBusy:
+        raise
     except Exception as e:
         log.warning(f"AlphaFeed 获取分钟K线失败 {symbol} {period}: "
                     f"{redact_message(e)}")

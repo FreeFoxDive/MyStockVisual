@@ -303,6 +303,37 @@ class KlineCacheTest(unittest.TestCase):
                     self.assertTrue(self.client.get(url).get_json()["meta"]["cached"])
             self.assertEqual(source.call_count, len(cases))
 
+    def test_auction_minute_chart_keeps_history_until_open(self):
+        import market
+
+        symbol = "300454.SZ"
+        history = _kline_df(24)
+        history.index = pd.bdate_range(end="2026-12-03", periods=len(history)) + pd.Timedelta(hours=15)
+        opening = pd.Timestamp("2026-12-04 09:30")
+        with (
+            tempfile.TemporaryDirectory() as path,
+            mock.patch.object(market, "CACHE_DIR", Path(path)),
+            mock.patch.dict(os.environ, KLINE_SOURCE_MINUTE="alphafeed"),
+            mock.patch.object(market, "_lookup_name", return_value=symbol),
+            mock.patch.object(self.api, "_attach_quote"),
+            mock.patch.object(market, "_fetch_minute_kline") as fetch,
+            mock.patch("market_hours.now") as clock,
+        ):
+            for period, count in market.MINUTE_COUNTS.items():
+                first = history.tail(1).copy()
+                first.index = pd.DatetimeIndex([opening + pd.Timedelta(minutes=int(period[:-1]))])
+                window = pd.concat([history, first])
+                fetch.return_value = window
+                url = f"/api/kline?symbol={symbol}&period={period}&count={count}&format=rows"
+                for time, expected in (("09:22", history), ("09:30", window)):
+                    with self.subTest(period=period, time=time):
+                        clock.return_value = pd.Timestamp(f"2026-12-04 {time}")
+                        response = self.client.get(url)
+                        self.assertEqual(response.status_code, 200, response.get_json())
+                        dates = [row[0] for row in response.get_json()["rows"]]
+                        self.assertEqual(dates, expected.index.strftime("%Y-%m-%d %H:%M").tolist())
+            self.assertEqual(fetch.call_count, 2 * len(market.MINUTE_COUNTS))
+
     def test_incomplete_minute_tail_is_retried_after_one_minute(self):
         import market
 

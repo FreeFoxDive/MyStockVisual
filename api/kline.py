@@ -1269,8 +1269,8 @@ def intraday():
     except ValueError:
         count = 120
     try:
-        # 分时走 "intraday" 类别: 优先 AlphaFeed 日内走势接口 (只回当日, 权限不可用
-        # 当日退回分钟K批量), 失败继续沿链回退; df 已标准化前复权。
+        # 分时走 "intraday" 类别。A 股开盘前优先用分钟 K 批量取上一交易日分时，
+        # 其余时段优先用日内走势。df 已标准化前复权。
         # 注意不能挂到 "minute" 类别 —— 那是跨天分钟K历史视图 (1m 要 1200 根),
         # 换成只回当日的接口会把 1m/5m/15m/30m/60m 视图打坏。
         market = _symbol_market(symbol)
