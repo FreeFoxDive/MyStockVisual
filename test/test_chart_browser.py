@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
 import shutil
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.request import urlopen
@@ -66,7 +68,9 @@ socket.addEventListener('message', ({data}) => {
   if (probe && reply.result?.result?.value !== true) throw Error('Browser did not observe ' + probe);
   sendNext();
 });
-socket.addEventListener('error', () => { throw Error('Could not connect to Chromium DevTools'); });
+socket.addEventListener('error', event => {
+  throw new Error('Chromium DevTools WebSocket failed: ' + process.argv[1], { cause: event.error });
+});
 """
 
 
@@ -79,6 +83,16 @@ def chrome_binary():
         if candidate.is_file():
             return str(candidate)
     return None
+
+
+def wait_for_browser(event, child, timeout):
+    deadline = time.monotonic() + timeout
+    while not event.is_set() and child.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        event.wait(min(0.1, remaining))
+    return event.is_set()
 
 
 class QuietHandler(WSGIRequestHandler):
@@ -173,6 +187,8 @@ class ChartBrowserTest(unittest.TestCase):
 
         test_app = app.create_app()
         result, pages, writes = [], [], []
+        responses = deque(maxlen=15)
+        first_page = threading.Event()
         finished = threading.Event()
         fail_once = {"600001.SH"}
         fail_save_once = {"600001.SH"}
@@ -195,7 +211,7 @@ class ChartBrowserTest(unittest.TestCase):
 
         @test_app.post("/browser-mouse")
         def browser_mouse():
-            port = (Path(temp.name) / "profile/DevToolsActivePort").read_text().splitlines()[0]
+            port = (profile / "DevToolsActivePort").read_text().splitlines()[0]
             with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as response:
                 tab = next(tab for tab in json.load(response)
                            if tab["type"] == "page" and tab["url"].startswith(request.host_url))
@@ -205,6 +221,7 @@ class ChartBrowserTest(unittest.TestCase):
 
         @test_app.after_request
         def attach_runner(response):
+            responses.append((request.method, request.path, response.status_code))
             if request.path == "/api/drawings" and request.method == "PUT":
                 body = request.get_json()
                 if body["symbol"] not in ("600002.SH", drill_symbol):
@@ -214,6 +231,7 @@ class ChartBrowserTest(unittest.TestCase):
                 response.direct_passthrough = False
                 response.set_data(response.get_data().replace(
                     b"</body>", b'<script src="/browser-runner.js"></script></body>'))
+                first_page.set()
             return response
 
         @test_app.before_request
@@ -339,21 +357,42 @@ class ChartBrowserTest(unittest.TestCase):
         flags = ["--headless=new", "--remote-debugging-port=0", "--window-size=1700,1000", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
                  "--disable-popup-blocking",
                  "--disable-background-networking", "--disable-component-update", "--no-proxy-server",
-                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-                 "--user-data-dir=" + str(Path(temp.name) / "profile")]
+                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--enable-logging=stderr"]
+        if sys.platform.startswith("linux"):
+            flags.append("--disable-dev-shm-usage")
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             flags.append("--no-sandbox")
-        with subprocess.Popen([chrome, *flags, f"http://127.0.0.1:{server.server_port}/monitor.html"],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
-            try:
-                self.assertTrue(finished.wait(45), f"浏览器未完成，已加载 {pages}，进程状态 {child.poll()}")
-            finally:
-                child.terminate()
+
+        url = f"http://127.0.0.1:{server.server_port}/monitor.html"
+        failures = []
+        # 仅在首个 HTML 尚未送达时重启。浏览器进入用例后，交互失败和超时直接报错。
+        for attempt in (1, 2):
+            profile = Path(temp.name) / f"profile-{attempt}"
+            log_path = Path(temp.name) / f"chrome-{attempt}.log"
+            command = [chrome, *flags, f"--user-data-dir={profile}", url]
+            with log_path.open("wb") as stderr, subprocess.Popen(
+                    command, stdout=subprocess.DEVNULL, stderr=stderr) as child:
                 try:
-                    child.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-        self.assertEqual(result, [{"ok": True}], (result, segment_pages))
+                    loaded = wait_for_browser(first_page, child, 20)
+                    completed = loaded and wait_for_browser(finished, child, 45)
+                    exit_code = child.poll()
+                finally:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+            if completed and result == [{"ok": True}]:
+                break
+            log_tail = log_path.read_bytes()[-4000:].decode("utf-8", errors="replace")
+            failures.append(f"第 {attempt} 次，进程状态 {exit_code}，最近 HTTP 响应 {list(responses)}\n{log_tail}")
+            if completed:
+                self.fail(f"浏览器用例失败，结果 {result}，历史请求 {segment_pages}\n" + "\n".join(failures))
+            if first_page.is_set():
+                self.fail(f"浏览器交互未完成，已加载 {pages}\n" + "\n".join(failures))
+        else:
+            self.fail(f"浏览器未加载首个 HTML 页面（{chrome}，{url}）\n" + "\n".join(failures))
         self.assertEqual(writes, [
             ("600001.SH", first, first, 503), ("600001.SH", first, first, 200),
             ("600000.SH", first, second, 409),
