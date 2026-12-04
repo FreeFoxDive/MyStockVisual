@@ -13,10 +13,54 @@ window.addEventListener('load', async () => {
     }
     throw Error('timeout: ' + label);
   }
+  const annualCheck = () => document.getElementById('chk-annual-ma');
+  const ma250 = () => STATE.chart.getOption().series.find(s => s.name === 'MA250');
+  function legendReadouts() {
+    const ctx = document.createElement('canvas').getContext('2d');
+    const labels = [];
+    const hoverBoxes = [];
+    ctx.fillText = (text, x, y) => labels.push({
+      text: text.trim(), color: ctx.fillStyle, x, y, right: x + ctx.measureText(text).width,
+    });
+    paintLegend(ctx, null, hoverBoxes);
+    return { labels, hoverBoxes };
+  }
+  function annualLegend(value, color) {
+    return legendReadouts().labels.some(label => label.text === `MA250 ${value}` && (!color || label.color === color));
+  }
+  function annualTooltip(index, value, color) {
+    STATE.hoveredGrid = 0;
+    const tip = document.createElement('div');
+    tip.innerHTML = STATE.chart.getOption().tooltip[0].formatter([{ dataIndex: index }]);
+    return [...tip.querySelectorAll('div')].some(el => el.textContent.includes(`MA250 ${value}`)
+      && (!color || el.querySelector(`span[style="color:${color}"]`)));
+  }
   if (window.top !== window && !window.frameElement.dataset.drill) {
     await waitFor(() => pointDates(STATE.draw.drawings[0]?.points || []) === continuedDates.join()
       && STATE.draw.polyNumbers === false,
       'reload continued drawing and segment setting');
+    assert(isPhoneUi() && annualCheck().checked && ma250(), 'phone starts with its own annual MA enabled');
+    assert(annualLegend('10.1') && annualTooltip(0, '10.1'), 'phone shows the seeded annual MA readouts');
+    assert(window.innerWidth === 390, '390px phone, got ' + window.innerWidth);
+    document.getElementById('chk-chip').checked = true;
+    STATE.chips = { buckets: [{ price: 10.1, weight: 1 }] };
+    for (const bar of STATE.klineData.klines) {
+      Object.assign(bar, { ma5: 10.123, ma10: 10.234, ma20: 10.345 });
+    }
+    STATE._maCache = null;
+    updateChart(false);
+    assert(STATE._chip, 'chips reduce the available legend width');
+    const { labels, hoverBoxes } = legendReadouts();
+    const ma5 = labels.find(label => label.text === 'MA5 10.123');
+    const annual = labels.find(label => label.text === 'MA250 10.1');
+    assert(ma5 && annual && annual.y > ma5.y && annual.right <= STATE._gridRects[0].right
+      && annual.color === C().annualMa, 'wrapped annual MA stays visible in its own color');
+    assert(hoverBoxes.some(box => box.left <= annual.x && box.right >= annual.right
+      && box.top < annual.y && box.bottom >= annual.y), 'wrapped legend row has its own hit box');
+    annualCheck().click();
+    loadConfig();
+    assert(!annualCheck().checked && !ma250(), 'phone restores its saved annual MA choice');
+    annualCheck().click();
     document.documentElement.dataset.polyReloaded = 'true';
     return;
   }
@@ -55,17 +99,58 @@ window.addEventListener('load', async () => {
       const atr = symbol === etf ? 0.05 : 2;
       return Response.json({ symbol, period: '1d', meta: { adjust: 'forward' }, is_etf: symbol === etf,
         history_cursor: true, has_more: start > 0, history_end: start ? null : date(0), fields,
+        warmup_closes: Array(start ? 249 : 0).fill(p),
         rows: Array.from({ length: count }, (_, i) =>
           [date(start + i), p, p, p + 0.1, p - 0.1, p * 100, p, p, p, p * 100, atr, atr]) });
     };
     try {
       switchChart(etf);
       await waitFor(() => STATE._drawnKlineWindow?.dates.length === 300 && !STATE._foregroundLoading, 'ETF preview');
+      assert(annualCheck().checked && ma250().data[0] === 1, 'default annual MA uses the preview warmup closes');
+      const originalTheme = STATE.theme;
+      for (const theme of ['light', 'dark']) {
+        applyTheme(theme);
+        updateChart(true);
+        const ma10 = STATE.chart.getOption().series.find(s => s.name === 'MA10');
+        const { color, width } = ma250().lineStyle;
+        assert(ma10.lineStyle.width === 1 && ma10.lineStyle.color === C().dailyMa10
+          && width === 2 && color === C().annualMa && color !== ma10.lineStyle.color,
+        'daily MA10 and MA250 have distinct colors and widths in ' + theme);
+        assert(annualLegend('1', color) && annualTooltip(0, '1', color), 'annual MA readouts match the curve color in ' + theme);
+      }
+      applyTheme(originalTheme);
+      updateChart(true);
+      annualCheck().click();
+      loadConfig();
+      assert(!annualCheck().checked && !ma250() && !annualTooltip(0, '1'), 'saved desktop setting hides the annual MA');
+      const { annualMa, ...legacyConfig } = buildConfig();
+      applyConfig(legacyConfig);
+      assert(annualCheck().checked, 'older panel settings default to showing the annual MA');
+      saveConfig();
+      updateChart(false);
+
+      const last = STATE.klineData.klines.at(-1);
+      assert(applyServerBars([{ ...last, close: 1.5 }]), 'fixture changes the latest close');
+      requestBarPatchDraw();
+      await waitFor(() => ma250().data.at(-1) === 1.002, 'live annual MA point');
+      assert(annualLegend('1.002') && annualTooltip(299, '1.002'), 'live annual MA readouts use the patched close');
+      applyServerBars([{ ...last, close: 1 }]);
+      requestBarPatchDraw();
+      await waitFor(() => ma250().data.at(-1) === 1, 'restore fixture close');
+
+      STATE.maPeriods = [5, 250, 250];
+      updateChart(false);
+      assert(STATE.chart.getOption().series.filter(s => s.name === 'MA250').length === 1, 'custom MA250 is drawn once');
+      assert(ma250().lineStyle.width === 2 && ma250().lineStyle.color === C().annualMa, 'custom daily MA250 uses the annual style');
+      STATE.maPeriods = [5, 10, 20];
+      updateChart(false);
       document.getElementById('btn-full-history').click();
       await waitFor(() => STATE._drawnKlineWindow?.dates.length === 1500 && !STATE._historyPending, 'ETF full history');
       await waitFor(() => STATE.draw._verticalLayer, 'ETF vertical drawing painted');
       const series = name => STATE.chart.getOption().series.find(s => s.name === name);
       assert(series('MA5').data[0] === 1 && chartModel().getComponent('dataZoom', 0).option.startValue === 0, 'ETF MA in overview');
+      assert(ma250().data[248] === null && ma250().data[249] === 1 && ma250().data[1200] === 1,
+        'annual MA starts at the 250th bar and stays continuous through the page join');
 
       holdEtf = true;
       const staleRefresh = fetchData({ silent: true });
@@ -90,6 +175,8 @@ window.addEventListener('load', async () => {
         const values = series(name).data;
         assert(values.length === 100 && values.every(v => v === expected), name + ' belongs to the stock');
       }
+      assert(ma250().data.every(point => point === null) && annualLegend('—') && annualTooltip(99, '—'),
+        'short history shows an unavailable annual MA reading');
       assert(chartModel().getComponent('dataZoom', 0).option.startValue === 20, 'stock opens on its own latest 80 bars');
 
       openPosCalcModal();
@@ -120,6 +207,7 @@ window.addEventListener('load', async () => {
 
       document.getElementById('btn-intraday').click();
       await waitFor(() => STATE.intradayData?.symbol === stock && !STATE._intradayLoading, 'stock intraday');
+      assert(getComputedStyle(annualCheck().parentElement).display === 'none' && !ma250(), 'intraday omits annual MA');
       localStorage.removeItem('vi_v5_' + etf + '_1m');
       const symbolLink = document.getElementById('info-sym');
       switchChart(etf);
@@ -605,10 +693,11 @@ window.addEventListener('load', async () => {
     }
 
     flushPendingSave();
+    annualCheck().click();
     await pushPanelConfig();
     await waitFor(() => !drawingWrites.has(symbol + ':1d'), 'saved continuation');
     const frame = document.createElement('iframe');
-    frame.style.cssText = 'position:fixed;left:-1400px;width:520px;height:640px';
+    frame.style.cssText = 'position:fixed;left:-1400px;width:390px;height:640px;border:0';
     frame.src = '/?symbol=' + symbol;
     document.body.append(frame);
     await waitFor(() => frame.contentDocument?.documentElement?.dataset.polyReloaded === 'true',
@@ -626,6 +715,8 @@ window.addEventListener('load', async () => {
     key('8', doc);
     assert(doc.getElementById('btn-30m').classList.contains('active'), '30 minute shortcut');
     frame.remove();
+    assert(!annualCheck().checked, 'the phone setting leaves the desktop choice intact');
+    annualCheck().click();
 
     // Simulate a second tab saving a newer version while the current tab is still editing.
     const latest = await (await fetch('/api/drawings?symbol=' + symbol + '&period=1d')).json();
@@ -656,6 +747,8 @@ window.addEventListener('load', async () => {
       switchPeriod(period);
       await waitFor(() => STATE.klineData?.period === period && STATE.draw._loadedKey === symbol + ':' + period,
         'drill source ' + period);
+      assert((getComputedStyle(annualCheck().parentElement).display !== 'none') === (period === '1d')
+        && !!ma250() === (period === '1d'), 'period switch shows the annual MA on daily candles only');
     }
     const menu = document.getElementById('dm-poly-drill');
     const sourceButton = document.getElementById('dm-rect-source');
@@ -680,6 +773,11 @@ window.addEventListener('load', async () => {
       await waitFor(() => STATE.period === period && STATE.draw._loadedKey === symbol + ':' + period
         && STATE.klineData.segment_window, 'drill destination ' + period);
       const data = STATE.klineData;
+      assert((getComputedStyle(annualCheck().parentElement).display !== 'none') === (period === '1d')
+        && !!ma250() === (period === '1d'), 'annual MA only appears on daily candles');
+      if (period === '1d') {
+        assert(Math.abs(ma250().data[0] - 10.1) < 1e-10, 'historical daily drill uses its warmup closes');
+      }
       const dates = data.klines.map(bar => bar.date);
       const first = dates.indexOf(data.segment_window.first), last = dates.indexOf(data.segment_window.last);
       const zoom = chartModel().getComponent('dataZoom', 0).option;

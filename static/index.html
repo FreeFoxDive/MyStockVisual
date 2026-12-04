@@ -1245,6 +1245,7 @@ body {
     <option value="none">不复权</option>
   </select></span></span>
   <span class="separator" style="height:18px;background:var(--border)"></span>
+  <label id="lbl-annual-ma" title="日 K 年线：最近 250 根日 K 的收盘价均值"><input type="checkbox" id="chk-annual-ma" checked onchange="onConfigChange()">年线</label>
   <label title="BOLL 布林带 (MA20 ± 2 倍标准差)"><input type="checkbox" id="chk-boll" onchange="onConfigChange()">BOLL</label>
   <button class="cfg-mini" id="cfg-boll" onclick="openParamEditor('boll')" title="编辑布林带参数 (N,K)">⚙</button>
   <label class="extra-ind" id="lbl-info" title="左侧基本信息面板 (行业/涨停跌停/总手/成交额/换手/量比/流通份额/质押/PE/PB/ETF溢价/N日涨幅/交易状态)"><input type="checkbox" id="chk-info" checked onchange="onConfigChange()">信息</label>
@@ -1696,6 +1697,8 @@ const MINUTE_PERIODS = ['1m', '5m', '15m', '30m', '60m'];
 const MINUTE_COUNTS = { '1m': 1200, '5m': 480, '15m': 320, '30m': 560, '60m': 1000 };
 // 日K: 3年可见 (3×252) + RSI 收敛 warmup 250
 const DAILY_COUNT = 3 * 252 + 250; // 1006
+const ANNUAL_MA_PERIOD = 250;
+const ANNUAL_MA_NAME = `MA${ANNUAL_MA_PERIOD}`;
 const ALL_PERIODS = ['intraday', '1d', '1w', '1M', '5m', '30m', '1m', '15m', '60m'];
 // 周期简称: 图表左上角的周期标题与 #btn-<period> 按钮文案一致
 // (周期只体现在按钮高亮上时, 截图导出/窄屏都认不出当前看的是哪个周期)。
@@ -2166,6 +2169,7 @@ const CHART_VAR_MAP = {
   // 分时均价线 (东财分时那条黄线): 与 MA10 同色系是刻意的 —— 东财的均线黄就这一支
   avgPrice: '--chart-amber',
   ma20: '--chart-rose', kdjJ: '--chart-rose', rsi24: '--chart-rose',
+  dailyMa10: '--chart-daily-ma10', annualMa: '--chart-annual-ma',
   atr: '--chart-atr',
   boll: '--chart-boll',
   overbought: '--chart-overbought', oversold: '--chart-oversold',
@@ -3549,7 +3553,7 @@ async function fetchData(opts) {
     if (raw) {
       const cached = JSON.parse(raw);
       const ttl = MINUTE_PERIODS.includes(period) ? 60 : (period === '1d' ? 120 : 300);
-      const needsWarmup = STATE.maPeriods.some(n => n > 20) || STATE.bollParams.n > 20;
+      const needsWarmup = annualMaEnabled() || STATE.maPeriods.some(n => n > 20) || STATE.bollParams.n > 20;
       const lacksWarmup = cached.data?.has_more && !Array.isArray(cached.data.warmup_closes);
       if (Date.now() - cached.ts < ttl * 1000 && cached.data && !cached.data.meta?.adjust_fallback
           && (MINUTE_PERIODS.includes(period) || cached.data.history_cursor)
@@ -5112,12 +5116,7 @@ function requestBarPatchDraw() {
   if (STATE._barPaint) return;
   STATE._barPaint = requestAnimationFrame(() => {
     STATE._barPaint = null;
-    if (patchLastBarOnChart()) {
-      STATE._lastBarPatchDrawAt = Date.now();
-      const dr = STATE.draw;
-      if (dr?._verticalLayer || (dr?.visible && (dr.draft?.tool === 'rect'
-          || dr.drawings.some(d => d.type === 'rect' || d.type === 'poly')))) redrawDrawings();
-    }
+    if (patchLastBarOnChart()) STATE._lastBarPatchDrawAt = Date.now();
   });
 }
 
@@ -5180,10 +5179,20 @@ function patchLastBarOnChart() {
     arr[lastIdx] = k[maMap[name]];
     seriesPatch.push({ name, data: arr });
   });
+  let pAnnual;
+  if (seriesByName[ANNUAL_MA_NAME]) {
+    const eff = effectiveMaBoll(klines);
+    const values = eff.annualMa || eff.ma[STATE.maPeriods.indexOf(ANNUAL_MA_PERIOD)];
+    pAnnual = copyLast(ANNUAL_MA_NAME, values?.[lastIdx]);
+    if (pAnnual) seriesPatch.push(pAnnual);
+  }
   patchIndicatorLastPoints(seriesPatch, k, lastIdx, seriesByName, klines);
 
   if (!seriesPatch.length) return false;
   chart.setOption({ animation: false, series: seriesPatch }, patchOpts);
+  const dr = STATE.draw;
+  if (pAnnual || dr?._verticalLayer || (dr?.visible && (dr.draft?.tool === 'rect'
+      || dr.drawings.some(d => d.type === 'rect' || d.type === 'poly')))) redrawDrawings();
   return true;
 }
 
@@ -5698,7 +5707,7 @@ const CFG_KEY_PHONE = 'visual_chart_config_phone';
 const CFG_CHECK_KEYS = [
   'volume', 'macd', 'kdj', 'rsi', 'atr', 'obv', 'chip', 'info', 'depth',
   'tipRsi', 'tipKdj', 'tipAtr', 'impulse', 'channel', 'gap', 'boll', 'wr', 'cci',
-  'bias', 'dmi', 'cross', 'patterns', 'risk', 'logScale',
+  'bias', 'dmi', 'cross', 'patterns', 'risk', 'logScale', 'annualMa',
 ];
 
 /** 拆出勾选态与非勾选态 (纯函数, 便于测试)。 */
@@ -5723,9 +5732,9 @@ function readCfg(key) {
 }
 
 /** 勾选态的设备默认值: 手机首次使用默认折叠基本信息 (窄屏先把图面让出来);
- *  用户展开后写进手机勾选键, 之后按设备记住。 */
+ *  年线默认开启。手机的勾选写进手机专用键，优先于这些默认值。 */
 function checkDefaults() {
-  return isPhoneUi() ? { info: false } : {};
+  return isPhoneUi() ? { info: false, annualMa: true } : {};
 }
 
 /** 当前设备该用哪份勾选态: 手机 = 手机专用键; 其他设备 = 共享键里的勾选部分。
@@ -5753,6 +5762,7 @@ function buildConfig() {
     impulse: document.getElementById('chk-impulse').checked,
     channel: document.getElementById('chk-channel').checked,
     gap: document.getElementById('chk-gap').checked,
+    annualMa: document.getElementById('chk-annual-ma').checked,
     boll: document.getElementById('chk-boll').checked,
     wr: document.getElementById('chk-wr').checked,
     cci: document.getElementById('chk-cci').checked,
@@ -5851,6 +5861,7 @@ function applyConfig(cfg) {
   chkGap.checked = cfg.gap !== false;
   STATE.gapEnabled = cfg.gap !== false;
   // 新指标面板 / 复权 / 对数轴 / 参数
+  document.getElementById('chk-annual-ma').checked = cfg.annualMa !== false;
   document.getElementById('chk-boll').checked = !!cfg.boll;
   document.getElementById('chk-wr').checked = !!cfg.wr;
   document.getElementById('chk-cci').checked = !!cfg.cci;
@@ -7057,7 +7068,19 @@ function chipBandFor(chartW, gridLeft) {
 /** MA 三条线的配色 (与线、tooltip、图例共用一处, 避免图例色与线色漂移)。
  *  取当前主题计算值, 每次调用都重新读 (主题切换后立即生效)。 */
 function maLineColors() {
-  return [C().ma5, C().ma10, C().ma20];
+  const colors = [C().ma5, C().ma10, C().ma20];
+  if (STATE.period !== '1d') return colors;
+  const dailyColors = { 10: C().dailyMa10, [ANNUAL_MA_PERIOD]: C().annualMa };
+  return STATE.maPeriods.map((period, i) => dailyColors[period] || colors[i]);
+}
+
+function annualMaEnabled() {
+  return STATE.period === '1d' && document.getElementById('chk-annual-ma').checked;
+}
+
+function isRepeatedAnnualMa(index) {
+  return STATE.period === '1d' && STATE.maPeriods[index] === ANNUAL_MA_PERIOD
+    && index !== STATE.maPeriods.indexOf(ANNUAL_MA_PERIOD);
 }
 
 function calcGridLayout(panels, chipOn, chipBand) {
@@ -7160,22 +7183,24 @@ function cachedPatterns(klines) {
   return vals;
 }
 
-/** 生效的 MA/BOLL 序列: 自定义参数 → 客户端重算; 否则用服务器列 (带缓存) */
+/** 生效的 MA/BOLL 序列 (带缓存)。年线和自定义参数用含预热收盘价的窗口计算。 */
 function effectiveMaBoll(klines) {
   const seed = STATE.klineData?.warmup_closes;
   const skip = seed?.length || 0;
+  const showAnnualMa = annualMaEnabled() && !STATE.maPeriods.includes(ANNUAL_MA_PERIOD);
   const key = STATE.symbol + ':' + STATE.period + ':' + klines.length + ':'
     + (klines.length ? String(klines[klines.length - 1].close) : '') + ':'
-    + STATE.maPeriods.join(',') + ':' + STATE.bollParams.n + ',' + STATE.bollParams.k;
+    + STATE.maPeriods.join(',') + ':' + STATE.bollParams.n + ',' + STATE.bollParams.k + ':' + showAnnualMa;
   if (STATE._maCache?.key === key && STATE._maCache.klines === klines && STATE._maCache.seed === seed) return STATE._maCache.val;
   const customMa = JSON.stringify(STATE.maPeriods) !== JSON.stringify([5, 10, 20]);
   const customBoll = STATE.bollParams.n !== 20 || STATE.bollParams.k !== 2;
-  const closes = customMa || customBoll ? (seed || []).concat(klines.map(k => k.close)) : null;
+  const closes = customMa || customBoll || showAnnualMa ? (seed || []).concat(klines.map(k => k.close)) : null;
   const boll = customBoll ? clientBoll(closes, STATE.bollParams.n, STATE.bollParams.k) : null;
   const val = {
     ma: customMa
       ? STATE.maPeriods.map(n => clientSma(closes, n).slice(skip))
       : [klines.map(k => k.ma5), klines.map(k => k.ma10), klines.map(k => k.ma20)],
+    annualMa: showAnnualMa ? clientSma(closes, ANNUAL_MA_PERIOD).slice(skip) : null,
     boll: customBoll ? { mid: boll.mid.slice(skip), up: boll.up.slice(skip), low: boll.low.slice(skip) }
       : { mid: klines.map(k => k.boll_mid), up: klines.map(k => k.boll_up), low: klines.map(k => k.boll_low) },
   };
@@ -7264,8 +7289,10 @@ function updateChart(reTheme) {
   const ohlc = klines.map((k) => buildOhlcPoint(k, impulseOn));
   const vols = klines.map((k) => buildVolPoint(k));
   const eff = effectiveMaBoll(klines);
-  const maDefs = eff.ma.map((arr, i) => ({ name: `MA${STATE.maPeriods[i]}`, data: arr }));
   const maColors = maLineColors();
+  const maDefs = eff.ma.map((data, i) => ({ name: `MA${STATE.maPeriods[i]}`, data, color: maColors[i] }))
+    .filter((_, i) => !isRepeatedAnnualMa(i));
+  if (eff.annualMa) maDefs.push({ name: ANNUAL_MA_NAME, data: eff.annualMa, color: C().annualMa });
 
   const series = [];
 
@@ -7324,10 +7351,10 @@ function updateChart(reTheme) {
     series.push({ id: 'segment-focus', type: 'scatter', data: anchors, symbolSize: 0, silent: true,
       tooltip: { show: false }, xAxisIndex: 0, yAxisIndex: 0 });
   }
-  maDefs.forEach((d, i) => {
-    series.push({ name: d.name, type: 'line', xAxisIndex: 0, yAxisIndex: 0, data: d.data,
-      symbol: 'none', smooth: true, lineStyle: { color: maColors[i], width: 1 },
-      itemStyle: { color: maColors[i] } });
+  maDefs.forEach(({ name, data, color }) => {
+    const width = STATE.period === '1d' && name === ANNUAL_MA_NAME ? 2 : 1;
+    series.push({ name, type: 'line', xAxisIndex: 0, yAxisIndex: 0, data,
+      symbol: 'none', smooth: true, lineStyle: { color, width }, itemStyle: { color } });
   });
 
   // ── BOLL(N,K) 主图叠加 ──
@@ -7593,18 +7620,26 @@ function updateChart(reTheme) {
         const chgHtml = chgPct != null
           ? ` <span style="color:${chgPct>=0?C().up:C().down}">${chgPct>=0?'+':''}${chgPct.toFixed(2)}%</span>` : '';
         const effTip = effectiveMaBoll(klines);
-        const maLabels = STATE.maPeriods.map((n, i) =>
-          `MA${n} <span style="color:${maColors[i] || C().ma5}">${pf(effTip.ma[i][idx])}</span>`).join(' ');
+        const maLabels = [];
+        STATE.maPeriods.forEach((n, i) => {
+          if (!isRepeatedAnnualMa(i)) {
+            maLabels.push(`MA${n} <span style="color:${maColors[i] || C().ma5}">${pf(effTip.ma[i][idx])}</span>`);
+          }
+        });
+        const annualLabel = effTip.annualMa
+          ? `${ANNUAL_MA_NAME} <span style="color:${C().annualMa}">${pf(effTip.annualMa[idx])}</span>` : '';
         const volAmt = `量 ${fmtVolume(k.volume)} 额 ${k.amount!=null?(k.amount/1e8).toFixed(2):'—'}亿`;
         if (phoneTip) {
           // 手机: 一行两个字段 (一行四个在 390px 上必溢出), 指标 extras 逐项独占一行
           html += `<div>开 ${cfn(k.open)} 高 ${cfn(k.high)}</div>`;
           html += `<div>低 ${cfn(k.low)} 收 ${cfn(k.close)}${chgHtml}</div>`;
           html += `<div>${volAmt}</div>`;
-          html += `<div>${maLabels}</div>`;
+          html += `<div>${maLabels.join(' ')}</div>`;
+          if (annualLabel) html += `<div>${annualLabel}</div>`;
         } else {
           html += `<div>开 ${cfn(k.open)} 高 ${cfn(k.high)} 低 ${cfn(k.low)} 收 ${cfn(k.close)}${chgHtml}</div>`;
-          html += `<div>${maLabels}</div>`;
+          if (annualLabel) maLabels.push(annualLabel);
+          html += `<div>${maLabels.join(' ')}</div>`;
           html += `<div>${volAmt}</div>`;
         }
         if (document.getElementById('chk-macd').checked) {
@@ -7910,6 +7945,8 @@ function applyPeriodUI(period) {
   if (lblImpulse) lblImpulse.style.display = isElderPeriod(period) ? '' : 'none';
   const lblChannel = document.getElementById('lbl-channel');
   if (lblChannel) lblChannel.style.display = isElderPeriod(period) ? '' : 'none';
+  const lblAnnualMa = document.getElementById('lbl-annual-ma');
+  if (lblAnnualMa) lblAnnualMa.style.display = period === '1d' ? '' : 'none';
   const lblGap = document.getElementById('lbl-gap');
   if (lblGap) {
     const showGap = typeof GapScanner !== 'undefined' && GapScanner.isGapPeriod(period);
@@ -8636,7 +8673,7 @@ function paintLegend(c2, dctx, hoverBoxes) {
   const hasVolume = document.getElementById('chk-volume').checked;
   const panels = getIndicatorPanels();
   const startGi = hasVolume ? 2 : 1;
-  if (!STATE._gridRects || STATE._gridRects.length <= startGi) return;
+  if (!STATE._gridRects?.[0]) return;
 
   // 面板内绘制: 文本放网格左上角内侧, 加半透明底衬; 超宽按词截断
   const put = (gi, text, fill, yOff) => {
@@ -8703,13 +8740,22 @@ function paintLegend(c2, dctx, hoverBoxes) {
   };
 
   c2.font = '11px monospace';
-  // 主图: MA + BOLL —— 每段用自己的线色 (MA5/10/20 见 maLineColors, BOLL 见 C().boll)
+  // 主图: MA / 年线 / BOLL，每段用自己的线色。
   const eff = effectiveMaBoll(klines);
   const maFills = maLineColors();
-  const mainSegs = STATE.maPeriods.map((p, i) => ({
-    text: `MA${p} ${fmt3(eff.ma[i][endIdx])}`,
-    fill: maFills[i] || C().ma5,
-  }));
+  const mainSegs = [];
+  let annualSeg;
+  STATE.maPeriods.forEach((p, i) => {
+    if (!isRepeatedAnnualMa(i)) {
+      const seg = { text: `MA${p} ${fmt3(eff.ma[i][endIdx])}`, fill: maFills[i] || C().ma5 };
+      mainSegs.push(seg);
+      if (STATE.period === '1d' && p === ANNUAL_MA_PERIOD) annualSeg = seg;
+    }
+  });
+  if (eff.annualMa) {
+    annualSeg = { text: `${ANNUAL_MA_NAME} ${fmt3(eff.annualMa[endIdx])}`, fill: C().annualMa };
+    mainSegs.push(annualSeg);
+  }
   if (document.getElementById('chk-boll').checked) {
     mainSegs.push({
       text: `BOLL ${fmt3(eff.boll.up[endIdx])}/${fmt3(eff.boll.mid[endIdx])}/${fmt3(eff.boll.low[endIdx])}`,
@@ -8717,7 +8763,15 @@ function paintLegend(c2, dctx, hoverBoxes) {
     });
   }
   // 主图图例行在周期标题之下 (行位共用 mainRowOffsets: 标题占上面一行, 这里留 5px 空隙)
-  putSegs(0, mainSegs, mainRowOffsets(STATE._gridRects[0].top).legend);
+  const { top, left, right } = STATE._gridRects[0];
+  const legendY = mainRowOffsets(top).legend;
+  const annualIndex = mainSegs.indexOf(annualSeg);
+  // 窄屏或筹码带占宽时，避免末尾的 MA250 被图例截掉。
+  const wrapAnnual = annualIndex >= 0
+    && c2.measureText(mainSegs.slice(0, annualIndex + 1).map(seg => seg.text).join(SEG_GAP)).width > right - left - 14;
+  if (wrapAnnual) mainSegs.splice(annualIndex, 1);
+  putSegs(0, mainSegs, legendY);
+  if (wrapAnnual) putSegs(0, [annualSeg], legendY + ROW_PITCH);
 
   // 面板图例: 段色与各 series 的 lineStyle.color 一一对应 (见 updateChart 里的指标构建)
   const valSegs = {

@@ -19,7 +19,8 @@ if str(_VISUAL_DIR) not in sys.path:
 THEME_CSS = _VISUAL_DIR / "static" / "css" / "theme.css"
 INDEX_HTML = _VISUAL_DIR / "static" / "index.html"
 
-MAIN_LINE_TOKENS = ("--chart-ink", "--chart-amber", "--chart-rose", "--chart-boll")
+MAIN_LINE_TOKENS = ("--chart-ink", "--chart-amber", "--chart-rose", "--chart-boll",
+                    "--chart-daily-ma10", "--chart-annual-ma")
 
 
 def _theme_blocks():

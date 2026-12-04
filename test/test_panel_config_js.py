@@ -156,8 +156,9 @@ class PanelBarStaticTest(unittest.TestCase):
         self.assertIn("checkDefaults()", load)
         self.assertIn("splitCfg(readCfg(CFG_KEY)).rest", load,
                       "共享键的勾选必须切掉, 否则手机首用会吃进桌面的 info:true")
-        self.assertIn("return isPhoneUi() ? { info: false } : {};",
-                      _extract_fn(self.src, "checkDefaults"), "手机首用: 基本信息默认折叠")
+        defaults = _extract_fn(self.src, "checkDefaults")
+        self.assertIn("info: false", defaults, "手机首用: 基本信息默认折叠")
+        self.assertIn("annualMa: true", defaults, "手机首用: 年线默认显示")
         # 手机: 勾选 = 设备默认 < 本机手机键, 永不吃服务端/共享键的勾选
         self.assertIn("checkDefaults(), localChecksCfg()", _extract_fn(self.src, "syncPanelConfigWithServer"))
 

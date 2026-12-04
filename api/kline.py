@@ -493,6 +493,32 @@ def _segment_history(symbol, period, adjust, lower, upper, retention, now):
     return frame
 
 
+def _extend_segment_daily_warmup(frame, symbol, adjust, now, missing):
+    """补齐下钻首柱之前的预热，保留原有可见窗口和右侧行情。"""
+    listing = _listing_day(symbol)
+    cursor = frame.index[0]
+    anchor_close = frame["close"].iloc[0]
+    pages = []
+    while missing > 0 and (listing is None or cursor.date() > listing):
+        end = (cursor + timedelta(days=1, milliseconds=-1)).replace(tzinfo=now.tzinfo)
+        try:
+            page = fetch_af_history(symbol, "1d", missing + 1, adjust, int(end.timestamp() * 1000))
+        except Exception as exc:
+            log.warning("下钻日K预热补取失败 %s: %s", symbol, _sanitize_error(exc))
+            break
+        if page is None or cursor not in page.index or not _history_close_matches(page.at[cursor, "close"], anchor_close):
+            # 只拼接收盘价能对齐的历史。预热不可用时仍可用已有行情下钻。
+            break
+        older = page.loc[:cursor].iloc[:-1].tail(missing)
+        if older.empty:
+            break
+        pages.append(older)
+        cursor = older.index[0]
+        anchor_close = older["close"].iloc[0]
+        missing -= len(older)
+    return pd.concat([*reversed(pages), frame]) if pages else frame
+
+
 def _segment_sessions(market, day, zone, schedule_end):
     if market == "cn":
         return market_hours.trading_sessions(datetime.combine(day, clock_time.min))
@@ -857,6 +883,11 @@ def _segment_kline_response(symbol, period, adjust):
         pad = max(SEGMENT_CONTEXT_BARS, (right - left + 4) // 5)
         start = max(0, left - pad)
         stop = min(len(frame), right + pad)
+        if period == "1d" and start < SEGMENT_WARMUP_BARS:
+            count = len(frame)
+            frame = _extend_segment_daily_warmup(frame, symbol, adjust, now, SEGMENT_WARMUP_BARS - start)
+            added = len(frame) - count
+            left, right, start, stop = left + added, right + added, start + added, stop + added
         seed = max(0, start - SEGMENT_WARMUP_BARS)
         computed, indicators = compute_all_indicators(frame.iloc[seed:stop], period, serialize=False)
         rows = serialize_bars(computed.tail(stop - start), period, packed=True)

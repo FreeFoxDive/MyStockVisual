@@ -465,6 +465,54 @@ class DrawRepaintBehaviorTest(unittest.TestCase):
         self.assertEqual(out[4]["painted"], ["d1", "d2"] * 3, "三次都完整画出")
 
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
+    def test_live_annual_ma_and_drawings_share_one_repaint(self):
+        script = "\n".join(_extract_fn(self.src, fn) for fn in (
+            "requestBarPatchDraw", "patchLastBarOnChart", "redrawDrawings",
+        )) + r"""
+const assert = require('node:assert/strict');
+const ANNUAL_MA_PERIOD = 250, ANNUAL_MA_NAME = 'MA250';
+const queue = [];
+const requestAnimationFrame = callback => queue.push(callback);
+const klines = [{ date: '2026-12-02', close: 13 }];
+const STATE = {
+  symbol: '600000.SH', period: '1d', adjust: 'forward', maPeriods: [5, 10, 20],
+  klineData: { symbol: '600000.SH', period: '1d', klines },
+  _drawnKlineWindow: { key: 'chart', dates: [klines[0].date] },
+};
+const chartWindowKey = () => 'chart';
+const isElderPeriod = () => true;
+const noop = () => {};
+const C = noop, layoutPriceTagSlots = noop, buildKlineMarkLines = noop;
+const buildGapMarkArea = noop, buildFutureZoneMarkArea = noop, mergeFutureZone = noop;
+const buildVolPoint = noop, patchIndicatorLastPoints = noop;
+const buildOhlcPoint = bar => bar.close;
+const effectiveMaBoll = () => ({ annualMa: [12.125] });
+let painted = 0;
+function _renderDrawingsNow() { painted++; }
+
+for (const [annual, drawings, expected] of [
+  [true, [{ type: 'rect' }], 1], [true, [], 1], [false, [{ type: 'poly' }], 1], [false, [], 0],
+]) {
+  painted = 0;
+  STATE.draw = { visible: true, drawings, _retry: 0 };
+  const series = [{ name: 'K线', data: [12] }];
+  if (annual) series.push({ name: ANNUAL_MA_NAME, data: [12] });
+  STATE.chart = {
+    getOption: () => ({ series }),
+    setOption: patch => patch.series.forEach(s => Object.assign(series.find(old => old.name === s.name), s)),
+  };
+  requestBarPatchDraw();
+  requestBarPatchDraw();
+  for (let i = 0; queue.length && i < 4; i++) queue.shift()();
+  assert.equal(queue.length, 0);
+  assert.equal(painted, expected, JSON.stringify({ annual, drawings }));
+  assert.equal(series[0].data[0], 13);
+  if (annual) assert.equal(series[1].data[0], 12.125);
+}
+"""
+        subprocess.run(["node", "-e", script], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
     def test_retries_are_bounded(self):
         out = self._run([{"flush": False, "redraw": True, "frames": 20}])
         self.assertEqual(out[0]["frames"], 4, "首次 + 3 次补绘后停止, 不空转")

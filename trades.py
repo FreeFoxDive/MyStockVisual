@@ -932,7 +932,7 @@ def delete_search_history(user_id, symbol):
 # 白名单与前端 saveConfig() 对齐; 未知键一律丢弃, 避免把任意 JSON 存进账号。
 PANEL_CONFIG_BOOL_KEYS = (
     "volume", "macd", "kdj", "rsi", "atr", "obv", "chip", "info", "depth",
-    "tipRsi", "tipKdj", "tipAtr", "impulse", "channel", "gap", "boll",
+    "tipRsi", "tipKdj", "tipAtr", "impulse", "channel", "gap", "boll", "annualMa",
     "wr", "cci", "bias", "dmi", "cross", "patterns", "logScale", "risk",
     "periodMore", "indMore", "polyNumbers",
 )

@@ -231,6 +231,7 @@ const dates = Array.from({ length: 30 }, (_, i) => 'D' + i);
 const klines = dates.map(date => ({ date, open: 2, close: 3, low: 1, high: 4 }));
 const data = { symbol: 'ABC', period: '1d', klines };
 const STATE = { chart, symbol: data.symbol, period: '1d', adjust: 'forward', klineData: data };
+const ANNUAL_MA_NAME = 'MA250';
 const C = () => ({ predictFill: '#e9f3ff', predictBorder: '#3588dd', text: '#777' });
 const chartWindowKey = () => 'daily';
 const layoutPriceTagSlots = () => {};

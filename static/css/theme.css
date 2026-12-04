@@ -55,6 +55,9 @@
   --chart-ink: #1a1a1a;
   --chart-amber: #d4a017;
   --chart-rose: #c2185b;
+  /* 日 K 的 MA10 和 MA250 用深浅不同的黄色，亮色主题下压暗以便读数。 */
+  --chart-daily-ma10: #795226;
+  --chart-annual-ma: #937000;
   --chart-atr: #888888;
   --chart-boll: #00838f;
   --chart-halt: #999999;
@@ -133,6 +136,8 @@
   --chart-ink: #eeeeee;
   --chart-amber: #f5c542;
   --chart-rose: #e84698;
+  --chart-daily-ma10: #b68a2b;
+  --chart-annual-ma: #f5e642;
   --chart-atr: #5a5a5a;
   --chart-boll: #4dd0e1;
   --chart-halt: #7a7e88;

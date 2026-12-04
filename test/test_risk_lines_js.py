@@ -216,12 +216,14 @@ class RiskLinesBehaviorTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
     def test_compact_history_keeps_indicators_trade_dates_and_symbol_identity(self):
         script = "\n".join(_extract_fn(self.src, name) for name in (
-            "chartWarmup", "clientSma", "clientBoll", "effectiveMaBoll", "matchBarIndex",
+            "chartWarmup", "clientSma", "clientBoll", "effectiveMaBoll", "annualMaEnabled", "matchBarIndex",
             "normalizeChartSymbol", "chartWindowKey", "loadOlderKlines",
             "readOlderKlinePage", "prependOlderKlinePage", "rebuildHistoryIndicators",
             *self.history_helpers,
         )) + """
 const assert = require('node:assert/strict');
+const ANNUAL_MA_PERIOD = 250;
+const document = {getElementById: id => id === 'chk-annual-ma' ? { checked: true } : null};
 const all = Array.from({length: 1006}, (_, i) => i + 1);
 const bars = all.slice(-300).map(close => ({close}));
 const STATE = {symbol: normalizeChartSymbol('002935'), period: '1d', adjust: 'forward',
@@ -231,8 +233,11 @@ STATE.klineData = {symbol: '002935.SZ', period: '1d', meta: {adjust: 'forward'},
 bars[0].date = '2026-11-25';
 const out = effectiveMaBoll(bars);
 assert.deepEqual(out.ma[2], clientSma(all, 250).slice(-300));
+assert.equal(out.annualMa, null);
 assert.deepEqual(out.boll, Object.fromEntries(Object.entries(clientBoll(all, 250, 2))
   .map(([key, values]) => [key, values.slice(-300)])));
+STATE.maPeriods = [5, 10, 20];
+assert.equal(effectiveMaBoll(bars).annualMa[0], 582.5);
 assert.deepEqual(chartWarmup(STATE.klineData, 1), all.slice(-548, -299));
 assert.equal(matchBarIndex(['2026-11-25'], '2026-11-24', '1d'), -1);
 assert.equal(matchBarIndex(['2026-11-27'], '2026-11-23', '1w'), 0);
@@ -248,12 +253,12 @@ const fetch = async url => {
   return {ok: true, json: async () => ({symbol: '002935.SZ', period: '1d', meta: {adjust: 'forward'},
     has_more: true, warmup_closes: all.slice(-550, -301)})};
 };
-const document = {getElementById: () => null};
 function unpackChartRows() { return older; }
 function renderFetchedKline() {}
 function fetchPremium() {}
 loadOlderKlines().then(() => {
   assert.deepEqual(STATE.klineData.klines[0], older[0]);
+  assert.deepEqual(effectiveMaBoll(STATE.klineData.klines).annualMa.slice(0, 2), [581.5, 582.5]);
   assert.equal(matchBarIndex(STATE.klineData.klines.map(bar => bar.date), '2026-11-24', '1d'), 0);
 });
 """

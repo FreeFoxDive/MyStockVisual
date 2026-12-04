@@ -567,8 +567,9 @@ process.stdout.write(JSON.stringify([
     def test_legend_row_sits_below_title_row(self):
         """MA/BOLL 图例行不能再写死 31: 它必须落在标题行下面一行。"""
         legend = self.src[self.src.index("function paintLegend"):self.src.index("function _renderDrawingsNow")]
-        self.assertIn("putSegs(0, mainSegs, mainRowOffsets(STATE._gridRects[0].top).legend)", legend,
-                      "图例行没用共享行位 (会和周期标题叠在一起)")
+        self.assertIn("const legendY = mainRowOffsets(top).legend;", legend)
+        self.assertIn("putSegs(0, mainSegs, legendY)", legend, "首行图例须使用共享行位")
+        self.assertIn("putSegs(0, [annualSeg], legendY + ROW_PITCH)", legend, "换行后的年线须在首行图例下方")
         self.assertNotIn("putSegs(0, mainSegs, 31)", legend, "旧的写死行位应已移除")
 
 

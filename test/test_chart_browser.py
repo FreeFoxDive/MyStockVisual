@@ -268,6 +268,8 @@ class ChartBrowserTest(unittest.TestCase):
                         "meta": {"adjust": "forward", "session_phase": "closed"},
                     }
                     if source_period := request.args.get("source_period"):
+                        if period == "1d":
+                            payload["warmup_closes"] = [10.1] * 249
                         if trades.DRAWING_PARENT_PERIODS.get(source_period) == period:
                             assert request.args["segment_exact"] == "1"
                             payload["segment_window"] = {"first": request.args["segment_start"],
@@ -335,6 +337,7 @@ class ChartBrowserTest(unittest.TestCase):
                         row[3:5] = [10.2, 9.8]
                 return jsonify(symbol=symbol, name=symbol, period=request.args.get("period", "1d"),
                                fields=["date", "open", "close", "high", "low", "volume", "amount"],
+                               warmup_closes=[10.1] * 249 if symbol == "600002.SH" else [],
                                rows=rows, meta={"adjust": "forward", "last_trade_date": "2026-10-15",
                                                 "session_phase": "closed"}, count=len(rows), has_more=False)
             if path == "/api/kline/deferred" and symbol == drill_symbol:

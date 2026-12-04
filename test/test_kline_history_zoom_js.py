@@ -56,6 +56,7 @@ Object.assign(globalThis, {
   initDrawEvents: noop, bindChartWheelPan: noop, requestAnimationFrame: setImmediate,
 });
 const nextFrame = () => new Promise(resolve => setImmediate(resolve));
+const ANNUAL_MA_NAME = 'MA250';
 let onKeyDown;
 document.addEventListener = (type, listener) => { if (type === 'keydown') onKeyDown = listener; };
 vm.runInThisContext(html.match(/^  const PERIOD_KEYS = [\s\S]*?^  \}\);/m)[0]);

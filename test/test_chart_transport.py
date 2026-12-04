@@ -26,11 +26,13 @@ class ChartTransportTest(unittest.TestCase):
     def setUp(self):
         self.app = Flask(__name__)
 
-    def segment_request(self, source, period, start, end, symbol="600002.SH", *, exact=False, include_next=False):
+    def segment_request(self, source, period, start, end, symbol="600002.SH", *,
+                        exact=False, include_next=False, adjust="forward"):
         with self.app.test_request_context("/api/kline", query_string={
             "symbol": symbol, "period": period, "source_period": source,
             "segment_start": start, "segment_end": end, "segment_exact": "1" if exact else "0",
             "segment_next": "1" if include_next else "0",
+            "adjust": adjust,
         }):
             return kline.kline()
 
@@ -103,7 +105,7 @@ class ChartTransportTest(unittest.TestCase):
                 anchors = saved or dates[1:3]
                 with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2, 16)), \
                      patch.object(kline, "fetch_kline_ex", return_value=(frame, "stock", "daily_chart")), \
-                     patch.object(kline, "peek_instrument_meta", return_value=None), \
+                     patch.object(kline, "peek_instrument_meta", return_value={"listing_date": dates[0]}), \
                      patch.object(kline, "_segment_history", return_value=frame) as history:
                     response = self.segment_request(child, parent, *anchors, exact=True)
                     self.assertEqual(response.status_code, 200, response.get_json())
@@ -351,7 +353,7 @@ class ChartTransportTest(unittest.TestCase):
         frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
         with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2)), \
              patch.object(kline, "fetch_kline_ex", return_value=(frame, "stock", "daily_chart")), \
-             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "peek_instrument_meta", return_value={"listing_date": "2026-09-25"}), \
              patch.object(kline, "fetch_af_history") as upstream:
             response = self.segment_request("1w", "1d", "2026-10-04", "2026-10-11")
         self.assertEqual(response.status_code, 200, response.get_json())
@@ -362,13 +364,57 @@ class ChartTransportTest(unittest.TestCase):
         self.assertEqual((rows[0][0], rows[-1][0]), ("2026-09-25", "2026-10-26"))
         upstream.assert_not_called()
 
+    def test_segment_daily_preloads_ma250_before_the_local_window(self):
+        dates = pd.bdate_range("2020-01-02", periods=1600)
+        closes = pd.Series(range(1, len(dates) + 1), index=dates, dtype=float)
+        frame = pd.DataFrame(dict(open=closes, high=closes + 1, low=closes - 1,
+                                  close=closes, volume=100, amount=closes * 100))
+        local = frame.tail(kline.DAILY_COUNT)
+        target = local.index[100].date().isoformat()
+
+        def provider(symbol, period, count, adjust, end_time):
+            self.assertEqual((symbol, period, adjust), ("600002.SH", "1d", "hfq"))
+            end = pd.Timestamp(end_time, unit="ms", tz="Asia/Shanghai").tz_localize(None)
+            return frame.loc[:end].tail(min(count, 101))  # 模拟上游返回短页。
+
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2)), \
+             patch.object(kline, "fetch_kline_ex", return_value=(local, "stock", "alphafeed")), \
+             patch.object(kline, "peek_instrument_meta", return_value={"listing_date": "2020-01-02"}), \
+             patch.object(kline, "fetch_af_history", side_effect=provider) as upstream:
+            response = self.segment_request("1w", "1d", target, target, exact=True, adjust="hfq")
+            self.assertEqual(response.status_code, 200, response.get_json())
+            data = response.get_json()
+            self.assertEqual(data["segment_window"], {"first": target, "last": target}, data)
+            self.assertEqual(data["rows"][0][0], local.index[0].date().isoformat())
+            self.assertEqual(upstream.call_count, 3)
+            seed = data["warmup_closes"]
+            self.assertEqual(seed, closes.iloc[-len(local) - 249:-len(local)].tolist())
+            index = data["fields"].index("close")
+            through_target = seed + [row[index] for row in data["rows"] if row[0] <= target]
+            self.assertEqual(sum(through_target[-250:]) / 250, closes.loc[:target].tail(250).mean())
+
+            recent = local.index[600].date().isoformat()
+            response = self.segment_request("1w", "1d", recent, recent, exact=True, adjust="hfq")
+            self.assertEqual(response.status_code, 200, response.get_json())
+            self.assertEqual(len(response.get_json()["warmup_closes"]), 249)
+            self.assertEqual(upstream.call_count, 3)
+
+            upstream.side_effect = None
+            upstream.return_value = frame.loc[:local.index[0]].tail(250) * 2
+            response = self.segment_request("1w", "1d", target, target, exact=True, adjust="hfq")
+            self.assertEqual(response.status_code, 200, response.get_json())
+            mismatched = response.get_json()
+            self.assertEqual(mismatched["warmup_closes"], [])
+            self.assertEqual([(row[0], row[index]) for row in mismatched["rows"]],
+                             [(row[0], row[index]) for row in data["rows"]])
+
     def test_segment_week_with_truncated_daily_cache_fetches_missing_sessions(self):
         dates = pd.bdate_range("2026-11-09", "2026-11-30")
         frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
         partial = frame.loc[:"2026-11-23"]
         with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2)), \
              patch.object(kline, "fetch_kline_ex", return_value=(partial, "ETF", "daily_chart")), \
-             patch.object(kline, "peek_instrument_meta", return_value=None), \
+             patch.object(kline, "peek_instrument_meta", return_value={"listing_date": "2026-11-09"}), \
              patch.object(kline, "fetch_af_history", side_effect=[partial, frame]) as upstream:
             args = ("1w", "1d", "2026-11-20", "2026-11-27", "510300.SH")
             self.assertEqual(self.segment_request(*args).status_code, 404)
