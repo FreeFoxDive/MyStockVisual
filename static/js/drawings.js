@@ -199,16 +199,37 @@
     return Math.hypot(px - qx, py - qy);
   }
 
-  /** Liang-Barsky 线段裁剪到矩形; 完全在外返回 null。 */
-  function clipSeg(x1, y1, x2, y2, r) {
+  /** Liang-Barsky 线段裁剪到矩形，完全在外返回 null。requireLength 排除点接触。 */
+  function clipSeg(x1, y1, x2, y2, r, requireLength = false) {
     var t0 = 0, t1 = 1, dx = x2 - x1, dy = y2 - y1;
+    var enterEdge = -1, exitEdge = -1;
     var p = [-dx, dx, -dy, dy];
     var q = [x1 - r.left, r.right - x1, y1 - r.top, r.bottom - y1];
     for (var i = 0; i < 4; i++) {
       if (p[i] === 0) { if (q[i] < 0) return null; continue; }
       var t = q[i] / p[i];
-      if (p[i] < 0) { if (t > t1) return null; if (t > t0) t0 = t; }
-      else { if (t < t0) return null; if (t < t1) t1 = t; }
+      if (p[i] < 0) {
+        if (t > t1) return null;
+        if (t > t0) {
+          t0 = t;
+          enterEdge = i;
+        }
+      } else {
+        if (t < t0) return null;
+        if (t < t1) {
+          t1 = t;
+          exitEdge = i;
+        }
+      }
+    }
+    if (requireLength) {
+      if (t0 === t1 || (dx === 0 && dy === 0)) return null;
+      if (enterEdge >= 0 && exitEdge >= 0 && (enterEdge < 2) !== (exitEdge < 2)) {
+        // 进出点位于相邻边时，角点接触可能因两轴的舍入误差产生极短交段。
+        const xRoundoff = Number.EPSILON * Math.max(Math.abs(x1), Math.abs(x2)) / Math.abs(dx);
+        const yRoundoff = Number.EPSILON * Math.max(Math.abs(y1), Math.abs(y2)) / Math.abs(dy);
+        if (t1 - t0 <= xRoundoff + yRoundoff) return null;
+      }
     }
     return [x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy];
   }
@@ -504,16 +525,27 @@
       || comparePolyPoints(a.end, b.end) || a.index - b.index);
   }
 
+  function overlapsMoreThanHalf(min, max, low, high) {
+    const span = max - min;
+    const overlap = Math.min(max, high) - Math.max(min, low);
+    if (overlap === span) return span > 0;
+    // 小数坐标相减时，避免舍入误差把恰好一半算成超过一半。
+    const roundoff = Number.EPSILON * Math.max(Math.abs(min), Math.abs(max));
+    return overlap - span / 2 > roundoff;
+  }
+
   function polySegments(d, ctx, regions) {
     return polySegmentsInTimeOrder(d, ctx).map(({ start, end, sameTime }, index) => {
       const delta = end.p - start.p;
       const dir = sameTime ? 0 : Math.sign(delta);
-      // 有日期但未加载的端点只有相对顺序，无法量出落在框内的高度。
-      const insideZhongshu = delta !== 0 &&
+      // 有日期但未加载的端点只有估算位置，无法准确判断是否相交。
+      const insideZhongshu =
         (start.loaded || !start.date) && (end.loaded || !end.date) && regions.some(region => {
           const { left, right, low, high } = region;
-          const clipped = clipSeg(start.i, start.p, end.i, end.p, { left, right, top: low, bottom: high });
-          return clipped && Math.abs((clipped[3] - clipped[1]) / delta) >= 0.5 - 1e-12;
+          if (!clipSeg(start.i, start.p, end.i, end.p, { left, right, top: low, bottom: high }, true)) return false;
+          // 相交后，分别计算整段在时间轴和价格轴上的重叠。
+          return overlapsMoreThanHalf(start.i, end.i, left, right)
+            || overlapsMoreThanHalf(Math.min(start.p, end.p), Math.max(start.p, end.p), low, high);
         });
       return { number: index + 1, start, end, delta, dir, insideZhongshu };
     });

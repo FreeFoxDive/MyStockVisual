@@ -38,7 +38,7 @@ const dr = STATE.draw;
 const ctx = drawCtx(), P = drawMapper();
 const point = (i, p) => Drawings.pointFromIdx(i, p, ctx.dateMap, ctx.n);
 const rect = Drawings.createDrawing('rect', [point(0,7), point(4,26)]);
-const poly = Drawings.createDrawing('poly', [point(0,23), point(4,25)]);
+const poly = Drawings.createDrawing('poly', [point(0,23), point(4,30)]);
 dr.drawings = [rect, poly];
 function move(x,y) {
   dr._zhongshuPointer = {offsetX:x, offsetY:y};
@@ -49,12 +49,13 @@ const x = P.x(2);
 chart.dispatchAction({type:'updateAxisPointer', x, y:P.y(20), currTrigger:'mousemove'});
 assert(move(x, P.y(20)), '同列空白处显示，十字线不拦截');
 assert.equal(prices.textContent, '高点 26.000　低点 7.000');
+// 折线的价格重叠不到一半，时间重叠覆盖整段。
 assert.match(list.innerHTML, /折线 1.*第 1 段/);
 assert(!move(x, P.y(12)), '实体覆盖');
 assert(!move(x, P.y(17)), '影线覆盖');
 assert(move(x + 10, P.y(17)), '影线旁仍是空白');
 assert(!move(x, P.y(22)), '静默指标线覆盖');
-assert(!move(x, P.y(24)), '手绘折线覆盖');
+assert(!move(P.x(1), P.y(24.75)), '手绘折线覆盖');
 dr.selectedId = rect.id;
 assert(!move(P.x(4)-3, P.y(26)+3), '中枢自身的选中手柄覆盖');
 dr._hoverBoxes = [{left:x-10, right:x+10, top:P.y(20)-5, bottom:P.y(20)+5}];

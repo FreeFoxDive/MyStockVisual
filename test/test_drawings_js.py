@@ -628,39 +628,91 @@ class TestDrawingsSmart(unittest.TestCase):
         for key in ("missing", "zeroBase", "future"):
             self.assertNotIn("divergence", out[key])
 
-    def test_zhongshu_clips_both_axes_and_groups_each_polyline(self):
+    def test_zhongshu_checks_axis_overlaps_and_groups_each_polyline(self):
         out = run_expr("""(() => {
           const bars = makeK();
+          bars.push({date: '2026-01-11'});
           const ctx = {bars, n: bars.length, dateMap: D.buildDateIndexMap(bars)};
           const make = (type, pairs, extra) => D.createDrawing(type,
             pairs.map(([i, p]) => D.pointFromIdx(i, p, ctx.dateMap, ctx.n)), extra);
-          const line = make('poly', [[0, 10], [8, 18]]);
+          const line = make('poly', [[0, 10], [10, 20]]);
           const second = make('poly', [[1, 11], [5, 15], [9, 19]]);
           const flat = make('poly', [[1, 14], [9, 14]]);
           const descending = make('poly', [[8, 10], [0, 18]]);
           const vertical = make('poly', [[4, 8], [4, 16]]);
+          const point = make('poly', [[4, 14], [4, 14]]);
           const rect = (pairs, extra) => make('rect', pairs, extra);
-          const exact = rect([[6, 12], [2, 16]]);
-          const below = rect([[2, 12], [6, 15.999]]);
-          const narrow = rect([[5, 10], [6, 18]]);
+          const wide = rect([[9, 15], [1, 12]]);
+          const tall = rect([[2, 11], [5, 19]]);
+          const exact = rect([[1, 11], [6, 16]]);
+          const below = rect([[2, 12], [6, 16]]);
+          const noWidthHit = rect([[0, 19], [8, 24]]);
+          const noHeightHit = rect([[0, 12], [1, 20]]);
+          const corner = rect([[0, 18], [8, 24]]);
           const normal = rect([[2, 12], [6, 16]], {rectKind: 'normal'});
-          const regions = D.zhongshuRegions([exact, below, narrow, normal], ctx);
-          const members = (region, drawings) => D.zhongshuSegments(drawings, region, ctx)
+          const regions = D.zhongshuRegions([wide, tall, exact, below, noWidthHit, noHeightHit, corner, normal], ctx);
+          const members = (index, drawings = [line]) => D.zhongshuSegments(drawings, regions[index], ctx)
             .map(({number, segments}) => [number, segments]);
-          return {kinds: [exact.rectKind, normal.rectKind, D.normalize({type:'rect', points: exact.points}).rectKind],
+          return {kinds: [wide.rectKind, normal.rectKind, D.normalize({type:'rect', points: wide.points}).rectKind],
             bounds: [regions[0].left, regions[0].right, regions[0].low, regions[0].high],
-            count: regions.length, exact: members(regions[0], [line, flat, second, descending, vertical]),
-            below: members(regions[1], [line, vertical]), narrow: members(regions[2], [line]),
+            count: regions.length, wide: members(0, [line, flat, second, descending, vertical, point]),
+            tall: members(1, [line, vertical]), exact: members(2), below: members(3),
+            noWidthHit: members(4), noHeightHit: members(5), corner: members(6),
             vertical: D.polySegmentsAt(vertical, 4, ctx, regions)[0]};
         })()""")
         self.assertEqual(out["kinds"], ["zhongshu", "normal", "zhongshu"])
-        self.assertEqual(out["bounds"], [2, 6, 12, 16])
-        self.assertEqual(out["count"], 3)
-        self.assertEqual(out["exact"], [[1, [1]], [3, [1]], [4, [1]], [5, [1]]])
-        self.assertEqual(out["below"], [])
-        self.assertEqual(out["narrow"], [])
+        self.assertEqual(out["bounds"], [1, 9, 12, 15])
+        self.assertEqual(out["count"], 7)
+        self.assertEqual(out["wide"], [[1, [1]], [2, [1]], [3, [1]], [4, [1]]])
+        self.assertEqual(out["tall"], [[1, [1]], [2, [1]]])
+        for key in ("exact", "below", "noWidthHit", "noHeightHit", "corner"):
+            with self.subTest(case=key):
+                self.assertEqual(out[key], [])
+        self.assertTrue(out["vertical"]["insideZhongshu"])
         self.assertEqual(out["vertical"]["dir"], 0)
         self.assertNotIn("reference", out["vertical"])
+
+    def test_zhongshu_decimal_price_overlap_must_exceed_half(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          const ctx = {bars, n: bars.length, dateMap: D.buildDateIndexMap(bars)};
+          const point = (i, p) => D.pointFromIdx(i, p, ctx.dateMap, ctx.n);
+          const cases = [[10.1, 10.5, 10.3], [10.1, 10.5, 10.300000000001], [342.001, 342.003, 342.002]];
+          return cases.map(([min, max, high]) => {
+            const line = D.createDrawing('poly', [point(0, min), point(8, max)]);
+            const rect = D.createDrawing('rect', [point(0, min), point(3, high)]);
+            const [region] = D.zhongshuRegions([rect], ctx);
+            return D.zhongshuSegments([line], region, ctx).length > 0;
+          });
+        })()""")
+        self.assertEqual(out, [False, True, False])
+
+    def test_zhongshu_decimal_corner_contact_is_not_a_crossing(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          bars.push({date: '2026-01-11'});
+          const ctx = {bars, n: bars.length, dateMap: D.buildDateIndexMap(bars)};
+          const point = (i, p) => D.pointFromIdx(i, p, ctx.dateMap, ctx.n);
+          const rising = D.createDrawing('poly', [point(0, 10), point(10, 10.25)]);
+          const falling = D.createDrawing('poly', [point(0, 10.25), point(10, 10)]);
+          const shallow = D.createDrawing('poly', [point(0, 10), point(10, 10.000000000000004)]);
+          const includes = (line, left, right, low) => {
+            const rect = D.createDrawing('rect', [point(left, low), point(right, 10.25)]);
+            const [region] = D.zhongshuRegions([rect], ctx);
+            return D.zhongshuSegments([line], region, ctx).length > 0;
+          };
+          return {
+            risingCorner: includes(rising, 0, 8, 10.2),
+            fallingCorner: includes(falling, 2, 10, 10.2),
+            crossing: includes(rising, 0, 8, 10.2 - 1e-12),
+            separated: includes(rising, 0, 8, 10.2 + 1e-12),
+            shallow: includes(shallow, 1, 9, 9.99),
+          };
+        })()""")
+        self.assertEqual(out, {
+            "risingCorner": False, "fallingCorner": False, "crossing": True,
+            "separated": False, "shallow": True,
+        })
 
     def test_zhongshu_keeps_its_loaded_range_when_history_is_missing(self):
         out = run_expr("""(() => {
@@ -672,7 +724,7 @@ class TestDrawingsSmart(unittest.TestCase):
           const context = bars => ({bars, n:bars.length, dateMap:D.buildDateIndexMap(bars)});
           const whole = context(all);
           const point = (i,p) => D.pointFromIdx(i,p,whole.dateMap,whole.n);
-          const rect = (i,j) => D.createDrawing('rect', [point(i,10),point(j,18)]);
+          const rect = (i,j) => D.createDrawing('rect', [point(i,11.5),point(j,18)]);
           const center = rect(0,11);
           const line = D.createDrawing('poly', [2,8,11,16,11,17,10,19].map((p,i) => point(2*i+1,p)));
           const view = ctx => {
@@ -687,12 +739,18 @@ class TestDrawingsSmart(unittest.TestCase):
             return [geom.x, geom.x + geom.w];
           };
           const gap = D.zhongshuRegions([rect(4,11)], context(all.filter((_,i)=>i!==4)))[0];
+          const startsBeforeWindow = D.createDrawing('poly', [point(0,12), point(6,16)]);
+          const members = ctx => D.zhongshuSegments([startsBeforeWindow], D.zhongshuRegions([center], ctx)[0], ctx)
+            .map(line => line.segments);
           return {whole:view(whole), partial:view(partial), bounds:bounds(center),
+            wholeMembers:members(whole), partialMembers:members(partial),
             spanning:bounds(rect(0,17)), before:D.zhongshuRegions([rect(0,1)], context(all.slice(2,16))),
             gap:gap.left, drawn:pixels(center), ordinary:pixels({...center, rectKind:'normal'})};
         })()""")
         self.assertEqual(out["whole"], [2, .8, .7, True])
         self.assertEqual(out["partial"], out["whole"])
+        self.assertEqual(out["wholeMembers"], [[1]])
+        self.assertEqual(out["partialMembers"], [])
         self.assertEqual(out["bounds"], [[-1, 10]])
         self.assertEqual(out["spanning"], [[-1, 14.5]])
         self.assertEqual(out["before"], [])
@@ -789,8 +847,8 @@ process.stdout.write(JSON.stringify(out));
           const ctx = {bars, n: bars.length, dateMap: D.buildDateIndexMap(bars)};
           const point = (i, p) => D.pointFromIdx(i, p, ctx.dateMap, ctx.n);
           const line = D.createDrawing('poly', [10,14,11,16,12,18,13,20].map((p, i) => point(2*i,p)));
-          const rect = (a, b) => D.createDrawing('rect', [point(a, 10), point(b, 19)]);
-          const centers = [rect(2, 8), rect(6, 10)];
+          const rect = (a, b, low = 10) => D.createDrawing('rect', [point(a, low), point(b, 19)]);
+          const centers = [rect(2, 8, 15), rect(6, 10, 17)];
           const view = (i, regions) => {
             const s = D.polySegmentsAt(line, i, ctx, regions)[0];
             return [s.number, s.reference, s.divergence, s.insideZhongshu, s.referenceDif, s.difDivergence];
