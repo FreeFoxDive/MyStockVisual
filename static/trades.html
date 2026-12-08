@@ -223,6 +223,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
 .leg-row .leg-fields .col-3 { grid-column: span 3; }
 .leg-row .leg-fields label { display: block; font-size: 11px; color: var(--text-secondary); margin-bottom: 3px; }
 .leg-row .leg-fields input, .leg-row .leg-fields select { width: 100%; padding: 5px 8px; }
+.leg-reason-picker { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 8em); gap: 6px; }
 .leg-side-btns { display: inline-flex; border: 1px solid var(--input-border); border-radius: 4px; overflow: hidden; }
 .leg-side-btns button { border: none; border-radius: 0; padding: 5px 12px; }
 .leg-side-btns button.active.buy { background: var(--up-text); color: #fff; }
@@ -518,7 +519,6 @@ td.neg { color: var(--down-text); font-weight: 600; }
         <span id="legs-net-qty" style="margin-left:auto;font-weight:600;font-size:13px;align-self:center">当前剩余 0 股</span>
       </div>
       <div id="legs-list"></div>
-      <datalist id="t-batch-exit-reasons"></datalist>
     </div>
     <fieldset class="panel risk-panel" id="risk-panel">
       <legend id="risk-legend">风控价格（可选，须三个都填或都空）</legend>
@@ -942,15 +942,22 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ═══════════════ 理由与统计 ═══════════════
+function reasonOptions(reasons, placeholder = '选预设') {
+  return `<option value="">${escHtml(placeholder)}</option>` +
+    reasons.map(reason => `<option>${escHtml(reason)}</option>`).join('');
+}
+
 async function loadReasons() {
   const data = await api('/api/trade-reasons');
   state.reasons = data;
   const entry = document.getElementById('t-entry-reason');
   const exit = document.getElementById('t-exit-reason');
-  const exitOptions = data.exit.map(r => `<option>${escHtml(r)}</option>`).join('');
-  entry.innerHTML = '<option value="">请选择...</option>' + data.entry.map(r => `<option>${escHtml(r)}</option>`).join('');
-  exit.innerHTML = '<option value="">请选择...</option>' + exitOptions;
-  document.getElementById('t-batch-exit-reasons').innerHTML = exitOptions;
+  entry.innerHTML = reasonOptions(data.entry, '请选择...');
+  exit.innerHTML = reasonOptions(data.exit, '请选择...');
+  // 请求期间可能已开始录入批次，只更新下拉选项，保留输入框和焦点。
+  document.querySelectorAll('#legs-list select[data-reasons]').forEach(picker => {
+    picker.innerHTML = reasonOptions(data[picker.dataset.reasons]);
+  });
 }
 
 async function loadModels() {
@@ -2418,6 +2425,13 @@ function setLegField(idx, field, value) {
   updateLegsSummary();
 }
 
+function selectLegReason(idx, picker) {
+  const reason = picker.value;
+  if (!reason) return;
+  picker.parentElement.querySelector('[data-leg-field="reason"]').value = reason;
+  setLegField(idx, 'reason', reason);
+}
+
 function updateLegsSummary() {
   const el = document.getElementById('legs-net-qty');
   if (!el) return;
@@ -2445,12 +2459,20 @@ function removeLeg(idx) {
 }
 
 function setLegSide(idx, side) {
-  state.legs[idx].side = side;
+  const leg = state.legs[idx];
+  const reason = (leg.reason || '').trim();
+  const oldReasons = leg.side === 'buy' ? state.reasons.entry : state.reasons.exit;
+  const newReasons = side === 'buy' ? state.reasons.entry : state.reasons.exit;
+  if (oldReasons.includes(reason) && !newReasons.includes(reason)) {
+    leg.reason = '';
+  }
+  leg.side = side;
   renderLegs();
 }
 
 function legRowHtml(leg, idx) {
   const side = leg.side;
+  const reasonKey = side === 'sell' ? 'exit' : 'entry';
   return `<div class="leg-row" data-leg-index="${idx}">
     <div class="leg-head">
       <span class="leg-no">第 ${state.legs.length - idx} 笔</span>
@@ -2481,10 +2503,15 @@ function legRowHtml(leg, idx) {
         <input type="time" step="1" data-leg-field="time" value="${leg.time || ''}" oninput="setLegField(${idx},'time',this.value)">
       </div>
       <div class="col-3">
-        <label>理由 (可选)</label>
-        <input type="text" data-leg-field="reason" value="${escHtml(leg.reason || '')}"
-          ${side === 'sell' ? 'list="t-batch-exit-reasons" placeholder="可选择或手填"' : 'placeholder="如 加仓 / 止盈 / 做T"'}
-          oninput="setLegField(${idx},'reason',this.value)">
+        <label for="t-leg-reason-${idx}">理由 (可选)</label>
+        <div class="leg-reason-picker">
+          <input type="text" id="t-leg-reason-${idx}" data-leg-field="reason" value="${escHtml(leg.reason || '')}"
+            placeholder="可手填" oninput="setLegField(${idx},'reason',this.value)">
+          <select aria-label="选择预设理由" data-reasons="${reasonKey}"
+            onchange="selectLegReason(${idx},this)" onblur="this.selectedIndex = 0">
+            ${reasonOptions(state.reasons[reasonKey])}
+          </select>
+        </div>
       </div>
       <div class="col-3">
         <label>备注 (可选)</label>

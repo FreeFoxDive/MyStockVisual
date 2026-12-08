@@ -101,6 +101,112 @@ class TradesQuotesBehaviorTest(unittest.TestCase):
         cls.trades = _TRADES_HTML.read_text(encoding="utf-8")
         cls.monitor = _MONITOR_HTML.read_text(encoding="utf-8")
 
+    def test_batch_side_change_clears_only_old_side_presets(self):
+        functions = ("escHtml", "reasonOptions", "setLegSide", "legRowHtml", "renderLegs")
+        script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
+const assert = require('node:assert/strict');
+const state = {reasons: {entry: ['一买', '其他'], exit: ['二卖', '其他']}};
+const list = {};
+const document = {getElementById: () => list};
+const todayISO = () => '2026-12-08';
+function updateLegsSummary() {}
+for (const [from, to, reason, expected] of [
+  ['buy', 'sell', '一买', ''],
+  ['sell', 'buy', ' 二卖 ', ''],
+  ['buy', 'sell', '其他', '其他'],
+  ['sell', 'buy', '自定义说明', '自定义说明'],
+  ['buy', 'buy', '一买', '一买'],
+  ['buy', 'sell', '', ''],
+]) {
+  state.legs = [{side: from, reason, note: '备注'}];
+  setLegSide(0, to);
+  assert.deepEqual(state.legs[0], {side: to, reason: expected, note: '备注'});
+  assert.ok(list.innerHTML.includes('data-leg-field="reason" value="' + expected + '"'));
+  const preset = to === 'buy' ? '一买' : '二卖';
+  const opposite = to === 'buy' ? '二卖' : '一买';
+  assert.ok(list.innerHTML.includes('<option>' + preset + '</option>'));
+  assert.ok(!list.innerHTML.includes('<option>' + opposite + '</option>'));
+}
+console.log('ok');
+"""
+        self.assertEqual(run_node(script), "ok")
+
+    def test_late_reasons_fill_existing_batch_pickers(self):
+        functions = ("escHtml", "reasonOptions", "loadReasons", "legRowHtml")
+        script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
+const assert = require('node:assert/strict');
+const state = {reasons: {entry: [], exit: []}, legs: []};
+const todayISO = () => '2026-12-08';
+const fields = {'t-entry-reason': {}, 't-exit-reason': {}};
+const pickers = [];
+const document = {
+  getElementById: id => fields[id],
+  querySelectorAll: () => pickers,
+};
+let respond;
+const api = () => new Promise(resolve => { respond = resolve; });
+(async () => {
+  const loading = loadReasons();
+  state.legs = [{side: 'sell', reason: '减仓'}, {side: 'buy', reason: '首仓'}];
+  for (const [idx, leg] of state.legs.entries()) {
+    const html = legRowHtml(leg, idx);
+    const key = html.match(/data-reasons="(entry|exit)"/)[1];
+    pickers.push({dataset: {reasons: key}});
+  }
+  respond({entry: ['一买'], exit: ['一卖']});
+  await loading;
+  assert.equal(pickers[0].innerHTML, '<option value="">选预设</option><option>一卖</option>');
+  assert.equal(pickers[1].innerHTML, '<option value="">选预设</option><option>一买</option>');
+  assert.deepEqual(state.legs.map(leg => leg.reason), ['减仓', '首仓']);
+  console.log('ok');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        self.assertEqual(run_node(script), "ok")
+
+    def test_replace_first_batch_leg_reason_with_another_preset(self):
+        functions = ("escHtml", "reasonOptions", "legRowHtml", "setLegField",
+                     "selectLegReason", "collectLegs")
+        script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
+const assert = require('node:assert/strict');
+const second = {side: 'buy', price: 11, quantity: 100, date: '2026-12-03', reason: '加仓'};
+const first = {side: 'buy', price: 10, quantity: 100, date: '2026-12-02', reason: '一买'};
+const state = {reasons: {entry: ['一买', '二买', '三买'], exit: ['一卖']}, legs: [second, first]};
+const todayISO = () => '2026-12-08';
+function updateLegsSummary() {}
+
+const firstHtml = legRowHtml(first, 1);
+assert.ok(firstHtml.includes('data-leg-field="reason" value="一买"'));
+assert.ok(firstHtml.includes('<option>二买</option>'));
+assert.ok(firstHtml.includes('onchange="selectLegReason(1,this)"'));
+const inputs = state.legs.map(leg => Object.fromEntries(
+  ['price', 'quantity', 'date', 'time', 'reason', 'note'].map(field => [field, {value: leg[field] ?? ''}])
+));
+const rows = inputs.map((fields, idx) => ({
+  getAttribute: () => String(idx),
+  querySelector: selector => fields[selector.split('"')[1]],
+}));
+const document = {querySelectorAll: () => rows};
+const picker = {value: '', parentElement: rows[1]};
+const options = ['', ...state.reasons.entry];
+for (const expected of state.reasons.entry) {
+  picker.value = options[options.indexOf(picker.value) + 1];
+  selectLegReason(1, picker);
+  assert.equal(first.reason, expected);
+  assert.equal(picker.value, expected);
+  assert.deepEqual(collectLegs().map(leg => leg.reason), ['加仓', expected]);
+}
+assert.ok(firstHtml.includes('onblur="this.selectedIndex = 0"'));
+
+inputs[1].reason.value = '自定义理由';
+setLegField(1, 'reason', inputs[1].reason.value);
+assert.deepEqual(collectLegs().map(leg => leg.reason), ['加仓', '自定义理由']);
+inputs[1].reason.value = '';
+setLegField(1, 'reason', '');
+assert.deepEqual(collectLegs().map(leg => leg.reason), ['加仓', null]);
+console.log('ok');
+"""
+        self.assertEqual(run_node(script), "ok")
+
     def test_update_waits_for_both_trade_responses_and_retries_reads(self):
         refresh = _extract_fn(self.trades, "refreshTradePage")
         script = refresh + """
