@@ -129,6 +129,67 @@ class _Base(unittest.TestCase):
 
 
 class TestIntrodayPreference(_Base):
+    def test_lunch_response_stays_valid_across_worker_handoff(self):
+        self.kl.intraday_result = _sdk_df(n=120)
+        fetch = kline_source._fetch_bounded
+        with mock.patch("market_hours.now", return_value=datetime.fromisoformat(f"{DAY}T12:59:59.999")) as clock:
+            def handoff(*args):
+                frame = fetch(*args)
+                clock.return_value = datetime.fromisoformat(f"{DAY}T13:00:00")
+                return frame
+
+            with mock.patch.object(kline_source, "_fetch_bounded", side_effect=handoff):
+                df, source = kline_source.fetch_kline_df("intraday", SYM, "1m", 241)
+        self.assertEqual(source, "alphafeed_intraday")
+        self.assertEqual(df.index[-1], pd.Timestamp(f"{DAY} 11:30"))
+
+    def test_lunch_boundary_uses_response_time_for_each_source(self):
+        frame = _sdk_df(n=121)
+        frame.loc[120, "trade_time"] = f"{DAY} 13:01:00"
+        for before, after, last in [
+            ("11:29:59.900", "11:30:00.100", "11:30"),
+            ("12:59:59.900", "13:00:00.100", "13:01"),
+        ]:
+            for primary in (True, False):
+                with self.subTest(before=before, primary=primary), mock.patch(
+                    "market_hours.now", return_value=datetime.fromisoformat(f"{DAY}T{before}")
+                ) as clock:
+                    kl = _FakeKlines(intraday=frame if primary else None, batch=frame)
+                    self.af.klines = kl
+                    method = "intraday" if primary else "batch"
+                    original = getattr(kl, method)
+
+                    def respond(*args, **kwargs):
+                        clock.return_value = datetime.fromisoformat(f"{DAY}T{after}")
+                        return original(*args, **kwargs)
+
+                    with mock.patch.object(kl, method, side_effect=respond):
+                        df, source = kline_source.fetch_kline_df("intraday", SYM, "1m", 241)
+                    self.assertEqual(source, "alphafeed_intraday")
+                    self.assertEqual(df.index[-1].strftime("%H:%M"), last)
+                    self.assertEqual(kl.names, ["intraday"] if primary else ["intraday", "batch"])
+
+    def test_lunch_excludes_early_afternoon_bar_until_reopen(self):
+        frame = _sdk_df(n=121)
+        frame.loc[120, "trade_time"] = f"{DAY} 13:01:00"
+        self.kl.batch_result = frame
+        for clock, primary, expected in [
+            ("11:30:01", True, 120),
+            ("12:57:23", True, 120),
+            ("12:59:59", False, 120),
+            ("13:00:00", True, 121),
+        ]:
+            with self.subTest(clock=clock), mock.patch(
+                "market_hours.now", return_value=datetime.fromisoformat(f"{DAY}T{clock}")
+            ):
+                self.kl.calls.clear()
+                self.kl.intraday_result = frame if primary else None
+                df, source = kline_source.fetch_kline_df("intraday", SYM, "1m", 241)
+                self.assertEqual(self.kl.names, ["intraday"] if primary else ["intraday", "batch"])
+                self.assertEqual(source, "alphafeed_intraday")
+                self.assertEqual(len(df), expected)
+                self.assertEqual(df.index[-1].strftime("%H:%M"), "11:30" if expected == 120 else "13:01")
+
     def test_stale_intraday_transparently_uses_fresh_minutes(self):
         self.kl.batch_result = _sdk_df(n=60)
         with mock.patch("market_hours.now", return_value=datetime.fromisoformat(f"{DAY}T10:30")):

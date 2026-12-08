@@ -1151,6 +1151,22 @@ def _af_adjust(adj):
     return "backward" if adj == kline_source.ADJUST_HFQ else adj
 
 
+def _prepare_intraday_frame(df, market, now):
+    """按响应时刻裁掉午休期间提前出现的下午柱，保留同一时刻供外层校验。"""
+    if market != "cn" or df is None or df.empty:
+        return df
+    sessions = market_hours.trading_sessions(now)
+    if not sessions:
+        return df
+    morning_close, afternoon_open = sessions[0][1], sessions[1][0]
+    if morning_close <= now < afternoon_open:
+        if df.index.tz is not None:
+            morning_close = pd.Timestamp(morning_close, tz="Asia/Shanghai")
+        df = df.loc[df.index <= morning_close]
+    df.attrs["_intraday_asof"] = now
+    return df
+
+
 def _fetch_intraday_kline(symbol, period, count, adjust="forward"):
     """A 股开盘前优先取截至昨收的批量分钟 K，失败时尝试日内走势，其余时段反向回退。
 
@@ -1209,9 +1225,13 @@ def _fetch_intraday_kline(symbol, period, count, adjust="forward"):
                 df = None
             if df is not None and len(df) > 0:
                 out = _normalize(df, prefer_time=True, min_bars=1)
+                # 请求可能跨过午休或复市，裁剪和新鲜度校验共用响应时刻。
+                # 盘前限定昨收的查询仍按原请求时刻判断。
+                checked_at = now if previous_close is not None else market_hours.now()
+                if previous_close is None:
+                    out = _prepare_intraday_frame(out, market, checked_at)
                 if out is not None and kline_source._minute_fresh(
-                        out, symbol=symbol, period=period, intraday=True,
-                        now=now if previous_close is not None else None):
+                        out, symbol=symbol, period=period, intraday=True, now=checked_at):
                     return out
                 log.info("日内走势数据不足或已滞后 %s %s", symbol, period)
             else:
@@ -1221,7 +1241,7 @@ def _fetch_intraday_kline(symbol, period, count, adjust="forward"):
     if previous_close is None:
         out, answered[1] = _fetch_af_minute(symbol, period, count, adjust=adjust, min_bars=1)
         if out is not None:
-            return out
+            return _prepare_intraday_frame(out, market, market_hours.now())
     elif batch_busy is not None:
         raise batch_busy
     elif answered[1]:
@@ -2972,8 +2992,8 @@ def _symbol_market(symbol):
     return "cn"
 
 
-def _intraday_is_index(symbol, market):
-    """分时均线所用类型：True 为指数，False 为已确认的普通标的。"""
+def _instrument_is_index(symbol, market=None):
+    """True 为指数，False 为已确认的普通标的，None 为目录与元数据均未确认。"""
     if symbol == "000001.SH":
         return True
     if symbol == "000001.SZ":
@@ -2985,7 +3005,7 @@ def _intraday_is_index(symbol, market):
         return True
     if instrument_type in ("stock", "etf", "fund"):
         return False
-    cache = {"cn": _stock_cache, "hk": _hk_cache, "us": _us_cache}[market]
+    cache = {"cn": _stock_cache, "hk": _hk_cache, "us": _us_cache}[market or _symbol_market(symbol)]
     rows, _ = cache._cached()
     for row in rows or ():
         if row["symbol"] == symbol:
@@ -4246,6 +4266,25 @@ _stock_info_lock = threading.Lock()
 # 侧栏补全共用一个小池, 不要每个请求再 new 一个 4 线程的 Executor。
 _stock_info_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="stock-info")
 
+_INDEX_STOCK_INFO = {
+    **dict.fromkeys(("limit_up", "limit_down", "industry", "float_shares", "total_shares",
+                     "pe", "pb", "pe_source", "pb_source", "pe_date", "pb_date",
+                     "pledge_ratio", "atr14", "atr20")),
+    "is_index": True,
+    "limit_estimated": False,
+}
+
+
+def _clear_index_stock_info_locked(symbol):
+    """保留指数的成交及涨幅资料，清掉类型未确认时缓存的个股字段。"""
+    for cache in (_stock_info_cache, _stock_info_enrichment_cache):
+        entry = cache.get(symbol)
+        if entry and entry[1].get("is_index") is not True:
+            cache[symbol] = (entry[0], {**entry[1], **_INDEX_STOCK_INFO})
+    basis = _info_quote_bases.get(symbol)
+    if basis and "prev_close" in basis:
+        _info_quote_bases[symbol] = {key: basis[key] for key in ("day", "closes", "avg_volume")}
+
 
 def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment_only=False):
     """侧栏「基本信息」数据: 行业/总手/成交额/换手/量比/涨跌停/3-5-10日涨幅/PE/PB/交易状态。
@@ -4268,16 +4307,22 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
             with _stock_info_lock:
                 ent = _stock_info_enrichment_cache.get(symbol)
                 if ent and now - ent[0] < _STOCK_INFO_TTL:
-                    return ent[1] if enrichment_only else {**core, **ent[1]}
+                    extra = {**ent[1]}
+                    if core["is_index"] is True:
+                        extra.update(_INDEX_STOCK_INFO)
+                    elif extra.get("is_index") is not True:
+                        extra["is_index"] = core["is_index"]
+                    return extra if enrichment_only else {**core, **extra}
 
         market = _symbol_market(symbol)
         is_cn = market == "cn"
-        is_index = _is_index_symbol(symbol)
+        is_index = core["is_index"]
         # 麦蕊资料 (行业/PE/PB) 确实只对个股有意义; ETF/指数跳过以免浪费额度。
         # 涨跌停价不受此门禁限制 —— AlphaFeed 对 ETF 也返回真实值 (见下)。
         plain = not _is_etf(symbol) and not is_index
         extra = {"industry": None, "limit_up": None, "limit_down": None,
                  "pe": None, "pb": None, "limit_estimated": False}
+        meta = None
         if is_cn and not is_index:
             code = symbol.split(".")[0]
             # 四项来自互不依赖的上游。并发取数可将首包后的等待从四段
@@ -4322,22 +4367,36 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
                     if extra["limit_down"] is None:
                         extra["limit_down"] = round(prev_close * 0.9, 2)
                         extra["limit_estimated"] = True
+        # 现有补充资料请求可能刚刚取得标的类型，直接随本次响应返回。
+        index_status = True if (meta or {}).get("type") == "index" else _instrument_is_index(symbol, market)
         with _stock_info_lock:
+            current = _stock_info_cache.get(symbol)
+            if is_index is True or index_status is True or (current and current[1]["is_index"] is True):
+                _clear_index_stock_info_locked(symbol)
+                extra.update(_INDEX_STOCK_INFO)
+            else:
+                extra["is_index"] = index_status if index_status is not None else is_index
             _stock_info_enrichment_cache[symbol] = (now, extra)
         return extra if enrichment_only else {**core, **extra}
 
     if not force:
         with _stock_info_lock:
             ent = _stock_info_cache.get(symbol)
-            if ent and now - ent[0] < _STOCK_INFO_TTL:
-                return ent[1]
+        if ent and now - ent[0] < _STOCK_INFO_TTL:
+            info = ent[1]
+            if info["is_index"] is not True:
+                is_index = _instrument_is_index(symbol)
+                if is_index is True:
+                    with _stock_info_lock:
+                        _clear_index_stock_info_locked(symbol)
+                    return {**info, **_INDEX_STOCK_INFO}
+                if is_index is False and info["is_index"] is None:
+                    return {**info, "is_index": False}
+            return info
 
     market = _symbol_market(symbol)
     is_cn = market == "cn"
     code = symbol.split(".")[0]
-    is_index = _is_index_symbol(symbol)
-    plain = not _is_etf(symbol) and not is_index
-
     quote = None
     try:
         import quote_snapshots
@@ -4356,6 +4415,8 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
     closes = []
     if df is not None and len(df) > 0:
         closes = [c for c in (_safe_float(x) for x in df["close"].tolist()) if c is not None]
+    is_index = _instrument_is_index(symbol, market)
+    plain = not _is_etf(symbol) and not is_index
     # 指数没有可下单的股数; 个股/ETF 的算仓 ATR 固定用前复权日线, 不跟图表周期走
     atr_pack = None if is_index else _daily_atr_pack(df)
 
@@ -4390,6 +4451,11 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
         "atr20": None if atr_pack is None else atr_pack["atr20"],
     }
     with _stock_info_lock:
+        current = _stock_info_cache.get(symbol)
+        if is_index is True or (current and current[1]["is_index"] is True):
+            _clear_index_stock_info_locked(symbol)
+            info.update(_INDEX_STOCK_INFO)
+            atr_pack = None
         if df is not None and len(df) >= 6:
             basis = {
                 "day": _last_bar_date(df),

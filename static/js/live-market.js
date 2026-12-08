@@ -55,11 +55,32 @@
     get(symbol, kind = 'quote') { return this.values.get(this.key(kind, symbol)); }
     setSymbols(symbols, depth = false, tail = null) {
       const next = [...new Set(symbols.filter(Boolean))].sort();
-      const tag = next.join(',') + ':' + !!depth + ':' + JSON.stringify(tail);
+      const scope = next.join(',') + ':' + JSON.stringify(tail);
+      const tag = scope + ':' + !!depth;
       if (tag === this.tag) return;
+      const depthOnly = scope === this.scope;
+      this.scope = scope;
       this.tag = tag;
-      this.symbols = next;
       this.depth = !!depth;
+      if (depthOnly) {
+        // 只更新五档订阅。报价和 K 线的 HTTP 请求、健康状态及节流仍有效。
+        for (const [id, request] of this.pending) {
+          if (!id.startsWith('depth:')) continue;
+          request.abort.abort();
+          this.pending.delete(id);
+        }
+        for (const map of [this.health, this.lastPoll, this.pollFailures]) {
+          for (const key of map.keys()) if (key.startsWith('depth:')) map.delete(key);
+        }
+        if (this.es) {
+          this.closeStream();
+          this.retryAt = 0;
+          this._noteAlive(false);
+        }
+        this.tick();
+        return;
+      }
+      this.symbols = next;
       if (JSON.stringify(this.tail) !== JSON.stringify(tail)) {
         for (const key of this.values.keys()) if (key.startsWith('bars:')) this.values.delete(key);
       }
@@ -70,12 +91,15 @@
       this.restart();
       this.tick();
     }
-    suspend() {
-      this.epoch++;
+    closeStream() {
       if (this.es) this.es.close();
       this.es = null;
       this.sseConnecting = false;
       if (this.sseProbe) { this.sseProbe.abort(); this.sseProbe = null; }
+    }
+    suspend() {
+      this.epoch++;
+      this.closeStream();
       for (const p of this.pending.values()) p.abort.abort();
       this.pending.clear();
       this.health.clear();
@@ -106,6 +130,7 @@
         : Array.isArray(q.bid_prices) && Array.isArray(q.ask_prices));
     }
     accept(kind, symbol, q, source = 'embedded') {
+      if (kind === 'depth' && !this.depth) return false;
       if (!this.symbols.includes(symbol) || !this.valid(kind, q) || (q.symbol && q.symbol !== symbol)) return false;
       if (kind === 'bars' && (!this.tail || q.period !== this.tail.period
           || !q.meta || q.meta.adjust !== this.tail.adjust)) return false;
@@ -142,14 +167,9 @@
       const epoch = this.epoch;
       // 首次仍等 5s (与历史一致); 反复失败则指数退避到 2 分钟, 不再每次故障打满
       this.retryAt = Date.now() + backoffMs(this.connectFailures, CONNECT_BASE_MS, CONNECT_CAP_MS);
-      // Server permits 50 symbols per stream. Remaining symbols retain HTTP fallback.
-      const url = '/api/stream/quotes?symbols=' + encodeURIComponent(this.symbols.slice(0, 50).join(','))
-        + (this.depth ? '&depth=1' : '')
-        + (this.tail ? '&tail=' + encodeURIComponent(this.tail.period) + '&count=' + this.tail.count
-          + '&adjust=' + encodeURIComponent(this.tail.adjust) + '&precision=chart' : '');
       // 生产页面开启 status 预检；保留无预检模式供嵌入调用和旧客户端兼容。
       if (this.options.streamStatus !== true) {
-        this._openSSE(url, epoch);
+        this._openSSE(epoch);
         return;
       }
       this.sseConnecting = true;
@@ -172,7 +192,7 @@
         // (上游坏了服务端仍会 200 + 只发注释帧)。退避只在收到有效帧时复位 (见
         // _noteAlive), 否则半死流会每 ~15s 重连一次而退避永远不生效。
         if (this.es) return;
-        this._openSSE(url, epoch);
+        this._openSSE(epoch);
       }).catch(() => {
         if (this.epoch !== epoch) return;
         this.sseConnecting = false; this.sseProbe = null;
@@ -181,7 +201,13 @@
         this.tick();
       });
     }
-    _openSSE(url, epoch) {
+    _openSSE(epoch) {
+        // 预检期间五档开关可能已经变化，建流时使用最新订阅。
+        // SSE 只覆盖前 50 只，其余标的继续使用 HTTP。
+        const url = '/api/stream/quotes?symbols=' + encodeURIComponent(this.symbols.slice(0, 50).join(','))
+          + (this.depth ? '&depth=1' : '')
+          + (this.tail ? '&tail=' + encodeURIComponent(this.tail.period) + '&count=' + this.tail.count
+            + '&adjust=' + encodeURIComponent(this.tail.adjust) + '&precision=chart' : '');
         const es = new global.EventSource(url);
         this.es = es;
         this.sseConnecting = false; this.sseProbe = null;
@@ -223,7 +249,7 @@
         this.connectedAt = Date.now();
     }
     async poll(kind, symbols, force = false, cacheOnly = false) {
-      if (!symbols.length) return;
+      if (!symbols.length || (kind === 'depth' && !this.depth)) return;
       const id = kind + ':' + symbols.join(',');
       if (this.pending.has(id)) return;
       const base = this.options.pollMs || 2500;
@@ -243,6 +269,7 @@
             + '&adjust=' + encodeURIComponent(this.tail.adjust) + '&n=2&precision=chart'
           : '/api/depth?symbol=' + encodeURIComponent(symbols[0]);
         const response = await fetch(url, { signal: abort.signal, ...(kind === 'quote' ? { cache: 'no-store' } : {}) });
+        if (abort.signal.aborted || epoch !== this.epoch) return;
         // 服务端 5xx/429 也是故障: 记一次退避, 免得故障期间按 2.5s 一直打
         if (!response.ok) { failed(); return; }
         const body = await response.json();

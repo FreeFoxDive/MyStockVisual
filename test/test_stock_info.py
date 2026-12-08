@@ -403,6 +403,52 @@ class StockInfoTest(unittest.TestCase):
         meta.assert_not_called()
         mr.stock_instrument.assert_not_called()
 
+    def test_cached_stock_info_rechecks_unknown_index_without_refetching(self):
+        symbol = "399006.SZ"
+        with mock.patch.object(market._stock_cache, "_cached", return_value=([], 0)), \
+             mock.patch.object(market, "peek_instrument_meta", return_value=None) as meta, \
+             mock.patch.object(market, "fetch_quote", return_value=self._quote()) as quote, \
+             mock.patch.object(market, "fetch_kline_ex", return_value=(None, None, None)) as kline:
+            unknown = market.fetch_stock_info(symbol, include_enrichment=False)
+            meta.return_value = {"type": "index"}
+            classified = market.fetch_stock_info(symbol, include_enrichment=False)
+        self.assertIsNone(unknown["is_index"])
+        self.assertIs(classified["is_index"], True)
+        quote.assert_called_once()
+        kline.assert_called_once()
+
+    def test_enrichment_clears_stock_fields_when_metadata_identifies_index(self):
+        symbol = "399006.SZ"
+        df = _daily_df([3000 + i * 3 for i in range(25)], [100] * 25)
+        quote = self._quote(prev_close=3069., last_price=3072., high=3074., low=3065.)
+        with mock.patch.object(market._stock_cache, "_cached", return_value=([], 0)), \
+             mock.patch.object(market, "peek_instrument_meta", return_value=None) as peek, \
+             mock.patch.object(market, "fetch_quote", return_value=quote), \
+             mock.patch.object(market, "fetch_kline_ex", return_value=(df, "指数", "mock")), \
+             mock.patch.object(market, "_mr_stock_valuation", return_value={"pe": 20}), \
+             mock.patch.object(market, "_mr_industry", return_value="行业"), \
+             mock.patch.object(market, "_mr_instrument", return_value=None):
+            def load_meta(_symbol):
+                peek.return_value = {"type": "index"}
+                return peek.return_value
+
+            core = market.fetch_stock_info(symbol, include_enrichment=False)
+            self.assertIsNone(core["is_index"])
+            self.assertIn("atr14", market._live_info_for_quote(symbol, quote))
+            with mock.patch.object(market, "_fetch_instrument_meta", side_effect=load_meta) as fetch_meta:
+                first = market.fetch_stock_info(symbol)
+                cached = market.fetch_stock_info(symbol, enrichment_only=True)
+                fetch_meta.assert_called_once()
+            for info in (first, cached):
+                self.assertIs(info["is_index"], True)
+                self.assertFalse(info["limit_estimated"])
+                for key in ("limit_up", "limit_down", "industry", "pe", "atr14", "atr20"):
+                    self.assertIsNone(info[key], key)
+            live = market._live_info_for_quote(symbol, quote)
+            self.assertNotIn("atr14", live)
+            self.assertNotIn("atr20", live)
+            self.assertIn("chg_3d", live)
+
     def test_daily_atr_matches_library_and_live_quote_widens_it(self):
         """仓位 ATR 用前复权日线 MA(TR); 盘中只换今日 TR, 与整段重算一致。"""
         from stock_indicators_cn import atr as cn_atr

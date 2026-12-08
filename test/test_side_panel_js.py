@@ -392,6 +392,173 @@ console.log(JSON.stringify([previous, elements['depth-body'].innerHTML, elements
         vis = _extract_fn(self.src, "depthPanelVisible")
         self.assertIn("depthSecOn()", vis, "总闸门仍是勾选框")
 
+    @unittest.skipUnless(shutil.which("node"), "需要 node")
+    def test_depth_layout_updates_when_instrument_type_arrives(self):
+        helpers = "\n".join(_extract_fn(self.src, name) for name in (
+            "supportsDepth", "depthSecOn", "depthPanelVisible", "showDepthSection", "applySidePanels",
+            "panelGridRight", "klineRenderKey", "sameKlineBars", "renderFetchedKline", "updateLiveStockInfo",
+        ))
+        watch = self.src[self.src.index("VisualMarketStore.watch(() => marketStore.last"):].split("\n});", 1)[0] + "\n});"
+        script = helpers + """
+const assert = require('node:assert/strict');
+const symbol = '600519.SH';
+const STATE = {symbol, period: '1d', adjust: 'forward', indexSymbols: new Set()};
+const els = {'depth-sec': {style: {}}, 'depth-dock': {style: {}, offsetWidth: 118},
+  'lbl-depth': {style: {}}, 'chk-depth': {checked: true}};
+const document = {getElementById: id => els[id]};
+const noop = () => {}, syncDepthHost = noop, showSidePanel = noop, scheduleFitInfoRow = noop,
+  renderStockInfo = noop, ensureQuoteStream = noop, sidePanelOn = () => true;
+let notify, phone = false, gridRight;
+const isPhoneUi = () => phone;
+const VisualMarketStore = {watch: (_, callback) => { notify = callback; }};
+const marketStore = {accept: (kind, symbol, value) => notify({kind, symbol, value})};
+function updateChart() {
+  const data = STATE.klineData;
+  applySidePanels();
+  STATE._drawnKlineWindow = {renderKey: klineRenderKey(data), dates: ['2026-12-08'], klines: data.klines};
+  return true;
+}
+function renderIntraday() {
+  applySidePanels();
+  gridRight = panelGridRight() || '2%';
+}
+""" + watch + """
+// 先画旧缓存，回包只确认类型且不需要重建图表。
+const data = {symbol, period: '1d', klines: [{date: '2026-12-08', close: 5, atr14: 1, atr20: 2}]};
+STATE.klineData = data;
+assert.equal(renderFetchedKline(data), true);
+assert.equal(els['depth-sec'].style.display, 'none');
+STATE.klineData = {...data, is_index: false};
+assert.equal(renderFetchedKline(STATE.klineData), false);
+assert.equal(els['depth-sec'].style.display, 'block');
+assert.equal(els['lbl-depth'].style.display, '');
+
+// 手机先画分时，再收到基本信息。开启和关闭五档都要同步重排。
+phone = true;
+STATE.period = 'intraday';
+STATE.klineData = null;
+STATE.intradayData = {symbol, is_index: null};
+renderIntraday();
+assert.equal(gridRight, '2%');
+marketStore.accept('info', symbol, {symbol, is_index: false});
+assert.equal(gridRight, '122px');
+marketStore.accept('info', symbol, {symbol, is_index: true});
+assert.equal(gridRight, '2%');
+
+// 已确认指数时，旧快照或 K 线指标不能回填仓位 ATR。
+STATE.period = '1d';
+STATE.klineData = {...data, is_index: true};
+updateLiveStockInfo({_live_info: {atr14: 1, atr20: 2}}, symbol);
+assert.equal(STATE.stockInfo.atr14, null);
+assert.equal(STATE.stockInfo.atr20, null);
+"""
+        subprocess.run(["node", "-e", script], check=True, timeout=15)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node")
+    def test_depth_http_and_stream_wait_for_current_non_index(self):
+        # 使用真实 LiveMarket 的首轮 tick、轮询和 SSE URL，仅替换网络传输。
+        helpers = "\n".join(_extract_fn(self.src, name) for name in (
+            "supportsDepth", "depthSecOn", "depthPanelVisible", "ensureQuoteStream", "unpackChartRows",
+        ))
+        script = helpers + "\n" + "\n".join(
+            "async " + _extract_fn(self.src, name) for name in ("fetchDepth", "fetchIntraday")
+        ) + """
+const assert = require('node:assert/strict');
+require(process.argv[1]);
+const urls = [], check = {checked: true}, DAILY_COUNT = 300;
+const STATE = {symbol: '000001.SZ', period: '1d', indexSymbols: new Set(['932001.SH'])};
+const marketClock = {live: () => active}, isPhoneUi = () => false;
+const marketStore = {quotes: {}};
+const beginMinuteViewRequest = () => {}, finishMinuteViewRequest = () => {};
+const renderIntraday = () => {}, _cleanLocalStorage = () => {};
+const showToast = message => { throw new Error(message); };
+const localStorage = {getItem: () => cached, setItem() {}};
+let active = true, cached = null, response = null;
+global.document = {getElementById: () => check, addEventListener() {}, removeEventListener() {}};
+global.EventSource = class {
+  constructor(url) { urls.push(url); }
+  addEventListener() {}
+  close() {}
+};
+global.fetch = async url => {
+  urls.push(url);
+  return url.startsWith('/api/intraday?') ? {json: async () => response} : {ok: false};
+};
+const liveQuotes = new VisualLive.LiveMarket({active: () => active});
+function verify(depth) {
+  urls.length = 0;
+  ensureQuoteStream();
+  if (!depth) fetchDepth(); // 即使入口直接调用也要拒绝；正例只靠订阅切换触发
+  liveQuotes.refresh();
+  assert.equal(depthPanelVisible(), depth);
+  assert.equal(liveQuotes.depth, depth);
+  assert.equal(urls.filter(u => u.startsWith('/api/depth?')).length, depth ? 1 : 0);
+  for (const url of urls.filter(u => u.startsWith('/api/stream/quotes?'))) {
+    assert.equal(url.includes('&depth=1'), depth);
+  }
+}
+async function run() {
+  verify(false); // 类型未知
+  STATE.klineData = {symbol: STATE.symbol, is_index: false};
+  verify(true);
+  STATE.symbol = '000001.SH'; // 旧股资料仍在
+  verify(false);
+  assert.ok(urls.some(u => u.startsWith('/api/stream/quotes?symbols=000001.SH')));
+  STATE.klineData = {symbol: STATE.symbol, is_index: true};
+  verify(false);
+  STATE.period = 'intraday';
+  STATE.symbol = '399006.SZ';
+  STATE.intradayData = {symbol: STATE.symbol, is_index: null, is_etf: false};
+  verify(false); // 指数目录冷启动，后端未确认
+  STATE.intradayData = {symbol: STATE.symbol, is_index: true};
+  verify(false);
+  STATE.symbol = '932001.SH'; // 搜索结果已标注指数
+  STATE.stockInfo = {symbol: STATE.symbol, is_index: false};
+  verify(false);
+  STATE.symbol = '510300.SH';
+  STATE.intradayData = {symbol: STATE.symbol, is_etf: true, is_index: null};
+  verify(false);
+  STATE.intradayData.is_index = false;
+  verify(true);
+  check.checked = false;
+  verify(false);
+  active = false;
+  check.checked = true;
+  STATE.symbol = '600519.SH';
+  STATE.stockInfo = {symbol: STATE.symbol, is_index: false};
+  verify(true); // 午休确认股票后仍有一次 HTTP 拉取
+  STATE.stockInfo.is_index = true;
+  verify(false);
+
+  // 旧浏览器缓存中，未知指数也可能被记成 false。可画旧图，但不能提前拉五档。
+  active = true;
+  STATE.symbol = '399006.SZ';
+  STATE.intradayData = null;
+  const stored = {symbol: STATE.symbol, is_index: false, date: '2026-12-08', version: 'v1',
+    bars: [{time: '11:30'}]};
+  cached = JSON.stringify({ts: Date.now(), data: stored});
+  response = {...stored, is_index: null};
+  verify(false);
+  await fetchIntraday();
+  assert.equal(STATE.intradayData.is_index, null);
+  assert.ok(!urls.some(u => u.startsWith('/api/depth?') || u.includes('&depth=1')));
+
+  // 已确认的普通股票可通过空增量响应恢复分类。
+  STATE.symbol = '000001.SZ';
+  STATE.klineData = null;
+  STATE.intradayData = null;
+  cached = JSON.stringify({ts: Date.now(), data: {...stored, symbol: STATE.symbol}});
+  response = {symbol: STATE.symbol, is_index: false, date: stored.date, delta: true, fields: ['time'], rows: []};
+  verify(false);
+  await fetchIntraday();
+  assert.equal(STATE.intradayData.is_index, false);
+  assert.ok(urls.some(u => u.startsWith('/api/depth?symbol=000001.SZ')));
+}
+run().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => liveQuotes.dispose());
+"""
+        subprocess.run(["node", "-e", script, str(INDEX_HTML.parent / "js/live-market.js")],
+                       check=True, timeout=15)
+
     def test_live_quote_patches_price_line_for_all_views(self):
         on_quote = _extract_fn(self.src, "updateLivePriceLine")
         self.assertIn("STATE.period === 'intraday'", on_quote)
@@ -459,11 +626,12 @@ class PanelGridLeftBehaviorTest(unittest.TestCase):
     def setUpClass(cls):
         src = INDEX_HTML.read_text(encoding="utf-8")
         fns = "\n".join(_extract_fn(src, n) for n in
-                        ("infoPanelOn", "depthSecOn", "sidePanelOn", "panelGridLeft"))
+                        ("infoPanelOn", "supportsDepth", "depthSecOn", "sidePanelOn", "panelGridLeft"))
         cls.script = (
             fns + "\n"
             + "const c = JSON.parse(process.argv[1]);"
-            + "globalThis.STATE = {period: c.period};"
+            + "globalThis.STATE = {period: c.period, symbol: '000001.SZ', indexSymbols: new Set(),"
+            + " stockInfo: {symbol: '000001.SZ', is_index: false}};"
             + "globalThis.document = {getElementById: (id) => c.el[id] || null};"
             + "process.stdout.write(JSON.stringify({"
             + " side: sidePanelOn(), depth: depthSecOn(), left: panelGridLeft()}));"

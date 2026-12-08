@@ -34,7 +34,7 @@ from market import (
     MINUTE_PERIODS,
     TTLCache,
     _fetch_instrument_meta,  # 测试仍 patch 此名; 热路径改用 peek_instrument_meta
-    _intraday_is_index,
+    _instrument_is_index,
     _is_etf,
     _is_index_symbol,
     _safe_float,
@@ -895,7 +895,7 @@ def _segment_kline_response(symbol, period, adjust):
         is_etf = _is_etf(symbol)
         return _json({
             "symbol": symbol, "period": period, "name": inst_meta.get("name") or name or symbol,
-            "count": len(rows), "has_more": False, "is_etf": is_etf, "is_index": _is_index_symbol(symbol),
+            "count": len(rows), "has_more": False, "is_etf": is_etf, "is_index": _instrument_is_index(symbol),
             "fields": ["date", *(field for field, _ in _BAR_FIELDS)], "rows": rows,
             "segment_window": {"first": rows[left - start][0], "last": rows[right - start - 1][0]},
             "segment_more": {"before": start > 0 or retention is None or frame.index[0].date() > retention.date(),
@@ -1101,7 +1101,7 @@ def _kline_body(timing):
         "count": len(klines),
         "_revision": revision,
         "is_etf": is_etf,
-        "is_index": _is_index_symbol(symbol),
+        "is_index": _instrument_is_index(symbol),
         "float_shares": inst_meta.get("float_shares"),
         "total_shares": inst_meta.get("total_shares"),
         "instrument_type": inst_meta.get("type"),
@@ -1402,7 +1402,7 @@ def intraday():
             timestamp_phase = "end_with_auction" if auction_time in df.index else "end"
         df, indicators = compute_all_indicators(df, period="1d", with_atr_val=True)
         # 指数的量额汇总自成分股，两者相除得不到指数点位。
-        is_index = _intraday_is_index(symbol, market)
+        is_index = _instrument_is_index(symbol, market)
         if is_index:
             points = df["close"]
             avgs = points.where(np.isfinite(points) & (points > 0)).expanding().mean().tolist()
@@ -1442,10 +1442,10 @@ def intraday():
         is_etf = _is_etf(symbol)
         if request.args.get("format") == "rows":
             return _intraday_response(symbol, period, count, last_day.strftime("%Y-%m-%d"), bars,
-                                      is_index=is_index is True, is_etf=is_etf, timestamp_phase=timestamp_phase)
+                                      is_index=is_index, is_etf=is_etf, timestamp_phase=timestamp_phase)
         return _json({
             "symbol": symbol,
-            "is_index": is_index is True,
+            "is_index": is_index,
             "is_etf": is_etf,
             "timestamp_phase": timestamp_phase,
             "period": period,

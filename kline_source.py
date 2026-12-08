@@ -136,8 +136,10 @@ def _try_source(name, symbol, period, count, adj, category, idx, chain):
             df = df.loc[index.date < now.date()]
     if df is not None and df.empty:
         df = None
+    # 取数线程完成后可能刚好复市。按裁剪时的行情时刻复核，避免误拒上午末柱。
+    asof = df.attrs.pop("_intraday_asof", None) if df is not None and category == "intraday" else None
     if df is not None and period.endswith("m") and not _minute_fresh(
-            df, symbol=symbol, period=period, intraday=category == "intraday"):
+            df, symbol=symbol, period=period, intraday=category == "intraday", now=asof):
         log.warning("数据源 %s 分钟K数据过旧 (末根 %s), 视为失败",
                     name, df.index[-1])
         perf.bump(f"src_stale_{name}")

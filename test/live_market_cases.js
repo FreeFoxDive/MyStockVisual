@@ -108,6 +108,54 @@ const finish = async (r, data) => {
   context.document.hidden = false; resources.visibility();
   assert.ok(streams.at(-1) !== resourceStream, 'visible page resubscribes');
   resources.dispose();
+
+  // 修改五档订阅时，报价和末柱仍会完成，旧盘口请求和 SSE 回调则失效。
+  {
+    const chart = new LiveMarket();
+    const tail = { period: '1d', count: 1006, adjust: 'none' };
+    const start = requests.length;
+    chart.setSymbols(['A'], false, tail);
+    const [quoteRequest, tailRequest] = requests.slice(start);
+    const quoteStream = streams.at(-1);
+    chart.setSymbols(['A'], true, tail);
+    assert.equal(requests.length, start + 3);
+    const depthRequest = requests.at(-1);
+    const depthStream = streams.at(-1);
+    assert.equal(quoteStream.closed, true);
+    assert.match(depthStream.url, /[&]depth=1/);
+    chart.setSymbols(['A'], false, tail);
+    assert.equal(requests.length, start + 3);
+    assert.equal(depthRequest.opts.signal.aborted, true);
+    assert.equal(quoteRequest.opts.signal.aborted, false);
+    assert.equal(tailRequest.opts.signal.aborted, false);
+    assert.doesNotMatch(streams.at(-1).url, /[&]depth=1/);
+    await finish(quoteRequest, { A: q(14, 140) });
+    await finish(tailRequest, bars);
+    await finish(depthRequest, { depth: { symbol: 'A', bid_prices: [14], ask_prices: [15] } });
+    assert.equal(chart.get('A').last_price, 14);
+    assert.equal(chart.get('A', 'bars').bars[0].close, 14);
+    assert.equal(chart.get('A', 'depth'), undefined);
+    chart.tick();
+    assert.equal(requests.length, start + 3, 'poll throttling survives a depth-only change');
+    chart.dispose();
+  }
+  {
+    const lunch = new LiveMarket({ active: () => false, streamActive: () => true, streamStatus: true });
+    const start = requests.length;
+    lunch.setSymbols(['A']);
+    lunch.poll('quote', ['A']);
+    const [probe, quoteRequest] = requests.slice(start);
+    lunch.setSymbols(['A'], true);
+    assert.equal(requests.length, start + 2, 'keep the pending quote and stream status check at lunch');
+    assert.equal(quoteRequest.opts.signal.aborted, false);
+    assert.equal(probe.opts.signal.aborted, false);
+    await finish(probe, { sse_allowed: true });
+    assert.match(streams.at(-1).url, /[&]depth=1/, 'stream uses the depth setting when the probe finishes');
+    await finish(quoteRequest, { A: q(14, 140) });
+    assert.equal(lunch.get('A').last_price, 14);
+    lunch.dispose();
+  }
+
   // 超出 SSE 覆盖范围(前 50)的标的必须始终保留 HTTP 轮询回退。
   const wide = new LiveMarket({ onQuote: () => {} });
   const wideSyms = Array.from({ length: 60 }, (_, i) => '6000' + String(i).padStart(2, '0') + '.SH');

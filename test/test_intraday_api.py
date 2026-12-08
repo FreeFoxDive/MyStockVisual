@@ -419,9 +419,10 @@ class IntradayRouteTest(unittest.TestCase):
             etf = get("512980.SH")
             packed_etf = get("512980.SH", "&format=rows")
             self.instrument_meta.return_value = None
-            unknown = get("000300.SH", "&format=rows")
+            unknown = get("399006.SZ", "&format=rows")
+            unknown_legacy = get("399006.SZ")
             self.instrument_meta.return_value = {"type": "index"}
-            classified = get("000300.SH", f"&format=rows&since={unknown['version']}")
+            classified = get("399006.SZ", f"&format=rows&since={unknown['version']}")
 
         self.assertTrue(index["is_index"])
         self.assertAlmostEqual(index["bars"][-1]["avg_price"], df.close.mean())
@@ -431,7 +432,8 @@ class IntradayRouteTest(unittest.TestCase):
         self.assertTrue(etf["is_etf"])
         self.assertTrue(packed_etf["is_etf"])
         self.assertAlmostEqual(stock["bars"][-1]["avg_price"], _vwap(_AVG_CLOSES, _AVG_VOLS)[-1])
-        self.assertFalse(unknown["is_index"])
+        self.assertIsNone(unknown["is_index"])
+        self.assertIsNone(unknown_legacy["is_index"])
         self.assertTrue(all(row[unknown["fields"].index("avg_price")] is None for row in unknown["rows"]))
         self.assertTrue(classified["is_index"])
         self.assertFalse(classified["delta"])

@@ -1642,6 +1642,7 @@ const STATE = {
   _foregroundLoading: false,
   _premiumTask: null,
   depth: null,           // 五档盘口 (/api/depth, 所有周期)
+  indexSymbols: new Set(['000001.SH']), // 搜索和历史已确认的指数，按完整代码区分交易所
   intradayAxis: null,    // 分时固定窗口槽位表 {slots, barAt} (见 intradaySessionSlots); null = 未启用
   stockInfo: null,
   chart: null,
@@ -2769,6 +2770,7 @@ function renderFetchedKline(data) {
       && sameKlineBars(drawn.klines, data.klines)) {
     // tooltip 持有建图时的 bars。等价回包复用该数组，后续实时补丁才能同步到提示框。
     data.klines = drawn.klines;
+    applySidePanels(); // 标的分类可以变化，即使 K 线保持原样。
     STATE._periodSwitching = false;
     return false;
   }
@@ -3558,6 +3560,8 @@ async function fetchData(opts) {
       if (Date.now() - cached.ts < ttl * 1000 && cached.data && !cached.data.meta?.adjust_fallback
           && (MINUTE_PERIODS.includes(period) || cached.data.history_cursor)
           && !(needsWarmup && lacksWarmup)) {
+        // 旧缓存把未知标的记成 false。画图可复用，五档等服务端重新确认。
+        if (cached.data.is_index === false) delete cached.data.is_index;
         STATE.klineData = cached.data;
         STATE.klineData.request_count = count;
         adoptKlineQuoteStamp(STATE.klineData);
@@ -3633,8 +3637,8 @@ async function fetchData(opts) {
     markClosedDailyBar(data, requestedCloseKey);
     STATE._klineRecoverFails = 0;
     syncAdjustMeta(data);
-    ensureQuoteStream();
     STATE.klineData = data;
+    ensureQuoteStream();
     finishMinuteViewRequest(minuteAttempt, data);
     adoptKlineQuoteStamp(STATE.klineData);
     const liveQ = liveQuotes.get(data.symbol, 'quote');
@@ -3798,9 +3802,22 @@ function infoPanelOn() {
   return !chk || chk.checked;
 }
 
+function supportsDepth() {
+  const symbol = STATE.symbol;
+  if (STATE.indexSymbols.has(symbol)) return false;
+  // 首屏/换股先只订报价，等当前标的分类到达。上一只的资料不能放行五档。
+  let confirmed = false;
+  for (const data of [STATE.klineData, STATE.intradayData, STATE.stockInfo]) {
+    if (data?.symbol !== symbol) continue;
+    if (data.is_index) return false;
+    if (data.is_index === false) confirmed = true;
+  }
+  return confirmed;
+}
+
 function depthSecOn() {
   const chk = document.getElementById('chk-depth');
-  return !!chk && chk.checked;
+  return !!chk && chk.checked && supportsDepth();
 }
 
 // 五档已并入基本信息框内, 侧栏可见性由「信息」决定; 「五档」只控制框内五档子块
@@ -3864,6 +3881,8 @@ function applySidePanels() {
   syncDepthHost();
   const phone = isPhoneUi();
   const depthOn = depthPanelVisible();
+  const lblDepth = document.getElementById('lbl-depth');
+  if (lblDepth) lblDepth.style.display = !supportsDepth() || (phone && STATE.period !== 'intraday') ? 'none' : '';
   showSidePanel(sidePanelOn());
   showDepthSection(depthOn);
   const dp = document.getElementById('depth-dock');
@@ -4309,7 +4328,7 @@ async function fetchPledge(symbol, retry = 0) {
     const response = await fetch('/api/pledge?view=chart&symbol=' + encodeURIComponent(symbol));
     if (!response.ok) return;
     const data = await response.json();
-    if (STATE.symbol !== symbol || STATE._pledgePending !== task) return;
+    if (STATE.symbol !== symbol || STATE._pledgePending !== task || marketStore.infos[symbol]?.is_index === true) return;
     if (data.ready === false) {
       if (retry < 3) setTimeout(() => {
         if (STATE.symbol === symbol && !Object.prototype.hasOwnProperty.call(marketStore.infos[symbol] || {}, 'pledge_ratio')) {
@@ -4352,18 +4371,18 @@ async function fetchStockInfo(enrich = false, retry = 0) {
     if (STATE.symbol !== symbol || STATE._infoReqSeq !== seq) return; // 已切走/旧响应
     const old = marketStore.infos[symbol];
     // 核心行情每分钟刷新，成功取得的补充资料继续显示至下一次补取。
-    if (!enrich && old) for (const key of ['industry', 'limit_up', 'limit_down', 'float_shares', 'total_shares', 'pe', 'pb']) {
+    if (!enrich && old && update.is_index !== true) for (const key of ['industry', 'limit_up', 'limit_down', 'float_shares', 'total_shares', 'pe', 'pb']) {
       if (update[key] == null && old[key] != null) delete update[key];
     }
     const data = { ...old, ...update, symbol };
     data._revision = seq;
     marketStore.accept('info', symbol, data);
+    if (Object.prototype.hasOwnProperty.call(update, 'pledge_ratio')) showPledge(update.pledge_ratio);
     updateLiveStockInfo(marketStore.quotes[symbol], symbol);
     // 完整资料延后请求；它慢或失败时，已显示的核心行情仍然保留。
     if (enrich) STATE._infoEnriched = { symbol, at: Date.now(), session: marketClock.state.phase };
     if (!enrich && STATE.symbol === symbol) {
-      if (Object.prototype.hasOwnProperty.call(update, 'pledge_ratio')) showPledge(update.pledge_ratio);
-      else if (!Object.prototype.hasOwnProperty.call(data, 'pledge_ratio')) fetchPledge(symbol);
+      if (!Object.prototype.hasOwnProperty.call(data, 'pledge_ratio')) fetchPledge(symbol);
       const cached = STATE._infoEnriched;
       if (cached?.symbol !== symbol || cached.session !== marketClock.state.phase || Date.now() - cached.at >= 300000) fetchStockInfo(true);
     }
@@ -4555,7 +4574,6 @@ function drawSidePanelShot(ctx, model, scale) {
 
 async function fetchDepth() {
   if (!depthPanelVisible()) return;
-  ensureQuoteStream();
   const symbol = STATE.symbol;
   const cached = liveQuotes.get(symbol, 'depth');
   if (cached && !STATE.depth) marketStore.accept('depth', symbol, cached);
@@ -4747,7 +4765,16 @@ VisualMarketStore.watch(() => marketStore.last, (change) => {
     STATE.depth = change.value;
     renderDepth(change.value);
   } else if (change.kind === 'info') {
+    const hadDepth = supportsDepth();
     STATE.stockInfo = change.value;
+    if (hadDepth !== supportsDepth()) {
+      const intraday = STATE.intradayData;
+      const visibleIntraday = STATE.period === 'intraday' && intraday?.symbol === STATE.symbol;
+      const priorRight = visibleIntraday ? panelGridRight() : null;
+      applySidePanels();
+      if (visibleIntraday && priorRight !== panelGridRight()) renderIntraday(intraday);
+      ensureQuoteStream();
+    }
     renderStockInfo(change.value);
     if (typeof posCalcModalOpen === 'function' && posCalcModalOpen()) renderPosCalcModal();
   }
@@ -4940,12 +4967,16 @@ function updateLiveStockInfo(q, symbol = STATE.symbol) {
   // 溢价缓存的「过期」还会随时间变 —— 都并进 stockInfo, 面板与截图共用这一份。
   if (kd && kd.symbol === symbol) {
     d.is_etf = !!kd.is_etf;
-    d.is_index = !!kd.is_index;
+    if (kd.is_index === true) d.is_index = true;
     if (kd.float_shares != null) d.float_shares = Number(kd.float_shares);
   }
+  if (STATE.intradayData?.symbol === symbol && STATE.intradayData.is_index === true) d.is_index = true;
   // 日K 前复权/不复权的末根 ATR 与算仓同口径。stock-info 还没带回 ATR 时先用它，
   // 后复权价不能拿来当止损距离。
-  if (STATE.period === '1d' && STATE.adjust !== 'hfq') {
+  if (d.is_index === true) {
+    d.atr14 = null;
+    d.atr20 = null;
+  } else if (STATE.period === '1d' && STATE.adjust !== 'hfq') {
     const kd = STATE.klineData;
     if (kd && kd.symbol === symbol && kd.klines && kd.klines.length) {
       const last = kd.klines[kd.klines.length - 1];
@@ -4968,7 +4999,11 @@ function ensureQuoteStream() {
   const tail = ['1d', '1w', '1M'].includes(STATE.period)
     ? { period: STATE.period, count: STATE.period === '1d' ? DAILY_COUNT : 300, adjust: STATE.adjust } : null;
   // 五档订阅跟随「是否可见」: 手机非分时五档不显示, 就别再轮询/订阅 (depthPanelVisible 内部仍以 depthSecOn 为总闸门)
-  liveQuotes.setSymbols([STATE.symbol], depthPanelVisible(), tail);
+  const depth = depthPanelVisible();
+  const startDepth = depth && (!liveQuotes.depth || !liveQuotes.symbols.includes(STATE.symbol));
+  liveQuotes.setSymbols([STATE.symbol], depth, tail);
+  // 休市时 LiveMarket 不轮询，分类确认后也要取一次最近盘口。
+  if (startDepth) fetchDepth();
 }
 function scheduleQuoteStream() { ensureQuoteStream(); }
 
@@ -5611,7 +5646,7 @@ function renderHistoryTags() {
     const tag = document.createElement('span');
     tag.className = 'history-tag';
     tag.title = h.symbol;
-    tag.addEventListener('click', () => switchToHistory(h.symbol));
+    tag.addEventListener('click', () => switchToHistory(h.symbol, h.type));
     if (Object.hasOwn(badges, h.type)) {
       const badge = document.createElement('span');
       badge.className = 'type-badge tb-' + h.type;
@@ -5692,8 +5727,8 @@ function deleteHistoryOnServer(symbol) {
   historyWrite = historyWrite.then(() => fetch(url, { method: 'DELETE' })).catch(() => {});
 }
 
-function switchToHistory(symbol) {
-  switchSymbol(symbol);
+function switchToHistory(symbol, type) {
+  switchSymbol(symbol, true, type);
   loadCurrent(); // 与搜索/回车一致: K线/分时 + 基本信息 + 五档
 }
 
@@ -5989,7 +6024,7 @@ async function fetchIntraday(opts) {
   if (opts && opts.retainChart && mem && mem.symbol === symbol
       && Array.isArray(mem.bars) && mem.bars.length) {
     renderIntraday(mem);
-    fetchDepth();
+    ensureQuoteStream();
     cacheHit = true;
   }
 
@@ -6007,9 +6042,10 @@ async function fetchIntraday(opts) {
       if (raw) {
         const cached = JSON.parse(raw);
         if (Date.now() - cached.ts < 120000 && cached.data) {  // 120s TTL
+          if (cached.data.is_index === false) delete cached.data.is_index;
           STATE.intradayData = cached.data;
           renderIntraday(cached.data);
-          fetchDepth();
+          ensureQuoteStream();
           cacheHit = true;
         }
       }
@@ -6034,6 +6070,12 @@ async function fetchIntraday(opts) {
     if (packed) {
       if (id.delta && (!base || base.date !== id.date)) return;
       if (id.delta && !packed.length) {
+        // 即使行情柱未变，服务端也会返回标的分类。
+        if (base.is_index !== id.is_index) {
+          base.is_index = id.is_index;
+          renderIntraday(base);
+          ensureQuoteStream();
+        }
         finishMinuteViewRequest(minuteAttempt, base);
         return;
       }
@@ -6050,7 +6092,7 @@ async function fetchIntraday(opts) {
     STATE.intradayData = id;
     renderIntraday(STATE.intradayData);
     finishMinuteViewRequest(minuteAttempt, id);
-    fetchDepth();  // 五档初始拉取
+    ensureQuoteStream();
     // 保存到 localStorage
     try {
       localStorage.setItem(_cacheKey, JSON.stringify({ ts: Date.now(), data: id }));
@@ -6345,7 +6387,7 @@ function onConfigChange() {
   applyIndSheet();   // 勾选变了 → 手机触发按钮上的副图计数跟着变
   updateIndMoreCount();
   syncIndScroll();
-  if (depthPanelVisible()) fetchDepth();
+  ensureQuoteStream();
   if (sidePanelOn() && !STATE.stockInfo) fetchStockInfo();
   syncPosition(); // 持仓徽章 + 风控线开关显隐 (线条由下方 onIndicatorChange 重建)
   onIndicatorChange();
@@ -7962,9 +8004,6 @@ function applyPeriodUI(period) {
     STATE.chips = null;
     STATE._chipsPending = null;
   }
-  // 五档勾选框: 手机只分时才有效 (其余周期五档根本不显示, 免得留个死控件); 桌面/平板常显
-  const lblDepth = document.getElementById('lbl-depth');
-  if (lblDepth) lblDepth.style.display = (isPhoneUi() && period !== 'intraday') ? 'none' : '';
   applySidePanels();
   applyIndSheet();   // 周期变了 → 副图计数与浮层分组要跟着重算
 }
@@ -8070,9 +8109,10 @@ function normalizeChartSymbol(input) {
   return symbol + '.SH';
 }
 
-function switchSymbol(symbol, pushUrl = true) {
+function switchSymbol(symbol, pushUrl = true, type = '') {
   symbol = normalizeChartSymbol(symbol);
   if (!symbol) return false;
+  if (type === 'index') STATE.indexSymbols.add(symbol);
   document.getElementById('symbol-input').value = symbol;
   if (symbol === STATE.symbol) return false;
   cancelHistoryLoading();
@@ -8172,6 +8212,7 @@ function resetSidePanelData() {
 function loadCurrent() {
   resetSidePanelData(); // 换股先作废旧股面板数据, 避免信息/五档停留在上一只
   STATE._marketLoadedSymbol = STATE.symbol;
+  applySidePanels();
   ensureQuoteStream();  // SSE 快照流跟随当前标的 (含分时换股)
   refreshSymbolPanels(); // 市场数据抽屉/预警弹窗随换股刷新
   loadTrades(STATE.symbol);
@@ -8197,7 +8238,7 @@ function refresh() {
         const results = data.results || [];
         if (results.length > 0) {
           const r = results[0];
-          switchSymbol(r.symbol);
+          switchSymbol(r.symbol, true, r.type);
           loadCurrent();
         }
       })
@@ -12454,8 +12495,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (idx < 0 || idx >= searchResults.length) return;
     const r = searchResults[idx];
     closeDropdown();
-    STATE._lastSearchType = r.type || '';
-    switchSymbol(r.symbol);
+    switchSymbol(r.symbol, true, r.type);
     loadCurrent(); // 分时/日K 都刷新 基本信息 + 五档
   }
 
@@ -12653,6 +12693,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (synced.length > 0) {
         document.getElementById('symbol-input').value = synced[0].symbol;
         STATE.symbol = normalizeChartSymbol(synced[0].symbol);
+        if (synced[0].type === 'index') STATE.indexSymbols.add(STATE.symbol);
         syncSymbolUrl(true);
       }
       scheduleInit();

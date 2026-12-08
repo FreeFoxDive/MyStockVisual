@@ -110,6 +110,20 @@ class KlineCacheTest(unittest.TestCase):
     def _get(self, period="1w"):
         return self.client.get(f"/api/kline?symbol={self.SYMBOL}&period={period}")
 
+    def test_chart_classification_when_index_catalog_is_cold(self):
+        import market
+
+        _, quote, _, api_meta = self._patches()
+        with mock.patch.object(self.api, "fetch_kline_ex", return_value=(_kline_df(), "x", "mairui")), \
+             quote, api_meta, mock.patch.object(market, "_is_index_symbol", return_value=False), \
+             mock.patch.object(market._stock_cache, "_cached", return_value=([], 0)), \
+             mock.patch.object(market, "peek_instrument_meta", return_value=None):
+            for symbol, expected in [("399006.SZ", None), ("000001.SH", True), ("000001.SZ", False)]:
+                with self.subTest(symbol=symbol):
+                    response = self.client.get(f"/api/kline?symbol={symbol}&period=1w")
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIs(response.get_json()["is_index"], expected)
+
     def test_600900_chart_views_at_session_boundaries(self):
         import market_hours
 
