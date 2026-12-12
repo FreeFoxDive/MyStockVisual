@@ -26,6 +26,24 @@ class ChartTransportTest(unittest.TestCase):
     def setUp(self):
         self.app = Flask(__name__)
 
+    def test_minute_label_phase_uses_exchange_days_before_pagination(self):
+        for symbol, period, samples, expected in (
+            ("600000.SH", "1m", {"2026-12-08": ["09:30", "09:31", "11:30", "15:00"],
+                                 "2026-12-09": ["09:30", "13:00", "14:59"],
+                                 "2026-12-10": ["10:03", "10:04"]},
+             {"2026-12-08": "end_with_auction", "2026-12-09": "start"}),
+            ("00700.HK", "5m", {"2026-02-16": ["09:35", "12:00"], "2026-02-20": ["09:30", "13:00", "15:55"]},
+             {"2026-02-16": "end", "2026-02-20": "start"}),
+            ("AAPL", "60m", {"2026-11-27": ["10:30", "13:00"], "2026-11-30": ["09:30", "15:30"]},
+             {"2026-11-27": "end", "2026-11-30": "start"}),
+        ):
+            with self.subTest(symbol=symbol):
+                index = pd.to_datetime([day + " " + stamp for day, stamps in samples.items() for stamp in stamps])
+                self.assertEqual(kline._minute_timestamp_phases(symbol, period, index)["timestamp_phases"], expected)
+        ambiguous = pd.to_datetime(["2026-12-08 09:30", "2026-12-08 09:31"])
+        self.assertEqual(kline._minute_timestamp_phases("600000.SH", "1m", ambiguous),
+                         {"timestamp_phase": "end_with_auction", "timestamp_phases": {}})
+
     def segment_request(self, source, period, start, end, symbol="600002.SH", *,
                         exact=False, include_next=False, adjust="forward"):
         with self.app.test_request_context("/api/kline", query_string={
@@ -925,14 +943,16 @@ class ChartTransportTest(unittest.TestCase):
                         (ids["chart_user"],),
                     )
                     trades._insert_legs(conn, cursor.lastrowid, [{"side": "buy", "price": 9,
-                                                                 "quantity": 100, "date": "2026-11-23", "note": "private"}])
+                                                                 "quantity": 100, "date": "2026-11-23",
+                                                                 "time": "10:03:27", "note": "private"}])
                 filters = {"symbol": "000792.SZ"}
                 with patch.object(trades, "_trade_metrics", side_effect=AssertionError("chart should skip fees")):
                     rows, total = trades.list_trades(ids["chart_user"], filters, chart=True)
                     self.assertEqual(trades.list_trades(ids["another_user"], filters, chart=True), ([], 0))
                 self.assertEqual(total, 1)
                 self.assertEqual(rows[0]["cost_price"], 9)
-                self.assertEqual(rows[0]["legs"], [{"side": "buy", "price": 9, "quantity": 100, "date": "2026-11-23"}])
+                self.assertEqual(rows[0]["legs"], [{"side": "buy", "price": 9, "quantity": 100,
+                                                   "date": "2026-11-23", "time": "10:03:27"}])
             finally:
                 trades._db_path = original_db
 
@@ -948,6 +968,18 @@ class ChartTransportTest(unittest.TestCase):
             market._pledge_cache = pledge
             self.assertEqual(market_api.stock_info().get_json()["pledge_ratio"], 7.5)
             self.assertEqual(refresh.call_count, 2)
+
+    def test_trade_chart_sends_exchange_sessions_for_timed_fills_only(self):
+        from api import trades as trade_api
+        records = [{"type": "simple", "entry_date": "2026-11-27", "entry_time": "12:59:05"},
+                   {"type": "batch", "legs": [{"date": "2026-11-25", "time": "10:05"},
+                                               {"date": "2026-11-24", "time": None}]}]
+        with self.app.test_request_context("/api/trades?symbol=AAPL&view=chart"), \
+             patch.object(trade_api, "_require_user", return_value={"id": 2}), \
+             patch.object(trades, "list_trades", return_value=(records, 2)):
+            self.assertEqual(trade_api.trades_list().get_json()["trade_sessions"], {
+                "2026-11-25": [["09:30", "16:00"]], "2026-11-27": [["09:30", "13:00"]],
+            })
 
     def test_off_session_quote_recheck_reads_cache_only(self):
         symbol = "000792.SZ"

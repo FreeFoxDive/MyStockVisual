@@ -1,0 +1,135 @@
+"""真实浏览器、离线接口，验证长批次核对保存及各页面共用弹窗。"""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+from flask import Flask, jsonify, request, send_file
+from werkzeug.serving import make_server
+
+TEST_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TEST_DIR))
+from test_chart_browser import QuietHandler, chrome_binary, wait_for_browser
+
+
+class BatchTradeBrowserTest(unittest.TestCase):
+    def test_long_batch_review_and_save(self):
+        legs = [{
+            "id": i + 1000, "side": "buy" if i % 2 else "sell", "price": 10 + i / 100,
+            "quantity": 100, "date": "2024-03-01", "time": f"10:{i // 60:02}:{i % 60:02}",
+            "reason": "加仓" if i % 2 else "减仓", "note": f"成交记录 {i}",
+        } for i in range(1, 81)]
+        for leg in legs[:4]:
+            leg["note"] += "NoBreakTradeNote" * 25
+        trade = {
+            "id": 73, "type": "batch", "symbol": "600000.SH", "name": "离线样本",
+            "status": "closed", "entry_price": 10.01, "entry_date": "2024-03-01",
+            "exit_price": 10.8, "exit_date": "2024-03-01", "quantity": 0, "legs": legs, "model_id": 1,
+            "pnl": 1234567.89, "return_pct": 12.34,
+        }
+        simple = {
+            "id": 74, "type": "simple", "symbol": "000001.SZ", "name": "长名称" + "LongFundName" * 20,
+            "status": "closed", "quantity": 1000000, "entry_price": 10, "exit_price": 8.765,
+            "pnl": -1235000, "return_pct": -12.35,
+            "entry_date": "2024-03-01", "exit_date": "2024-03-04", "model_id": 2,
+            "entry_reason": "历史买入理由", "entry_note": "长备注 <文本> " * 25,
+            "exit_reason": "卖出理由" * 35, "exit_note": "LongExitNote" * 40,
+        }
+        repo = {
+            "id": 75, "type": "reverse_repo", "symbol": "204001.SH", "name": "沪市逆回购" * 30,
+            "status": "open", "quantity": 1000, "entry_price": 2.3, "repo_days": 1,
+            "interest": 0.06, "fees": 0.01, "pnl": 0.05,
+            "entry_date": "2024-03-01", "exit_date": "2024-03-04",
+            "entry_reason": "闲钱短期理财", "entry_note": "旧记录逆回购备注 <保留>\n" + "LegacyRepoNote" * 30,
+        }
+        records = [trade, simple, repo, {**repo, "id": 76, "exit_date": "2099-01-01"},
+                   {**simple, "id": 77, "status": "open", "exit_date": None, "exit_price": None,
+                    "model_id": None, "pnl": None, "return_pct": None}]
+        self.run_page("batch_trade_browser.js", {
+            "auth/me": {"username": "offline"},
+            "models": [
+                {"id": 1, "name": "趋势模型", "active": True, "hold_days": 10},
+                {"id": 2, "name": "历史模型", "active": False, "hold_days": 5},
+            ],
+            "trade-reasons": {"entry": ["加仓"], "exit": ["减仓"]},
+            "trades/stats": {
+                "summary": {"total_pnl": 1234567.89, "total_return_pct": 12.34},
+                "series": {"week": [{"label": "2024-W09", "pnl": 1234567.89, "count": 1, "win_rate": 100}]},
+                "open_positions": [records[-1]],
+            },
+            "trades": {"trades": records, "total": len(records)},
+            "search": {"results": [{"name": trade["name"], "symbol": trade["symbol"]}]},
+        })
+
+    def test_shared_dialogs(self):
+        self.run_page("dialog_browser.js", {
+            "auth/me": {"username": "offline", "is_admin": True},
+            "admin/users": [{"id": 7, "username": "离线样本<test>"}],
+            "models": [{"id": 1, "name": "趋势模型", "active": True}],
+            "monitor/overview": {
+                "trendline_monitors": [{"symbol": "600000.SH", "drawing_id": "sample"}],
+                "price_alerts": [{"symbol": "600000.SH", "id": 12, "enabled": True}],
+            },
+        })
+
+    def run_page(self, script, data):
+        chrome = chrome_binary()
+        if not chrome:
+            if os.getenv("VISUAL_REQUIRE_CHROME") == "1":
+                self.fail("VISUAL_REQUIRE_CHROME=1 但找不到 Chrome/Chromium")
+            self.skipTest("未安装 Chrome/Chromium")
+
+        app = Flask(__name__, static_folder=str(TEST_DIR.parent / "static"), static_url_path="")
+        finished = threading.Event()
+        results = []
+
+        @app.get("/")
+        def host():
+            return ('<!doctype html><meta charset="utf-8"><title>Batch trade test</title>'
+                    '<iframe id="viewport" style="border:0" width="1280" height="800"></iframe>'
+                    '<script src="/runner.js"></script>')
+
+        @app.get("/runner.js")
+        def runner():
+            return send_file(TEST_DIR / script, mimetype="text/javascript")
+
+        @app.get("/api/<path:path>")
+        def api(path):
+            return jsonify(data.get(path, {}))
+
+        @app.post("/result")
+        def report():
+            results.append(request.get_json())
+            finished.set()
+            return {}
+
+        server = make_server("127.0.0.1", 0, app, threaded=True, request_handler=QuietHandler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
+            flags = ["--headless=new", "--window-size=1440,1000", "--disable-gpu", "--no-first-run",
+                     "--no-default-browser-check", "--disable-background-networking", "--no-proxy-server",
+                     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                     f"--user-data-dir={profile}"]
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                flags.append("--no-sandbox")
+            log_path = Path(profile) / "chrome.log"
+            with log_path.open("wb") as log, subprocess.Popen(
+                    [chrome, *flags, f"http://127.0.0.1:{server.server_port}/"],
+                    stdout=subprocess.DEVNULL, stderr=log) as browser:
+                try:
+                    completed = wait_for_browser(finished, browser, 35)
+                finally:
+                    browser.terminate()
+                    try:
+                        browser.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        browser.kill()
+            self.assertTrue(completed, f"浏览器用例未返回 (exit {browser.returncode})\n"
+                            + log_path.read_bytes()[-2500:].decode(errors="replace"))
+            self.assertEqual(results, [{"ok": True}])

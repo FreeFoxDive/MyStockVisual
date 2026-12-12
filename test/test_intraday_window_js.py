@@ -277,6 +277,14 @@ process.stdout.write(JSON.stringify(windows.map(sample => {
 """, _bars("09:30", "09:31", "10:15", "11:30", "13:01"))
         self.assertEqual(out, [[241, "09:30", "11:30", "13:01", "15:00"]] * 4)
 
+    def test_known_start_phase_on_partial_day(self):
+        out = self._run("""
+const bars = JSON.parse(process.argv[1]);
+const ax = intradaySessionSlots('600900.SH', bars, 'start');
+process.stdout.write(JSON.stringify([ax.phase, ax.slots[0], ax.slots[120], ax.slots.at(-1)]));
+""", _bars("10:05"))
+        self.assertEqual(out, ["start", "09:30", "13:00", "14:59"])
+
     def test_hk_us_keep_the_old_axis(self):
         """港/美股会话长度不同 (330/390 分钟) 且时间戳口径未实测 → 不启用固定窗口。"""
         out = self._run("""
@@ -473,7 +481,7 @@ const document = {getElementById: () => ({checked:false})};
 const isPhoneUi = () => false, sidePanelOn = () => false, isHaltBar = () => false, C = () => ({}),
       panelGridLeft = () => 0, panelGridRight = () => 0, buildKlineMarkLines = noop,
       spanPx = () => 0, mainRowOffsets = () => ({}), chartTitleText = noop, intradayAvgText = noop,
-      INTRADAY_EMPTY_CANDLE = '-', MAIN_TITLE_FONT = '';
+      INTRADAY_EMPTY_CANDLE = '-', MAIN_TITLE_FONT = '', TradeBars = {group: () => new Map()}, buildTradeMarkers = noop;
 function applyPeriodUI(p) { STATE.period = p; }
 function fetchData() { renderFetchedKline(daily); }
 function updateChart() {

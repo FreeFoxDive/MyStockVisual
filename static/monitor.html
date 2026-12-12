@@ -232,6 +232,7 @@ td.sym a:hover { color: var(--btn-active); }
 </div>
 
 <script src="/js/api.js"></script>
+<script src="/js/dialog.js"></script>
 <script src="/js/live-market.js"></script>
 <script src="/js/market-clock.js"></script>
 <script src="/vendor/vue-3.5.13.global.prod.js"></script>
@@ -336,6 +337,7 @@ function render(data) {
   renderAlerts(data.alerts || []);
   renderTrendlineMonitors(data.trendline_monitors || []);
   renderPriceAlerts(data.price_alerts || []);
+  syncMonitorActions();
   const empty = document.getElementById("empty-box");
   const posSection = document.getElementById("pos-section");
   if (!positions.length) {
@@ -544,22 +546,41 @@ function renderPriceAlerts(list) {
   </tr>`).join("");
 }
 
+// 确认期间和请求途中都可能刷新列表。按操作和记录 ID 加锁，不依赖旧按钮。
+const pendingMonitorActions = new Set();
+function syncMonitorActions() {
+  for (const button of document.querySelectorAll('#tl-tbody [data-did]')) {
+    button.disabled = pendingMonitorActions.has('stop:' + button.dataset.did);
+  }
+  for (const button of document.querySelectorAll('#pa-tbody .danger[data-aid]')) {
+    button.disabled = pendingMonitorActions.has('delete:' + button.dataset.aid);
+  }
+}
+
 async function stopTrendlineMonitor(btn) {
   const id = btn.dataset.did;
-  if (!id || !confirm("停止该趋势线监控? 之后可在图表画线菜单重新开启。")) return;
-  btn.disabled = true;
+  const key = 'stop:' + id;
+  if (!id || btn.disabled || pendingMonitorActions.has(key) || !await VisualDialog.ask({
+    title: '停止趋势线监控', message: '确定停止该趋势线监控吗？之后可在图表画线菜单重新开启。',
+    action: '停止监控', tone: 'warning',
+  })) return;
+  if (pendingMonitorActions.has(key) || !STATE.overview?.trendline_monitors?.some(m => String(m.drawing_id) === id)) return;
+  pendingMonitorActions.add(key);
+  syncMonitorActions();
   try {
     const r = await api("/api/trendline-monitors/" + encodeURIComponent(id), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled: false }),
     });
-    if (r && r.ok === false) { showToast("停止失败: 未找到该监控线"); btn.disabled = false; return; }
+    if (r && r.ok === false) { showToast("停止失败: 未找到该监控线"); return; }
     showToast("已停止趋势线监控");
     await loadOverview();
   } catch (e) {
-    btn.disabled = false;
     showToast("停止失败: " + (e.message || e));
+  } finally {
+    pendingMonitorActions.delete(key);
+    syncMonitorActions();
   }
 }
 
@@ -584,16 +605,24 @@ async function togglePriceAlert(btn) {
 
 async function deletePriceAlert(btn) {
   const id = btn.dataset.aid;
-  if (!id || !confirm("删除这条条件预警?")) return;
-  btn.disabled = true;
+  const key = 'delete:' + id;
+  if (!id || btn.disabled || pendingMonitorActions.has(key) || !await VisualDialog.ask({
+    title: '删除条件预警', message: '确定删除这条条件预警吗？删除后无法恢复。',
+    action: '确认删除', tone: 'danger',
+  })) return;
+  if (pendingMonitorActions.has(key) || !STATE.overview?.price_alerts?.some(a => String(a.id) === id)) return;
+  pendingMonitorActions.add(key);
+  syncMonitorActions();
   try {
     const r = await api("/api/alerts/" + encodeURIComponent(id), { method: "DELETE" });
-    if (r && r.ok === false) { showToast("删除失败"); btn.disabled = false; return; }
+    if (r && r.ok === false) { showToast("删除失败"); return; }
     showToast("已删除预警");
     await loadOverview();
   } catch (e) {
-    btn.disabled = false;
     showToast("删除失败: " + (e.message || e));
+  } finally {
+    pendingMonitorActions.delete(key);
+    syncMonitorActions();
   }
 }
 

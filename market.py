@@ -1331,7 +1331,16 @@ def fetch_af_history(symbol, period, count, adjust, end_time, *, minute_symbol=F
     out = _normalize(frame, prefer_time=period in MINUTE_PERIODS, min_bars=1)
     if out is None:
         raise ValueError("历史行情格式无效")
+    if period in MINUTE_PERIODS:
+        out = local_minute_frame(out, symbol)
     return out[~out.index.duplicated(keep="last")].sort_index()
+
+
+def local_minute_frame(df, symbol):
+    """分钟 API 用交易所当地墙钟作游标与标签；SDK 的无时区当地时间可直接复用。"""
+    if df.index.tz is None:
+        return df
+    return df.tz_convert(kline_source.exchange_zone(_symbol_market(symbol))).tz_localize(None)
 
 
 def _fetch_af_kline(symbol, period, count, adjust="forward"):

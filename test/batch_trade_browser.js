@@ -1,0 +1,595 @@
+/* The host and the trades iframe share an isolated loopback origin. */
+(async function () {
+  const frame = document.getElementById('viewport');
+  const trade = (await (await fetch('/api/trades')).json()).trades[0];
+  const assert = (ok, label) => { if (!ok) throw new Error(label); };
+  const pause = () => new Promise(resolve => setTimeout(resolve, 20));
+
+  async function waitFor(predicate, message) {
+    const end = performance.now() + 4000;
+    while (!predicate() && performance.now() < end) await pause();
+    assert(predicate(), message);
+  }
+
+  async function exercise(width, height) {
+    frame.width = width;
+    frame.height = height;
+    const loaded = new Promise(resolve => { frame.onload = resolve; });
+    frame.src = '/trades.html?test-width=' + width;
+    await loaded;
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+    const get = selector => doc.querySelector(selector);
+    const visible = el => el && el.checkVisibility() && el.getBoundingClientRect().height > 0;
+    const viewportButton = el => {
+      const rect = el.getBoundingClientRect();
+      const hit = doc.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      return rect.top >= 0 && rect.bottom <= win.innerHeight && el.contains(hit);
+    };
+    const inputValue = (el, value) => {
+      el.value = value;
+      el.dispatchEvent(new win.Event('input', {bubbles: true}));
+    };
+    assert(win.innerWidth === width && win.innerHeight === height, '测试视口尺寸');
+    await waitFor(() => get('.row-actions button'), '交易列表未载入');
+    const writes = [];
+    let finishWrite;
+    let refreshedTrade, releaseList;
+    let expectedMethod = 'PUT';
+    const originalFetch = win.fetch.bind(win);
+    let minuteReads = 0, finishLookup;
+    win.fetch = (url, options) => {
+      if (String(url).startsWith('/api/trades/minute-bars?')) {
+        minuteReads++;
+        const args = new URL(url, win.location.href).searchParams;
+        const candles = {symbol: args.get('symbol'), date: args.get('date'), phase: 'end',
+          sessions: [['09:30','11:30'], ['13:00','15:00']], bars: [
+            {time: '10:04', low: 10, high: 10.23}, {time: '10:32', low: 10.23, high: 10.4},
+            {time: '15:00', low: 10.4, high: 10.4},
+          ]};
+        if (args.get('date') === '2024-03-04') {
+          return new Promise(resolve => { finishLookup = () => resolve(win.Response.json(candles)); });
+        }
+        if (args.get('date') === '2022-01-01') return win.Response.json({error: '超出历史范围'}, {status: 422});
+        return Promise.resolve(win.Response.json(candles));
+      }
+      if (refreshedTrade && /^\/api\/trades\?/.test(url)) {
+        return new Promise(resolve => {
+          releaseList = () => resolve(win.Response.json({trades: [refreshedTrade], total: 1}));
+        });
+      }
+      if (!['PUT', 'POST'].includes(options?.method)) return originalFetch(url, options);
+      const expectedUrl = expectedMethod === 'PUT' ? '/api/trades/' + trade.id : '/api/trades';
+      assert(options.method === expectedMethod && url === expectedUrl, '交易 API 的写入方式和 URL');
+      writes.push(JSON.parse(options.body));
+      return new Promise(resolve => {
+        finishWrite = (status, payload = status >= 400 ? {error: '离线保存失败'} : {}) =>
+          resolve(win.Response.json(payload, {status}));
+      });
+    };
+    const list = get('#legs-list');
+    const review = get('#batch-review-btn');
+    const confirm = get('#batch-confirm');
+    const back = get('#batch-back');
+    const changeText = () => get('#batch-changes').textContent;
+    const rows = () => [...list.querySelectorAll('.leg-row')];
+    const header = row => row.querySelector('summary, [aria-expanded]');
+    const field = (row, key) => row.querySelector('[data-leg-field="' + key + '"]');
+    const editor = get('#trade-editor-body');
+    function centered(panel) {
+      const box = panel.getBoundingClientRect();
+      return Math.abs(box.left + box.right - win.innerWidth) < 2 &&
+        Math.abs(box.top + box.bottom - win.innerHeight) < 2 && box.top >= 0 &&
+        box.left >= 11 && box.bottom <= win.innerHeight;
+    }
+    function key(key) {
+      doc.activeElement.dispatchEvent(new win.KeyboardEvent('keydown', {key, bubbles: true, cancelable: true}));
+    }
+    async function unlock(accept = true) {
+      const trigger = get('#trade-unlock');
+      const mask = get('#modal-mask');
+      assert(centered(mask.querySelector('.modal')), '交易查阅框在可视区域居中');
+      trigger.focus();
+      trigger.click();
+      const dialog = get('#visual-dialog[open]');
+      assert(editor.disabled && dialog && centered(dialog.querySelector('.modal')), '切换编辑须二次确认');
+      assert(doc.activeElement === dialog.querySelector('.modal-cancel'), '默认聚焦取消');
+      if (accept) dialog.querySelector('.primary').click();
+      else key('Escape');
+      await Promise.resolve();
+      assert(!dialog.open && mask.open && editor.disabled === !accept &&
+        win.getComputedStyle(doc.documentElement).overflow === 'hidden', '只关闭最上层并保持滚动锁');
+      if (!accept) assert(doc.activeElement === trigger, '取消后焦点回到切换编辑');
+    }
+    const actions = [...doc.querySelectorAll('#trade-tbody .row-actions button:first-child')];
+    assert(actions.map(b => b.textContent).join(',') === '查看,查看,查看,编辑,编辑',
+      '已平仓两类与已到期逆回购显示查看，其余显示编辑');
+    const models = [...doc.querySelectorAll('#trade-tbody td[data-label="模型"]')];
+    assert(models.map(cell => cell.textContent).join(',') === '趋势模型,历史模型,—,—,无',
+      '交易记录模型列只显示模型名，无模型仍显示原占位');
+
+    const tradeFetch = win.fetch;
+    let feePuts = 0, rejectFees;
+    win.fetch = (url, options) => {
+      if (url !== '/api/fees' || options?.method !== 'PUT') return tradeFetch(url, options);
+      feePuts++;
+      return new Promise(resolve => {
+        rejectFees = () => resolve(win.Response.json({error: '费率保存失败'}, {status: 503}));
+      });
+    };
+    get('#btn-fees').click();
+    const feeMask = get('#fee-modal-mask');
+    const feeSave = get('#fee-modal-mask .primary');
+    assert(centered(feeMask.querySelector('.modal')) && viewportButton(feeSave), '费率设置居中');
+    feeSave.click();
+    feeSave.click();
+    key('Escape');
+    assert(feePuts === 1 && feeMask.open, '保存期间不能关闭或重复提交费率');
+    rejectFees();
+    await waitFor(() => get('#fee-err').textContent.includes('费率保存失败'), '费率错误显示在表单内');
+    get('#fee-modal-mask .modal-close').click();
+    assert(!feeMask.open, '费率保存失败后可关闭');
+    win.fetch = tradeFetch;
+
+    if (width === 390) {
+      const remove = actions[0].closest('tr').querySelector('.danger');
+      const deleted = [];
+      win.fetch = (url, options) => {
+        if (options?.method !== 'DELETE') return tradeFetch(url, options);
+        deleted.push(url);
+        return Promise.resolve(win.Response.json({error: '测试拦截删除'}, {status: 409}));
+      };
+      // 让原按钮与居中确认框的危险按钮重叠，复现同一坐标 80ms 内连点。
+      remove.click();
+      const ok = get('#visual-dialog .primary');
+      const target = ok.getBoundingClientRect();
+      key('Escape');
+      assert(!get('#visual-dialog').open, '保护期间可以立即取消');
+      const trigger = remove.getBoundingClientRect();
+      win.scrollBy(0, trigger.y + trigger.height / 2 - target.y - target.height / 2);
+      const rect = remove.getBoundingClientRect();
+      const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+      assert(doc.elementFromPoint(x, y) === remove, '首次点击命中删除交易');
+      remove.click();
+      await new Promise(resolve => setTimeout(resolve, 80));
+      const box = ok.getBoundingClientRect();
+      assert(x > box.left && x < box.right && y > box.top && y < box.bottom, '确认与原按钮位置重叠');
+      doc.elementFromPoint(x, y).click();
+      await pause();
+      assert(get('#visual-dialog').open && ok.disabled && !deleted.length, '连点不能确认删除');
+      await waitFor(() => !ok.disabled && doc.elementFromPoint(x, y) === ok, '保护结束可正常确认');
+      ok.click();
+      await waitFor(() => get('#visual-dialog[open][data-tone=error]'), '接口错误显示');
+      assert(deleted.join() === '/api/trades/' + trade.id, '确认只发一次删除');
+      key('Escape');
+      win.scrollTo(0, 0);
+      win.fetch = tradeFetch;
+    }
+
+    function checkProfit(row, values, bounds, offset) {
+      const profit = row.querySelector('[data-label="盈亏"], [data-label="净收益"]');
+      const actionsCell = row.querySelector('.row-actions');
+      assert(profit.nextElementSibling === actionsCell, '盈亏和净收益应在操作列左侧');
+      win.scrollBy(0, profit.getBoundingClientRect().top - win.innerHeight / 2);
+      const mobile = win.innerWidth <= 640;
+      const limit = mobile ? bounds.right : actionsCell.getBoundingClientRect().left;
+      if (!mobile) {
+        assert(Math.abs(profit.getBoundingClientRect().right - limit) <= 1,
+          win.innerWidth + 'px 盈亏与操作列应相邻，scrollLeft=' + offset);
+      }
+      const parts = profit.querySelectorAll('span > span');
+      for (const [index, value] of values.entries()) {
+        const el = parts[index];
+        const box = el.getBoundingClientRect();
+        assert(el.textContent === value && box.left >= bounds.left && box.right <= limit && viewportButton(el),
+          win.innerWidth + 'px 盈亏可见 ' + value + '，scrollLeft=' + offset);
+        if (mobile || profit.dataset.label === '净收益') continue;
+        el.dispatchEvent(new win.MouseEvent('mouseover', {bubbles: true}));
+        const tip = get('#pnl-tip');
+        assert(visible(tip) && values.every(text => tip.textContent.includes(text)),
+          '悬浮金额或收益率应显示本笔盈亏明细');
+        el.dispatchEvent(new win.MouseEvent('mouseout', {bubbles: true}));
+      }
+    }
+
+    if (width === 1280) {
+      const wrap = get('#trade-tbody').closest('.table-wrap');
+      const charts = [...doc.querySelectorAll('.chart')];
+      const cards = [...doc.querySelectorAll('#stat-cards .card')];
+      const profitHeader = get('.table-wrap th.row-pnl');
+      const actionsHeader = get('.table-wrap th.row-actions');
+      assert(profitHeader.textContent === '盈亏' && profitHeader.nextElementSibling === actionsHeader,
+        '盈亏表头在操作表头左侧');
+      for (const viewWidth of [2160, 1920, 1600, 1440, 1366, 1280, 1200, 1199, 1024, 900, 840, 768, 1024, 641, 640, 390, 320]) {
+        frame.width = viewWidth;
+        await waitFor(() => win.innerWidth === viewWidth && charts.every(chart =>
+          Math.abs(chart.querySelector('canvas')?.clientWidth - chart.clientWidth) <= 1),
+          viewWidth + 'px 图表画布应随容器宽度调整');
+        const page = doc.documentElement;
+        const padding = viewWidth >= 1200 ? 16 : 12;
+        const expectedWidth = Math.min(1920, page.clientWidth) - padding * 2;
+        assert(Math.abs(wrap.offsetWidth - expectedWidth) <= 1 && page.scrollWidth <= page.clientWidth + 1,
+          viewWidth + 'px 主区域用足可用宽度，缩窄时页面无横向溢出');
+        const total = cards[0].querySelector('.value');
+        assert(total.textContent === '+1,234,567.89' && total.scrollWidth <= total.clientWidth + 1,
+          viewWidth + 'px 概览完整显示七位数总盈亏');
+        if (viewWidth >= 840) {
+          const columns = cards.filter(card => card.offsetTop === cards[0].offsetTop).length;
+          assert(cards.length === 10 && columns === (viewWidth >= 1600 ? 10 : 5),
+            viewWidth + 'px 桌面概览每行卡片数量');
+        }
+        const bounds = wrap.getBoundingClientRect();
+        const maxOffset = wrap.scrollWidth - wrap.clientWidth;
+        const records = get('#trade-tbody').rows;
+        const offsets = [0, Math.floor(maxOffset / 2), maxOffset];
+        for (const offset of new Set(offsets)) {
+          wrap.scrollLeft = offset;
+          if (viewWidth > 640) {
+            const header = profitHeader.getBoundingClientRect();
+            const actions = actionsHeader.getBoundingClientRect();
+            assert(header.left >= bounds.left && Math.abs(header.right - actions.left) <= 1 && actions.right <= bounds.right,
+              viewWidth + 'px 两列表头应相邻且可见，scrollLeft=' + offset);
+          }
+          checkProfit(records[0], ['+1,234,567.89', '+12.34%'], bounds, offset);
+          checkProfit(records[1], ['-1,235,000', '-12.35%'], bounds, offset);
+          checkProfit(records[2], ['+0.05'], bounds, offset);
+          checkProfit(records[3], ['+0.05', '预期'], bounds, offset);
+          for (const button of wrap.querySelectorAll('.row-actions button')) {
+            // Only scroll vertically as a reader would while moving through the list.
+            const top = button.getBoundingClientRect().top;
+            win.scrollBy(0, top - win.innerHeight / 2);
+            const box = button.getBoundingClientRect();
+            assert(box.left >= bounds.left && box.right <= bounds.right && viewportButton(button),
+              viewWidth + 'px ' + button.textContent + '应可直接点击，x=' + Math.round(box.left)
+              + '…' + Math.round(box.right) + '，列表右界=' + Math.round(bounds.right) + '，scrollLeft=' + offset);
+          }
+        }
+        if (viewWidth > 640) {
+          const profit = records[0].querySelector('.row-pnl');
+          const reason = profit.previousElementSibling;
+          assert(reason.getBoundingClientRect().right <= profit.getBoundingClientRect().left + 1,
+            viewWidth + 'px 横滚至末尾时，卖出理由仍可完整显示');
+        }
+        wrap.scrollLeft = 0;
+        if (viewWidth <= 640 || viewWidth >= 1600) {
+          assert(maxOffset <= 1, viewWidth + 'px 手机卡片或宽屏表格无需横向滚动');
+        }
+        for (const action of [actions[1], actions[2]]) {
+          const name = action.closest('tr').querySelector('.trade-name');
+          assert(name.scrollWidth > name.clientWidth && name.closest('[title]').title.includes(name.textContent),
+            viewWidth + 'px 长标的名称省略且保留全称');
+        }
+      }
+      frame.width = width;
+      wrap.scrollLeft = 0;
+      win.scrollTo(0, 0);
+      await pause();
+    }
+    const reasonCells = [...actions[0].closest('tr').querySelectorAll('.reason-cell')];
+    assert(reasonCells.every(el => el.querySelectorAll('.reason-line').length === 2 &&
+      /另有 38 笔/.test(el.textContent)), '每侧只预览前两笔非空理由');
+    assert(reasonCells[0].textContent.includes('成交记录 1') && reasonCells[0].textContent.includes('成交记录 3') &&
+      !reasonCells[0].textContent.includes('成交记录 5'), '摘要保持原笔序');
+    const longReason = actions[1].closest('tr').querySelector('.reason-clamp');
+    assert(longReason.scrollHeight > longReason.clientHeight, '长备注在列表折为两行');
+    actions[1].click();
+    const readName = get('[data-trade-value="name"]');
+    const stockInput = get('#t-symbol-input');
+    const fullName = actions[1].closest('tr').querySelector('.trade-name').textContent;
+    assert(visible(readName) && readName.textContent === fullName && !visible(stockInput) &&
+      readName.parentElement.scrollWidth <= readName.parentElement.clientWidth + 1,
+      '查阅时完整标的名称在面板中可换行阅读');
+    const note = get('[data-trade-value="entry_note"]');
+    assert(editor.disabled && visible(note) && note.textContent.includes('<文本>') &&
+      note.textContent === get('#t-entry-note').value, '查阅单笔时可读完整备注');
+    assert(get('[data-trade-value="exit_reason"]').textContent === '卖出理由'.repeat(35) &&
+      get('[data-trade-value="exit_note"]').textContent === 'LongExitNote'.repeat(40),
+      '列表截断的长理由和连续无空格备注可在查阅时读全');
+    await unlock();
+    assert(!visible(readName) && visible(stockInput) && !stockInput.matches(':disabled') &&
+      stockInput.value.includes(fullName), '切换编辑后恢复包含完整标的名称的输入框');
+    assert(get('#t-entry-reason').value === '历史买入理由', '历史理由解锁后完整保留');
+    get('#trade-edit-actions button').click();
+    actions[2].click();
+    assert(editor.disabled && get('#t-repo-rate').matches(':disabled'), '到期逆回购只读');
+    const repoName = get('#repo-panel [data-trade-value="name"]');
+    const repoSymbol = get('#repo-panel [data-trade-value="symbol"]');
+    const repoNote = get('#repo-panel [data-trade-value="entry_note"]');
+    const repoCodeSelect = get('#t-repo-code');
+    assert(visible(repoName) && repoName.textContent === '沪市逆回购'.repeat(30) &&
+      repoSymbol.textContent === '204001.SH' && !visible(repoCodeSelect),
+      '到期逆回购查阅显示记录里的标的全称和代码');
+    assert(visible(repoNote) && repoNote.textContent === '旧记录逆回购备注 <保留>\n' + 'LegacyRepoNote'.repeat(30) &&
+      repoName.parentElement.scrollWidth <= repoName.parentElement.clientWidth + 1 &&
+      repoNote.parentElement.scrollWidth <= repoNote.parentElement.clientWidth + 1,
+      '到期逆回购查阅保留备注全文和换行，长文本不撑宽面板');
+    await unlock();
+    assert(!visible(repoName) && !visible(repoNote) && visible(repoCodeSelect) &&
+      repoCodeSelect.value === '204001.SH' && !repoCodeSelect.matches(':disabled') &&
+      get('#t-repo-reason').value === '闲钱短期理财', '解锁后恢复逆回购编辑表单');
+    get('#trade-edit-actions button').click();
+    actions[3].click();
+    assert(!editor.disabled && !get('#t-repo-rate').matches(':disabled'), '未到期逆回购可直接编辑');
+    get('#trade-edit-actions button').click();
+    actions[0].click();
+    assert(editor.disabled && !visible(review) && viewportButton(get('#trade-unlock')) &&
+      !visible(get('.legs-toolbar')) && !visible(get('#trade-save')), '批次查阅隐藏写操作');
+    const inspected = rows()[77];
+    header(inspected).scrollIntoView({block: 'center'});
+    header(inspected).click();
+    assert(inspected.open && field(inspected, 'quantity').matches(':disabled') &&
+      visible(inspected.querySelector('.trade-read-text')) &&
+      !visible(inspected.querySelector('.leg-del')), '只读时可展开正文');
+    const inspectScroll = list.scrollTop;
+    await unlock(false);
+    get('#trade-save').click();
+    assert(editor.disabled && writes.length === 0, '取消确认仍只读，保存入口守卫不写库');
+    await unlock();
+    assert(!field(inspected, 'quantity').matches(':disabled') && inspected.open &&
+      Math.abs(list.scrollTop - inspectScroll) < 2, '确认后原位解锁并保留展开与浏览位置');
+    get('#trade-edit-actions button').click();
+    actions[0].click();
+    assert(editor.disabled, '每次重新打开都恢复查阅');
+    await unlock();
+    async function selectStock() {
+      inputValue(get('#t-symbol-input'), trade.symbol);
+      await waitFor(() => visible(get('#t-symbol-dropdown .item')), '搜索离线样本');
+      get('#t-symbol-dropdown .item').click();
+    }
+    function fillSimple() {
+      for (const [key, value] of [['status', 'open'], ['quantity', '300'], ['entry-price', '10.23'],
+        ['entry-date', '2024-03-01'], ['entry-reason', '加仓']]) {
+        const el = get('#t-' + key);
+        el.value = value;
+        el.dispatchEvent(new win.Event(el.tagName === 'SELECT' ? 'change' : 'input', {bubbles: true}));
+      }
+    }
+    assert(rows().length === 80, '编辑框应包含 80 笔，实际 ' + rows().length);
+    assert(rows().every(row => !row.open), '80 笔默认收起');
+    assert(list.clientHeight > 0 && list.scrollHeight > list.clientHeight, '明细列表独立滚动');
+    assert(review.disabled && viewportButton(review), '仅查看时按钮常驻且禁用');
+    assert(viewportButton(get('#legs-net-qty')), '净持仓首屏可见');
+    const scroll = get('#trade-scroll');
+    get('#t-stop-loss').focus();
+    if (width === 390) {
+      frame.height = 335;
+      await waitFor(() => win.innerHeight === 335 && centered(get('#modal-mask .modal')),
+        '键盘缩短可视区后表单仍居中');
+    }
+    await waitFor(() => scroll.scrollTop > 0 && viewportButton(get('#t-stop-loss')) &&
+      viewportButton(get('#modal-mask .modal-close')) && viewportButton(review),
+      '聚焦最下方的止损价时，标题和核对按钮都留在视口内');
+    frame.height = height;
+    await waitFor(() => win.innerHeight === height && centered(get('#modal-mask .modal')), '还原视口');
+
+    const third = rows()[77];
+    header(third).scrollIntoView({block: 'center'});
+    header(third).click();
+    assert(visible(field(third, 'quantity')) && review.disabled, '展开不产生修改');
+    const thirdTime = field(third, 'time');
+    inputValue(thirdTime, thirdTime.value.replaceAll(':', ''));
+    assert(review.disabled, '相同成交时间的快捷格式不算修改');
+    thirdTime.dispatchEvent(new win.FocusEvent('focusout', {bubbles:true}));
+    inputValue(field(third, 'quantity'), '200');
+    assert(!review.disabled && /100\s*股/.test(get('#legs-net-qty').textContent), '数量变更联动核对和持仓');
+    inputValue(field(third, 'quantity'), '100');
+    assert(review.disabled, '还原金额后无改动');
+    inputValue(field(third, 'quantity'), '200');
+    header(third).click();
+    assert(!visible(field(third, 'quantity')) && header(third).textContent.includes('200'), '收起后摘要已更新');
+    header(third).click();
+    const previousScroll = list.scrollTop;
+    assert(previousScroll > 0 && viewportButton(review), '浏览旧笔时不用再滚动即可核对');
+    const oldRect = review.getBoundingClientRect();
+    review.click();
+    assert(viewportButton(confirm) && writes.length === 0, '首次点击只打开核对');
+    assert(doc.elementFromPoint(oldRect.x + oldRect.width / 2, oldRect.y + oldRect.height / 2) !== confirm,
+      '确认按钮避开第一次点击的位置');
+    const changedLegs = changeText().match(/第\s*\d+\s*笔/g) || [];
+    assert(changedLegs.length === 1 && /第\s*3\s*笔/.test(changedLegs[0]) &&
+      /数量/.test(changeText()) && /100.*200/s.test(changeText()), '仅列出第 3 笔数量变化');
+    key('Escape');
+    assert(get('#modal-mask').open && Math.abs(list.scrollTop - previousScroll) < 2 && visible(field(third, 'quantity')) &&
+      field(third, 'quantity').value === '200', '核对返回保留滚动、展开和草稿');
+
+    review.click();
+    confirm.click();
+    confirm.click();
+    await waitFor(() => writes.length > 0, '确认触发 PUT');
+    assert(writes.length === 1, '连续点击只发一次');
+    const expected = [...trade.legs].reverse().map(({id, ...leg}) => leg);
+    expected[77].quantity = 200;
+    assert(writes[0].legs.length === 80, '提交包含 80 笔');
+    for (const [i, leg] of expected.entries()) {
+      assert(Object.entries(leg).every(([key, value]) => writes[0].legs[i][key] === value),
+        '交易顺序与全量字段，第 ' + (80 - i) + ' 笔');
+    }
+    finishWrite(503);
+    await waitFor(() => /离线保存失败/.test(get('#modal-err').textContent), '原始接口错误可见');
+    assert(viewportButton(get('#modal-err')), '错误消息在当前视口');
+    if (!visible(confirm)) review.click();
+    assert(viewportButton(confirm) && !confirm.disabled, '失败后可重试');
+    confirm.click();
+    await waitFor(() => writes.length === 2, '再次确认允许重试');
+    assert(JSON.stringify(writes[1]) === JSON.stringify(writes[0]), '重试保留完整草稿');
+    refreshedTrade = {...trade, legs: [...writes[1].legs].reverse().map((leg, i) => ({
+      ...leg, id: trade.legs[i].id,
+    }))};
+    finishWrite(200, {trade: refreshedTrade});
+    await waitFor(() => !visible(get('#modal-mask')), '提交成功关闭编辑框');
+    await waitFor(() => releaseList, '刷新请求到达但尚未返回');
+    get('.row-actions button').click();
+    assert(field(rows()[77], 'quantity').value === '200' && review.disabled,
+      '列表刷新前重新编辑，以最新 PUT 响应为基准');
+    get('#trade-view-actions button').click();
+    releaseList();
+    refreshedTrade = null;
+
+    get('.row-actions button').click();
+    await unlock();
+    get('.legs-toolbar button').click();
+    const added = rows()[0];
+    assert(rows().length === 81 && visible(field(added, 'price')) && list.scrollTop === 0,
+      '新增一笔自动在顶部展开');
+    inputValue(field(added, 'price'), '10');
+    inputValue(field(added, 'quantity'), '100');
+    inputValue(field(added, 'date'), '2024-03-01');
+    review.click();
+    assert(/新增/.test(changeText()) && /第\s*81\s*笔/.test(changeText()), '新增交易在核对中显示');
+    back.click();
+    added.querySelector('.leg-del').click();
+    assert(rows().length === 80 && review.disabled, '删除刚新增的一笔后还原草稿');
+    for (const [key, value] of [['take-profit', '14'], ['breakeven', '11'], ['stop-loss', '9']]) {
+      inputValue(get('#t-' + key), value);
+    }
+    review.click();
+    assert(['止盈', '保本', '止损'].every(label => changeText().includes(label)) &&
+      !/第\s*\d+\s*笔/.test(changeText()), '单独调整风控也可核对');
+    back.click();
+    get('#trade-edit-actions button').click();
+    expectedMethod = 'POST';
+    get('button[onclick="openModal()"]').click();
+    get('input[name="t-type"][value="batch"]').click();
+    assert(!rows().length && review.disabled, '新批次空白基准');
+    await selectStock();
+    get('.legs-toolbar button').click();
+    const first = rows()[0];
+    for (const [key, value] of [['price', '10'], ['quantity', '100'], ['date', '2024-03-01'],
+      ['time', '093512'], ['reason', '首笔'], ['note', '新建批次']]) {
+      inputValue(field(first, key), value);
+    }
+    review.click();
+    assert(changeText().includes(trade.symbol) && /新增第\s*1\s*笔/.test(changeText()) &&
+      writes.length === 2 && changeText().includes('09:35:12'), '新建批次先核对股票和首笔成交时间');
+    confirm.click();
+    await waitFor(() => writes.length === 3, '确认新建触发 POST');
+    assert(writes[2].type === 'batch' && writes[2].symbol === trade.symbol &&
+      writes[2].legs.length === 1 && writes[2].legs[0].time === '09:35:12' &&
+      writes[2].legs[0].note === '新建批次', '新批次提交内容');
+    finishWrite(200);
+    await waitFor(() => !visible(get('#modal-mask')), '新建成功关闭编辑框');
+
+    expectedMethod = 'PUT';
+    get('.row-actions button').click();
+    await unlock();
+    const simpleType = get('input[name="t-type"][value="simple"]');
+    simpleType.click();
+    fillSimple();
+    assert(viewportButton(review) && !review.disabled && !visible(get('#trade-save')),
+      '原批次转为单笔仍须核对');
+    review.click();
+    assert(writes.length === 3 && viewportButton(confirm) && /80\s*笔/.test(changeText()) &&
+      changeText().includes('单笔'), '核对前未写入，核对页说明原 80 笔的去向');
+    back.click();
+    get('input[name="t-type"][value="batch"]').click();
+    assert(review.disabled && rows().length === 80, '切回原批次后还原未改状态');
+    simpleType.click();
+    review.click();
+    confirm.click();
+    await waitFor(() => writes.length === 4, '确认类型转换后 PUT');
+    assert(writes[3].type === 'simple' && !('legs' in writes[3]) && writes[3].quantity === 300 &&
+      writes[3].status === 'open' && writes[3].entry_reason === '加仓', '完整提交目标单笔字段');
+    finishWrite(200);
+    await waitFor(() => !visible(get('#modal-mask')), '类型转换成功关闭编辑框');
+
+    expectedMethod = 'POST';
+    get('button[onclick="openModal()"]').click();
+    await selectStock();
+    fillSimple();
+    assert(!visible(review) && visible(get('#trade-save')), '普通新建单笔显示原保存按钮');
+    const time = get('#t-entry-time');
+    const lookup = time.closest('.trade-time-field').querySelector('.minute-lookup');
+    assert(minuteReads === 0, '查看长批次不取分钟行情');
+    inputValue(time, '256199');
+    get('#trade-save').click();
+    assert(writes.length === 4 && time.getAttribute('aria-invalid') === 'true', '错误时间就地提示并保留草稿');
+    inputValue(time, '0935');
+    time.dispatchEvent(new win.FocusEvent('focusout', {bubbles:true}));
+    assert(time.value === '09:35' && !time.hasAttribute('aria-invalid'), '快捷输入保留分钟精度');
+    inputValue(get('#t-entry-date'), '2024-03-04');
+    lookup.click();
+    inputValue(get('#t-entry-date'), '2024-03-01');
+    finishLookup();
+    await pause();
+    assert(!get('.minute-picker') && time.value === '09:35', '日期变化后忽略迟到的分钟查询');
+    lookup.click();
+    await waitFor(() => doc.querySelectorAll('.minute-options button').length === 2, '价格包含上下边界');
+    inputValue(get('#t-entry-price'), '10.41');
+    assert(!get('.minute-options button') && /没有匹配/.test(get('.minute-status').textContent), '无匹配保留手填时间');
+    inputValue(get('#t-entry-price'), '10.23');
+    inputValue(get('.minute-picker input'), '10:3');
+    const selected = get('.minute-options button');
+    assert(selected.textContent.includes('10:31–10:32') && minuteReads === 2, '时分前缀和价格本地筛选');
+    selected.click();
+    assert(time.value === '10:31' && writes.length === 4, '选择区间回填成交分钟');
+    lookup.click();
+    await waitFor(() => get('.minute-options button'), '复用当日行情');
+    assert(minuteReads === 2, '同标的同日共用查询');
+    get('.minute-close').click();
+    inputValue(time, '103127');
+    lookup.click();
+    await waitFor(() => get('.minute-options button[data-minute="10:31"]'), '保留同分钟的成交秒数');
+    get('.minute-options button[data-minute="10:31"]').click();
+    assert(time.value === '10:31:27', '重选同一分钟保留已填秒数');
+    inputValue(get('#t-entry-price'), '10.4');
+    lookup.click();
+    await waitFor(() => get('.minute-options button[data-minute="14:59"]'), '按价包含收盘柱');
+    inputValue(get('.minute-picker input'), '15:00');
+    get('.minute-options button').click();
+    assert(time.value === '15:00', '筛选收盘时刻可回填最后一柱的收盘时间');
+    inputValue(get('#t-entry-price'), '10.23');
+    inputValue(time, '10:31:27');
+    inputValue(get('#t-entry-date'), '2022-01-01');
+    lookup.click();
+    await waitFor(() => get('.minute-status')?.textContent.includes('超出历史范围'), '超期行情提示可手填');
+    assert(time.value === '10:31:27' && writes.length === 4, '查询失败保留时间和草稿');
+    inputValue(get('#t-entry-date'), '2024-03-01');
+    get('#t-status').value = 'closed';
+    get('#t-status').dispatchEvent(new win.Event('change', {bubbles:true}));
+    for (const [key, value] of Object.entries({'exit-price':'10.4','exit-date':'2024-03-01',
+      'exit-time':'145905','exit-reason':'减仓'})) inputValue(get('#t-' + key), value);
+    get('input[name="t-type"][value="batch"]').click();
+    assert(rows().length === 2 && rows().every(row => field(row, 'time').value), '单笔买卖时间带入批次');
+    get('input[name="t-type"][value="simple"]').click();
+    get('#trade-save').click();
+    await waitFor(() => writes.length === 5, '普通单笔直接提交');
+    assert(writes[4].symbol === trade.symbol && writes[4].entry_price === 10.23 &&
+      writes[4].entry_time === '10:31:27' && writes[4].exit_time === '14:59:05' &&
+      !('legs' in writes[4]) && !visible(confirm), '单笔双边时间保留秒并一步保存');
+    finishWrite(200);
+    await waitFor(() => !visible(get('#modal-mask')), '普通单笔保存关闭编辑框');
+
+    expectedMethod = 'PUT';
+    get('.row-actions button').click();
+    await unlock();
+    get('input[name="t-type"][value="reverse_repo"]').click();
+    const repoCode = get('#t-repo-code');
+    repoCode.value = '204001.SH';
+    repoCode.dispatchEvent(new win.Event('change', {bubbles: true}));
+    inputValue(get('#t-repo-rate'), '2.3');
+    inputValue(get('#t-repo-date'), '2024-03-01');
+    inputValue(get('#t-repo-days'), '1');
+    inputValue(get('#t-repo-principal'), '1000');
+    review.click();
+    assert(viewportButton(confirm) && writes.length === 5 && /80\s*笔/.test(changeText()) &&
+      ['逆回购', '利率', '本金', '天数'].every(label => changeText().includes(label)),
+      '批次转逆回购先核对明细和目标条款');
+    confirm.click();
+    await waitFor(() => writes.length === 6, '确认转换为逆回购后 PUT');
+    assert(writes[5].type === 'reverse_repo' && writes[5].symbol === '204001.SH' &&
+      writes[5].quantity === 1000 && writes[5].entry_price === 2.3 && writes[5].repo_days === 1 &&
+      !('legs' in writes[5]), '转换成逆回购后保留原逆回购接口字段');
+    finishWrite(200);
+    await waitFor(() => !visible(get('#modal-mask')), '逆回购转换成功关闭编辑框');
+  }
+
+  let result = {ok: true};
+  try {
+    await exercise(1280, 800);
+    await exercise(390, 844);
+  } catch (error) {
+    result = {width: frame.width, error: String(error.stack || error)};
+  }
+  await fetch('/result', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(result)});
+})();

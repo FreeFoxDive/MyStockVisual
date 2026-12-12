@@ -237,6 +237,47 @@ window.addEventListener('load', async () => {
   function key(key, doc = document, options = {}) {
     doc.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options }));
   }
+  async function checkAlertKeyboardIsolation() {
+    const originalFetch = window.fetch;
+    const popup = document.getElementById('alerts-modal');
+    const wasEnabled = STATE.draw.enabled;
+    const period = STATE.period;
+    const alert = {id: 7, symbol: STATE.symbol, enabled: true, rule: []};
+    window.fetch = async (url, options) => {
+      if (url === '/api/alerts') return Response.json({alerts: [alert]});
+      if (url === '/api/alerts/7' && options.method === 'PUT') {
+        alert.enabled = JSON.parse(options.body).enabled;
+        return Response.json({ok: true});
+      }
+      return originalFetch(url, options);
+    };
+    try {
+      if (!wasEnabled) toggleDrawMode();
+      selectDrawing('A');
+      assert(STATE.draw.enabled && STATE.draw.selectedId === 'A', 'select a drawing before opening alerts');
+      await openAlertsModal();
+      const checkbox = popup.querySelector('#alerts-list input');
+      checkbox.focus();
+      checkbox.click();
+      await waitFor(() => !checkbox.isConnected, 'refresh after toggling alert');
+      const replacement = popup.querySelector('#alerts-list input');
+      assert(!replacement.checked && document.activeElement === replacement, 'alert toggle retains focus after refresh');
+      // 即便焦点临时落到 body，文档级快捷键也不能操作背景。
+      replacement.blur();
+      key('2');
+      key('Delete');
+      assert(popup.open && STATE.period === period && hasLine('A'), 'background chart protected after focus loss');
+      key('Tab');
+      assert(popup.contains(document.activeElement), 'Tab restores focus inside top dialog');
+      document.activeElement.blur();
+      key('Escape');
+      assert(!popup.open && STATE.draw.selectedId === 'A', 'Escape closes only the dialog');
+    } finally {
+      window.fetch = originalFetch;
+      if (popup.open) closeAlertsModal();
+      if (!wasEnabled && STATE.draw.enabled) toggleDrawMode();
+    }
+  }
   function chartGesture(x, y, pointerType = 'mouse', afterDown, destination = null) {
     const dom = STATE.chart.getDom(), box = dom.getBoundingClientRect();
     const viewport = STATE.chart.getZr().painter.getViewportRoot();
@@ -1200,7 +1241,7 @@ window.addEventListener('load', async () => {
     await switchDuringDrawingSave('30m', '1d', () => {});
     const readChildren = async () => (await (await fetch('/api/drawings?symbol=' + symbol + '&period=30m')).json()).drawings;
     async function checkCascade(action, label) {
-      action();
+      await action();
       flushPendingSave();
       await drawingWrites.get(symbol + ':1d');
       assert(!(await readChildren()).some(d => d.type === 'rect'), label + ' removes child rectangles');
@@ -1220,10 +1261,14 @@ window.addEventListener('load', async () => {
       document.getElementById('draw-box-delete').click();
     }, 'deleting the box selection');
     setDrawTool('select');
-    await checkCascade(() => {
-      const confirm = window.confirm;
-      window.confirm = () => true;
-      try { document.querySelector('button[data-act="clear"]').click(); } finally { window.confirm = confirm; }
+    await checkCascade(async () => {
+      document.querySelector('button[data-act="clear"]').click();
+      const popup = document.querySelector('#visual-dialog[open]');
+      assert(popup && document.activeElement === popup.querySelector('.modal-cancel'), 'clear defaults to cancel');
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: '2', bubbles: true}));
+      assert(STATE.period === '1d', 'modal blocks chart shortcuts');
+      await waitFor(() => !popup.querySelector('.primary').disabled, 'clear confirmation ready');
+      popup.querySelector('.primary').click();
     }, 'clearing the parent chart');
 
     const sourceUrl = '/api/drawings?symbol=' + symbol + '&period=1d';
@@ -1412,6 +1457,19 @@ window.addEventListener('load', async () => {
            table.rows[1].cells[1].firstChild.rel.includes('noopener'), 'announcement links');
 
     await waitFor(() => hasLine('A'), 'initial drawing');
+    await checkAlertKeyboardIsolation();
+    for (const [id, show] of [
+      ['poscalc-modal', openPosCalcModal], ['alerts-modal', openAlertsModal],
+      ['param-pop', () => openParamEditor('ma')], ['param-pop', () => openParamEditor('boll')],
+    ]) {
+      await show();
+      const popup = document.getElementById(id);
+      const rect = popup.querySelector('.modal').getBoundingClientRect();
+      assert(popup.open && Math.abs(rect.left + rect.right - innerWidth) < 2 &&
+        Math.abs(rect.top + rect.bottom - innerHeight) < 2, id + ' centered');
+      popup.querySelector('.modal-close').click();
+      assert(!popup.open, id + ' closes');
+    }
     await checkFullHistorySymbolSwitch();
     await editSavedPolyline();
     await checkPolylineDrill();

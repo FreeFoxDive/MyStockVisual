@@ -273,6 +273,23 @@ class TestRealizedCurve(AnalysisTestCase):
         self.assertEqual(out["summary"]["t_stats"]["success"], 1)
         self.assertEqual(out["curve"]["pos_pct"][-1], 0)
 
+    def test_partial_times_use_recorded_order_when_needed_in_replay_and_t_stats(self):
+        uid = self._user()
+        self._batch(uid, [
+            {"side": "buy", "price": 10, "quantity": 200, "date": "2026-01-05", "time": "10:03:27"},
+            {"side": "sell", "price": 12, "quantity": 100, "date": "2026-01-05"},
+            {"side": "buy", "price": 10, "quantity": 100, "date": "2026-01-06", "time": "10:03:27"},
+            {"side": "sell", "price": 11, "quantity": 100, "date": "2026-01-06"},
+        ])
+        first = self._run(uid, start="2026-01-05", end="2026-01-05")["summary"]
+        self.assertEqual(first["total_pnl"], 200)
+        self.assertEqual(first["t_stats"]["positive"], 1)
+        # 6 日开盘还有 100 股，仍可沿用旧顺序，先卖出再买回。
+        second = self._run(uid, start="2026-01-06", end="2026-01-06")["summary"]
+        self.assertEqual(second["total_pnl"], 100)
+        self.assertEqual(second["t_stats"]["reverse"], 1)
+        self.assertEqual(second["t_stats"]["count"], 1)
+
 
 class TestMarkToMarket(AnalysisTestCase):
     def test_legacy_symbol_alias_uses_normalized_price_book(self):

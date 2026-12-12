@@ -122,7 +122,7 @@ function api(path, options) {
 const quoteSyms = [];
 liveQuotes.setSymbols = syms => { quoteSyms.push(syms); };
 const confirms = [];
-globalThis.confirm = (msg) => { confirms.push(msg); return globalThis.__confirm !== false; };
+globalThis.VisualDialog = { ask: async ({message}) => { confirms.push(message); return globalThis.__confirm !== false; } };
 const timers = [];
 globalThis.clearTimeout = (id) => {};
 globalThis.setTimeout = (fn, ms) => { timers.push(ms); return timers.length; };
@@ -828,6 +828,17 @@ const runPosts = () => apiPosts.filter(c => c.path === "/api/screener/run").leng
         self.assertEqual(out["afterConfirm"], 1)
         self.assertEqual(out["total"], 2)
         self.assertEqual(out["freshConfirms"], 0, "数据新鲜时不弹确认")
+
+    def test_changed_conditions_during_dialog_do_not_start_scan(self):
+        out = self._run_scan("""
+(async () => {
+  statusWith({ outdated: true });
+  VisualDialog.ask = async () => { conditions[0].metric = "other"; return true; };
+  await runScan();
+  console.log(JSON.stringify({ posts: runPosts(), starting: scanStarting }));
+})();
+""")
+        self.assertEqual(out, {"posts": 0, "starting": False})
 
     def test_run_scan_uses_fresh_status_not_cache(self):
         """缓存还是「新鲜」, 现拉的状态已过时 → 仍要确认。"""

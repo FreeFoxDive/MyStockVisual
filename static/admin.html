@@ -38,6 +38,7 @@ tr:hover td { background: var(--btn-hover); }
 })();
 </script>
 <script src="/js/api.js"></script>
+<script src="/js/dialog.js"></script>
 </head>
 <body>
 
@@ -112,23 +113,27 @@ tr:hover td { background: var(--btn-hover); }
 </div>
 
 <!-- ═══════════════ 用户管理弹窗 (仅 admin) ═══════════════ -->
-<div class="modal-mask" id="admin-modal-mask">
+<dialog class="modal-mask" id="admin-modal-mask">
   <div class="modal">
     <h2 id="admin-modal-title">添加用户</h2>
-    <div id="admin-add-form">
-      <div class="field"><label>用户名 (2~32字符)</label><input id="au-username" autocomplete="off"></div>
-      <div class="field"><label>密码 (至少6位)</label><input id="au-password" type="password" autocomplete="new-password"></div>
+    <div class="modal-body">
+      <div id="admin-add-form">
+        <div class="field"><label>用户名 (2~32字符)</label><input id="au-username" autocomplete="off"></div>
+        <div class="field"><label>密码 (至少6位)</label><input id="au-password" type="password" autocomplete="new-password"></div>
+      </div>
+      <div id="admin-reset-form" style="display:none">
+        <div class="field"><label>为 <b id="au-reset-username"></b> 设置新密码 (至少6位)</label><input id="au-reset-password" type="password" autocomplete="new-password"></div>
+      </div>
     </div>
-    <div id="admin-reset-form" style="display:none">
-      <div class="field"><label>为 <b id="au-reset-username"></b> 设置新密码 (至少6位)</label><input id="au-reset-password" type="password" autocomplete="new-password"></div>
-    </div>
-    <div class="err" id="admin-modal-err"></div>
-    <div class="actions">
-      <button onclick="closeAdminModal()">取消</button>
-      <button class="primary" onclick="saveAdminAction()">保存</button>
+    <div class="modal-footer">
+      <div class="err" id="admin-modal-err" role="alert"></div>
+      <div class="actions">
+        <button onclick="closeAdminModal()">取消</button>
+        <button class="primary" onclick="saveAdminAction()">保存</button>
+      </div>
     </div>
   </div>
-</div>
+</dialog>
 
 <script>
 // ═══════════════════════════════════════════════════════════════
@@ -213,7 +218,7 @@ async function toggleMonitor(id, enabled) {
     const u = adminUsers.find(x => x.id === id);
     if (u) u.monitor_enabled = enabled;
   } catch (e) {
-    alert('设置失败：' + e.message);
+    await VisualDialog.error('设置失败', e.message);
     await loadUsers();
   }
 }
@@ -227,8 +232,7 @@ function openAddUserModal() {
   document.getElementById('au-username').value = '';
   document.getElementById('au-password').value = '';
   document.getElementById('admin-modal-err').textContent = '';
-  document.getElementById('admin-modal-mask').classList.add('show');
-  focusFirstInput('admin-modal-mask');
+  VisualDialog.open('admin-modal-mask', closeAdminModal);
 }
 
 function openResetModal(id) {
@@ -241,17 +245,17 @@ function openResetModal(id) {
   document.getElementById('au-reset-username').textContent = u ? u.username : '';
   document.getElementById('au-reset-password').value = '';
   document.getElementById('admin-modal-err').textContent = '';
-  document.getElementById('admin-modal-mask').classList.add('show');
-  focusFirstInput('admin-modal-mask');
+  VisualDialog.open('admin-modal-mask', closeAdminModal);
 }
 
 function closeAdminModal() {
-  document.getElementById('admin-modal-mask').classList.remove('show');
+  VisualDialog.close('admin-modal-mask');
   adminModalTargetId = null;
 }
 
 async function saveAdminAction() {
   document.getElementById('admin-modal-err').textContent = '';
+  if (!VisualDialog.beginSave('admin-modal-mask')) return;
   try {
     if (adminModalMode === 'add') {
       const username = document.getElementById('au-username').value.trim();
@@ -264,25 +268,26 @@ async function saveAdminAction() {
     closeAdminModal();
     await loadUsers();
   } catch (e) {
+    VisualDialog.endSave('admin-modal-mask');
     document.getElementById('admin-modal-err').textContent = e.message;
   }
 }
 
 async function deleteUser(id) {
   const u = adminUsers.find(x => x.id === id);
-  const username = u ? u.username : '该用户';
-  if (!confirm(`确认删除用户「${username}」？其全部交易记录将被级联删除，此操作不可撤销。`)) return;
+  if (!u || !await VisualDialog.ask({
+    title: '删除用户', message: `用户「${u.username}」及其全部交易记录都会被删除，删除后无法恢复。`,
+    action: '确认删除', tone: 'danger',
+  })) return;
+  if (!adminUsers.includes(u)) return;
   try {
     await api('/api/admin/users/' + id, { method: 'DELETE' });
     await loadUsers();
   } catch (e) {
-    alert(e.message);
+    await VisualDialog.error('删除用户失败', e.message);
   }
 }
 
-document.getElementById('admin-modal-mask').addEventListener('click', function (e) {
-  if (e.target === this) closeAdminModal();
-});
 bindEnter('au-username', saveAdminAction);
 bindEnter('au-password', saveAdminAction);
 bindEnter('au-reset-password', saveAdminAction);
@@ -332,7 +337,7 @@ async function loadScreenerQueue() {
         <td>${fmtTs(r.queued_at)}</td>
         <td>${fmtTs(r.started_at)}</td>
         <td>${r.status === 'queued' || r.status === 'running'
-              ? `<button class="danger" onclick="stopRun(${r.id})">取消</button>` : ''}</td>
+              ? `<button class="danger" data-run-id="${r.id}" onclick="stopRun(${r.id})">取消</button>` : ''}</td>
       </tr>`).join('') : '<tr><td colspan="7" class="empty">当前没有排队或运行中的任务</td></tr>';
 
     const recent = d.recent || [];
@@ -353,11 +358,14 @@ async function loadScreenerQueue() {
 }
 
 async function stopRun(runId) {
-  if (!confirm(`确认取消任务 #${runId}？`)) return;
+  if (!await VisualDialog.ask({
+    title: '取消选股任务', message: `确定停止任务 #${runId} 吗？`, action: '停止任务', tone: 'warning',
+  })) return;
+  if (!document.querySelector(`#sq-tbody [data-run-id="${runId}"]`)) return;
   try {
     await api('/api/screener/stop', { method: 'POST', body: JSON.stringify({ run_id: runId }) });
   } catch (e) {
-    alert('取消失败：' + e.message);
+    await VisualDialog.error('取消任务失败', e.message);
   }
   await loadScreenerQueue();
 }
@@ -444,7 +452,7 @@ async function setFactorAuto(on) {
     await loadFactors();
   } catch (e) {
     if (box) box.checked = !on;
-    alert('切换失败：' + e.message);
+    await VisualDialog.error('切换失败', e.message);
   }
 }
 
@@ -457,28 +465,20 @@ async function rebuildFactors(force) {
     tip += `\n\n现在构建的是临时快照，缺龙虎榜/质押等收盘后数据；`
       + (facStatus.auto_mode ? `${at} 后会自动再覆盖。` : `当前为手动模式，${at} 后需再重建一次。`);
   }
-  if (!confirm(tip)) return;
+  const snapshot = facStatus?.snapshot_day;
+  if (!await VisualDialog.ask({
+    title: force ? '强制重建因子库' : '构建因子库', message: tip,
+    action: force ? '强制重建' : '立即构建', tone: 'warning',
+  })) return;
+  if (facStatus?.state === 'running' || snapshot !== facStatus?.snapshot_day) return;
   try {
     const r = await api('/api/factors/rebuild', { method: 'POST', body: JSON.stringify({ force }) });
-    if (r && r.ok === false) alert(r.reason || '未能触发构建');
+    if (r && r.ok === false) await VisualDialog.error('未能触发构建', r.reason || '未能触发构建');
     await loadFactors();
   } catch (e) {
-    alert('触发失败：' + e.message);
+    await VisualDialog.error('触发构建失败', e.message);
   }
 }
-
-// ── 键盘可达性: Esc 关闭已打开的模态框; 打开模态自动聚焦首输入框 ──
-function focusFirstInput(maskId) {
-  setTimeout(() => {
-    const m = document.getElementById(maskId);
-    const f = m && m.querySelector('input:not([type=hidden]):not([disabled]), select, textarea');
-    if (f) f.focus();
-  }, 50);
-}
-document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape') return;
-  document.querySelectorAll('.modal-mask.show').forEach(m => m.classList.remove('show'));
-});
 
 // 初始化主题 (与其它页共享 visual-theme)
 VisualTheme.init({ buttonId: 'btn-theme' });

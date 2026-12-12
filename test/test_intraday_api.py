@@ -308,11 +308,20 @@ class IntradayRouteTest(unittest.TestCase):
     def _mock_source(self, df=None):
         df = _minute_df() if df is None else df
         self.source = FakeIntradaySource(df)
-        return mock.patch.object(self.kline_mod, "kline_source", self.source)
+        return mock.patch.object(self.kline_mod.kline_source, "fetch_kline_df", self.source.fetch_kline_df)
 
     def test_requires_login(self):
         anon = self.app.test_client()
         self.assertEqual(anon.get(f"/api/intraday?symbol={SYM}").status_code, 401)
+
+    def test_full_session_includes_opening_bars_for_hk_and_us(self):
+        for symbol, length in [("00700.HK", 330), ("AAPL.US", 390)]:
+            with self.subTest(symbol=symbol), self._mock_source(_minute_df(length)):
+                result = self.client.get(
+                    f"/api/intraday?symbol={symbol}&period=1m&count=session&format=rows").get_json()
+                self.assertEqual(len(result["rows"]), length)
+                self.assertEqual(result["rows"][0][0], "09:30")
+                self.assertEqual(self.source.calls[0]["count"], length)
 
     def test_missing_symbol(self):
         with self._mock_source():
@@ -558,7 +567,7 @@ class IntradayPhaseContractTest(unittest.TestCase):
         _csrf(self.client)
 
     def _get(self, df):
-        with mock.patch.object(self.kline_mod, "kline_source", FakeIntradaySource(df)):
+        with mock.patch.object(self.kline_mod.kline_source, "fetch_kline_df", FakeIntradaySource(df).fetch_kline_df):
             return self.client.get(f"/api/intraday?symbol={SYM}&period=1m&count=240")
 
     def test_no_bars_today_returns_previous_trading_day(self):

@@ -465,8 +465,13 @@ def chain_tag(category) -> str:
 @lru_cache(maxsize=64)
 def _overseas_sessions(market, day):
     import pandas_market_calendars as mcal
-    calendar = mcal.get_calendar("HKEX" if market == "hk" else "NYSE")
+    # XHKG 有除夕、圣诞前夕等半日市收盘时间；HKEX 别名不带提前收市表。
+    calendar = mcal.get_calendar("XHKG" if market == "hk" else "NYSE")
     return calendar.schedule(start_date=day - timedelta(days=45), end_date=day)
+
+
+def exchange_zone(market):
+    return ZoneInfo({"us": "America/New_York", "hk": "Asia/Hong_Kong"}.get(market, "Asia/Shanghai"))
 
 
 def _minute_fresh(df, *, symbol="", period="1m", intraday=False, now=None):
@@ -476,7 +481,7 @@ def _minute_fresh(df, *, symbol="", period="1m", intraday=False, now=None):
     try:
         import af_intraday
         market = af_intraday.market_of(symbol)
-        zone = ZoneInfo("America/New_York" if market == "us" else "Asia/Shanghai")
+        zone = exchange_zone(market)
         now = (now or market_hours.now()).replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(zone)
         stamp = df.index[-1]
         stamp = stamp.replace(tzinfo=zone) if stamp.tzinfo is None else stamp.astimezone(zone)

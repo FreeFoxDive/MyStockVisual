@@ -91,7 +91,9 @@
 | `exit_price` | REAL | 可空（open 时为空） | 退出价；逆回购为空 |
 | `quantity` | INTEGER | NOT NULL | 数量 / 股数；**逆回购=本金金额（元）** |
 | `entry_date` | TEXT | NOT NULL | 买入日期 `YYYY-MM-DD` |
+| `entry_time` | TEXT | 可空 | 单笔买入的交易所当地时间，保留到分钟或秒 |
 | `exit_date` | TEXT | 可空 | 卖出日期；**逆回购=到期日（自动算）** |
+| `exit_time` | TEXT | 可空 | 已平仓单笔的卖出时间，格式同 `entry_time` |
 | `entry_reason` | TEXT | NOT NULL | 买入理由分类（预设值） |
 | `entry_note` | TEXT | 可空 | 买入理由自由文本补充 |
 | `exit_reason` | TEXT | 可空（open 时为空） | 卖出理由分类 |
@@ -145,7 +147,7 @@
 
 - **单笔 `simple`**（默认）：一行记录 = 一次完整往返。`status='closed'` 要求 `exit_price`/`exit_date`/`exit_reason` 必填（`exit_date >= entry_date`）；`status='open'` 只要求 `entry_*` 字段完整，卖出字段置空。
 - **批次 `batch`**：父行只存**冗余汇总**（净持仓/加权均价/首买日/末卖日/status），明细在 `trade_legs`。每次腿写入时按时间顺序滚动重算：
-  - 按 `(date, time, id)` 排序，维护净持仓 `held` 与累计买入成本 `cost_total`。
+  - 按交易日结转持仓。同日先沿用原核算顺序（缺时间的按零点排序，同一时刻按原笔序）。若由此出现负持仓，未填时间的笔放回当天原笔序的位置，已填时间的笔按成交时间依次填入其余位置。按此顺序仍然超卖则拒绝保存。例如第 1 笔在 `10:03:27` 买入 100 股、第 2 笔卖出 100 股且时间留空，可以正常平仓，卖出时间仍为空。
   - **买入**：`held += qty`，`cost_total += price × qty`，加权均价 = `cost_total / held`。
   - **卖出**：校验 `qty <= held`（否则「卖出数量超过当前持仓」拒绝），实现盈亏 `(price − avg) × qty`，`held -= qty`，`cost_total = held × avg`（**卖出不改变均价**）。
   - 循环结束 `held == 0` → `status='closed'`，否则 `open`。
@@ -206,6 +208,7 @@
 | DELETE | `/api/models/{id}` | 管理员 | 软删除模型（置 `active=0`，交易记录不受影响） |
 | POST | `/api/models/{id}/restore` | 管理员 | 恢复停用模型（启用中重名 409） |
 | GET | `/api/trades` | 是 | 列表，参数 `status,symbol,q,from,to,model_id,limit,offset` |
+| GET | `/api/trades/minute-bars?symbol=&date=` | 是 | 按标的和交易所当地日期返回未复权、有成交量的 1 分钟柱，含柱时间口径和交易时段，供录入时按成交价筛选 |
 | POST | `/api/trades` | 是 | 新建（body 见 `trades` 字段） |
 | PUT | `/api/trades/{id}` | 是 | 更新（部分字段合并） |
 | DELETE | `/api/trades/{id}` | 是 | 删除 |
@@ -219,6 +222,9 @@
 
 - `GET /api/trades` 的 `from`/`to` 作用于 `COALESCE(exit_date, entry_date)`（即平仓用卖出日、持仓用买入日作为归属日期）；`q` 对 `symbol`/`name` 模糊匹配；`model_id` 为空不加条件，`none`/`null` 匹配未关联模型，正整数精确匹配。
 - 股票代码/名称补全复用现有 `GET /api/search?q=...`。
+- 单笔的 `entry_time`、`exit_time` 与批次每笔的 `time` 保留实际填写的精度。输入 `0935`、`093512` 可分别得到 `09:35`、`09:35:12`。更新单笔时省略该字段会保留原时间，显式传空可清除。
+- `GET /api/trades?view=chart&symbol=...` 返回图表所需的成交明细和时间。按价查找和图表共用分钟区间规则，例如结束时间标注的 1 分钟图中，`10:03:27` 属于 `10:04` 柱。只有日期的成交在日、周、月 K 线上显示。
+- 分钟行情按交易所当地时段识别起始或结束标签。仅有盘中柱、无法从同源数据确定标签含义时，沿用结束时间口径。同柱多笔按成交顺序列入提示框，每个方向各画一个标记。
 
 ### 请求体示例
 
@@ -232,10 +238,12 @@
   "quantity": 1000,
   "entry_price": 10.5,
   "entry_date": "2026-08-01",
+  "entry_time": "10:03:27",
   "entry_reason": "突破买入",
   "entry_note": "",
   "exit_price": 12.0,
   "exit_date": "2026-08-10",
+  "exit_time": "14:35",
   "exit_reason": "止盈(达到目标价)",
   "exit_note": "",
   "model_id": 2,
@@ -266,6 +274,7 @@
 - 批次买入和卖出可以选择各自的理由预设，也可以手填或留空。切换买卖方向时，若理由与原方向独有的预设完全匹配（忽略首尾空白），则清空理由。其他文本和备注会保留。
 - `update_trade` 对批次交易**整体替换** `legs`（客户端传完整列表），删旧插新后重算汇总。
 - 列表 / 详情 / 持仓接口对批次交易额外返回 `legs`（腿明细）与 `t_stats`（做T统计）字段。
+- 交易记录列表分别摘要显示买卖理由，点开记录可读全文。已平仓和已到期记录默认只读，确认「切换编辑」后可修改。批次的「核对更改」固定在弹窗底部，仅有改动时可用；逐项核对后，点击「确认保存」提交完整批次。
 
 ---
 
@@ -343,7 +352,7 @@
 批次交易的腿按 `date` 分组，**同一天既有买入又有卖出**记一次做T：
 
 - 配对数量 `matched_qty = min(当日Σ买入量, 当日Σ卖出量)`；超出部分按加仓/减仓计，不计入做T。
-- 方向：当日按 `(time, id)` 排序的**首条腿**为买 → **正T**（先买后卖）；首条腿为卖 → **反T**（先卖后买）。
+- 方向取持仓核算顺序中的当日首笔。首笔买入记正 T，首笔卖出记反 T。
 - T 盈亏 = `(当日平均卖价 − 当日平均买价) × matched_qty`（毛差价）；`> 0` 记为成功。
 
 汇总返回 `t_stats = {count, positive, reverse, success, success_rate, pnl}`：

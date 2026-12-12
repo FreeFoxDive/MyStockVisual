@@ -252,40 +252,128 @@ input, select, textarea {
 }
 input:focus, select:focus, textarea:focus { border-color: var(--btn-active); }
 
+/* 独立表单与确认框。外层跟随手机键盘引起的可视区域变化，只有正文滚动。 */
+html.modal-open, html.modal-open body { overflow: hidden; overscroll-behavior: none; }
 .modal-mask {
-  display: none;
+  --modal-pad: 22px;
   position: fixed;
-  inset: 0;
-  background: rgba(0,0,0,0.45);
-  z-index: 100;
-  align-items: flex-start;
+  inset: 0 auto auto 0;
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 20px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  overflow: hidden;
+  align-items: center;
   justify-content: center;
-  padding: 40px 16px;
-  overflow-y: auto;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .16s, overlay .16s allow-discrete, display .16s allow-discrete;
 }
-.modal-mask.show { display: flex; }
+.modal-mask[open] { display: flex; opacity: 1; pointer-events: auto; }
+.modal-mask:focus, .modal-header h2:focus { outline: none; }
+.modal-mask[aria-busy] { cursor: progress; }
+.modal-mask::backdrop {
+  background: rgba(10, 20, 42, .42);
+  backdrop-filter: blur(3px);
+  opacity: 0;
+  transition: opacity .16s, overlay .16s allow-discrete, display .16s allow-discrete;
+}
+.modal-mask[open]::backdrop { opacity: 1; }
+.modal-mask:not([open])::backdrop { pointer-events: none; }
 .modal {
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-height: 100%;
   width: 100%;
   max-width: 560px;
-  padding: 20px 24px;
-  box-shadow: 0 10px 40px rgba(0,0,0,0.25);
+  overflow: hidden;
+  overflow: clip;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: 0 20px 68px rgba(6,17,42,.21), 0 4px 14px rgba(6,17,42,.09);
+  scale: .98;
+  transition: scale .16s ease-out;
 }
-.modal h2 { font-size: 17px; margin-bottom: 16px; }
-.modal label { display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
-.modal input, .modal select, .modal textarea { width: 100%; }
-.modal textarea { resize: vertical; min-height: 50px; }
+.modal-mask[open] .modal { scale: 1; }
+@starting-style {
+  .modal-mask[open], .modal-mask[open]::backdrop { opacity: 0; }
+  .modal-mask[open] .modal { scale: .98; }
+}
+.modal-header, .modal-footer { flex: none; padding: 14px var(--modal-pad); }
+.modal-header { display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--border); }
+.modal h2 {
+  display: flex; align-items: center; gap: 12px; flex: 1;
+  font-size: 17px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere;
+}
+.modal-close {
+  flex: none; width: 32px; height: 32px; display: grid; place-items: center;
+  padding: 0; border: none; background: transparent; color: var(--text-secondary); border-radius: 8px;
+}
+.modal-close:hover { color: var(--text); background: var(--btn-hover); }
+.modal-close svg, .modal-icon svg {
+  width: 19px; height: 19px; stroke: currentColor; stroke-width: 1.8;
+  stroke-linecap: round; stroke-linejoin: round; fill: none;
+}
+.modal-body {
+  min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 18px var(--modal-pad); scroll-padding: 12px; overflow-wrap: anywhere;
+}
+.modal-footer { border-top: 1px solid var(--border); background: var(--bg-panel); }
+.modal .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: flex-end; }
+.modal .actions button { min-height: 36px; padding: 7px 16px; border-radius: 8px; font-weight: 500; }
+.modal .actions .primary:hover:not(:disabled) { filter: brightness(1.08); }
+.modal .err { color: var(--up-text); font-size: 13px; max-height: 15dvh; overflow: auto; overflow-wrap: anywhere; }
+.modal .err:empty { display: none; }
+.modal .err:not(:empty) { margin-bottom: 10px; }
 .modal .field { margin-bottom: 14px; }
-.modal .actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 18px; }
-.modal .err { color: var(--up-text); font-size: 13px; margin-top: 10px; }
+.modal .field:last-child { margin-bottom: 0; }
+.modal .grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.modal .full { grid-column: 1 / -1; }
+.modal .grid > * { min-width: 0; }
+.modal .grid :is(input, textarea, select), .modal .field :is(input, textarea, select) { width: 100%; min-width: 0; }
+.modal :is(.grid, .field) input:is([type=checkbox], [type=radio]) { width: auto; }
+.modal label { display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
+.modal textarea { resize: vertical; min-height: 50px; }
+
+#visual-dialog .modal { max-width: 420px; }
+#visual-dialog .primary:disabled { pointer-events: none; }
+#visual-dialog .modal-header { border: 0; padding-block: 20px 10px; }
+#visual-message { padding-top: 2px; padding-bottom: 22px; font-size: 14px; line-height: 1.7; white-space: pre-wrap; }
+.modal-icon {
+  display: grid; place-items: center; width: 36px; height: 36px; border-radius: 11px;
+  color: var(--btn-active); background: rgba(var(--btn-active-rgb), .11);
+}
+.modal-icon svg { width: 21px; height: 21px; }
+[data-tone=warning] .modal-icon { color: #df8715; background: rgba(235,143,24,.13); }
+:is([data-tone=danger], [data-tone=error]) .modal-icon { color: #ec4856; background: rgba(235,60,80,.11); }
+[data-tone=danger] .primary { background: #d73041; border-color: #d73041; }
+@media (max-width: 640px) {
+  .modal-mask { --modal-pad: 16px; padding: 12px; }
+  .modal-header, .modal-footer { padding-block: 12px; }
+  .modal .grid { grid-template-columns: 1fr; }
+  .modal .actions { gap: 8px; }
+  .modal .actions button { min-height: 40px; padding-inline: 12px; }
+}
+.modal-mask.compact { padding-block: 6px; }
+.modal-mask.compact :is(.modal-header, .modal-body, .modal-footer) { padding-block: 6px; }
+.modal-mask.compact .err { max-height: 36px; }
+@media (pointer: coarse) {
+  /* 防止移动浏览器聚焦时自动放大页面，遮住底部操作。 */
+  .modal-body :is(input, select, textarea) { font-size: 16px !important; }
+}
 
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 3px; }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  *, *::before, *::after, .modal-mask::backdrop {
     transition: none !important;
     animation: none !important;
   }

@@ -70,7 +70,7 @@ globalThis.document = {
   getElementById: (id) => el(id),
   querySelectorAll: () => [],
 };
-globalThis.confirm = () => true;
+globalThis.VisualDialog = { ask: async () => true };
 globalThis.fetch = async () => ({ ok: fetchOk, json: async () => ({ user_id: 8, drawings: reloaded, revision: 0 }) });
 let fetchOk = true, reloaded = [];
 const Drawings = {
@@ -126,6 +126,11 @@ const actions = {
   delete: () => deleteSelectedDrawing(),
   undo: () => drawUndo(),
   clear: () => onPaletteAction('clear', { classList: { toggle() {} } }),
+  staleClear: async () => {
+    const pending = onPaletteAction('clear');
+    STATE.draw.drawings = [hline('other')];
+    await pending;
+  },
   hide: () => onPaletteAction('hide', { classList: { toggle() {} } }),
   // 建议总是属于当前选中那条 (真实链路里 runSuggest 只对刚定稿/拖拽的那条跑)
   suggest: (on) => {
@@ -225,6 +230,11 @@ class UiTeardownBehaviorTest(unittest.TestCase):
         self.assertEqual(out[3]["ids"], [])
         self._assert_clean(out[3], "清空后")
         self.assertEqual(out[4]["ids"], ["d1", "d2"], "清空要能用 Ctrl+Z 恢复 (del-all)")
+
+    def test_clear_cannot_delete_drawings_loaded_during_confirmation(self):
+        out = self._run([["add", "d1"], ["staleClear"]])
+        self.assertEqual(out[-1]["ids"], ["other"])
+        self.assertEqual(out[-1]["undo"], 0)
 
     def test_visibility_toggle_deselects_when_hidden(self):
         out = self._run([["add", "d1"], ["select", "d1"], ["hide"], ["hide"]])

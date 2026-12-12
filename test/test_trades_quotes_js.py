@@ -102,7 +102,7 @@ class TradesQuotesBehaviorTest(unittest.TestCase):
         cls.monitor = _MONITOR_HTML.read_text(encoding="utf-8")
 
     def test_batch_side_change_clears_only_old_side_presets(self):
-        functions = ("escHtml", "reasonOptions", "setLegSide", "legRowHtml", "renderLegs")
+        functions = ("escHtml", "reasonOptions", "setLegSide", "legSummaryHtml", "legRowHtml", "renderLegs")
         script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
 const assert = require('node:assert/strict');
 const state = {reasons: {entry: ['一买', '其他'], exit: ['二卖', '其他']}};
@@ -110,6 +110,7 @@ const list = {};
 const document = {getElementById: () => list};
 const todayISO = () => '2026-12-08';
 function updateLegsSummary() {}
+function updateBatchReviewButton() {}
 for (const [from, to, reason, expected] of [
   ['buy', 'sell', '一买', ''],
   ['sell', 'buy', ' 二卖 ', ''],
@@ -132,7 +133,7 @@ console.log('ok');
         self.assertEqual(run_node(script), "ok")
 
     def test_late_reasons_fill_existing_batch_pickers(self):
-        functions = ("escHtml", "reasonOptions", "loadReasons", "legRowHtml")
+        functions = ("escHtml", "reasonOptions", "selectSavedReason", "loadReasons", "legSummaryHtml", "legRowHtml")
         script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
 const assert = require('node:assert/strict');
 const state = {reasons: {entry: [], exit: []}, legs: []};
@@ -164,7 +165,7 @@ const api = () => new Promise(resolve => { respond = resolve; });
         self.assertEqual(run_node(script), "ok")
 
     def test_replace_first_batch_leg_reason_with_another_preset(self):
-        functions = ("escHtml", "reasonOptions", "legRowHtml", "setLegField",
+        functions = ("escHtml", "reasonOptions", "legSummaryHtml", "legRowHtml", "setLegField",
                      "selectLegReason", "collectLegs")
         script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
 const assert = require('node:assert/strict');
@@ -565,7 +566,8 @@ console.log(JSON.stringify(results));
 class RepoDaysJsTest(unittest.TestCase):
     def test_switching_trade_type_fills_repo_days_and_preserves_explicit_values(self):
         trades = _TRADES_HTML.read_text(encoding="utf-8")
-        functions = ("openModal", "onTypeChange", "onRepoTermsChange", "onRepoDaysInput")
+        functions = ("openModal", "onTypeChange", "editingSavedBatch", "isFinishedTrade", "setTradeViewMode",
+                     "onRepoTermsChange", "onRepoDaysInput")
         script = "\n".join(_extract_fn(trades, name) for name in functions) + """
 const assert = require('node:assert/strict');
 const state = { trades: [
@@ -576,7 +578,9 @@ const state = { trades: [
 ] };
 const fields = new Map();
 function field(id) {
-  if (!fields.has(id)) fields.set(id, { value: '', style: {}, classList: { add() {} } });
+  if (!fields.has(id)) fields.set(id, {
+    value: '', style: {}, focus() {}, classList: { add() {}, remove() {}, toggle() {} },
+  });
   return fields.get(id);
 }
 const code = field('t-repo-code');
@@ -594,9 +598,12 @@ const document = {
   },
 };
 const noop = () => {};
+const tradeTimePicker = { reset() {} };
+const selectSavedReason = noop;
 const setTradeDateMaxs = noop, renderModelSelect = noop, refreshChandelierPreview = noop;
 const onStatusChange = noop, seedLegsFromSimple = noop, renderLegs = noop;
-const focusFirstInput = noop, hideSymbolDropdown = noop, repoPreview = noop;
+const batchReviewSnapshot = noop, updateBatchReviewButton = noop;
+const VisualDialog = { open: noop, close: noop }, hideSymbolDropdown = noop, repoPreview = noop;
 const todayISO = () => '2026-12-04';
 
 for (const id of [1, 2]) {

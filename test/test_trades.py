@@ -423,6 +423,20 @@ class TestModelCRUD(TradesTestCase):
 # 6. 交易 CRUD
 # ---------------------------------------------------------------------------
 class TestTradeCRUD(TradesTestCase):
+    def test_optional_trade_clocks_roundtrip_clear_and_legacy_update(self):
+        uid = self._make_user()
+        t = trades.create_trade(uid, self._closed(entry_time="093527", exit_time="14:20"))
+        self.assertEqual((t["entry_time"], t["exit_time"]), ("09:35:27", "14:20"))
+        t = trades.update_trade(uid, t["id"], {"entry_note": "旧客户端"})
+        self.assertEqual((t["entry_time"], t["exit_time"]), ("09:35:27", "14:20"))
+        chart = trades.list_trades(uid, {"symbol": t["symbol"]}, chart=True)[0][0]
+        self.assertEqual((chart["entry_time"], chart["exit_time"]), ("09:35:27", "14:20"))
+        t = trades.update_trade(uid, t["id"], {"entry_time": None, "status": "open"})
+        self.assertIsNone(t["entry_time"])
+        self.assertIsNone(t["exit_time"])
+        for invalid in ("2500", "09:60", "09:35:72", "x", 935):
+            self._assert_value_error(trades.update_trade, uid, t["id"], {"entry_time": invalid}, sub="买入时间无效")
+
     def test_create_open_trade(self):
         uid = self._make_user()
         t = trades.create_trade(uid, self._open())
@@ -751,6 +765,33 @@ class TestReasons(TradesTestCase):
 # 9. 批次交易 (多次买卖/加仓减仓/做T)
 # ---------------------------------------------------------------------------
 class TestBatchTrade(TradesTestCase):
+    def test_legacy_unpadded_time_reads_with_same_precision_everywhere(self):
+        uid = self._make_user()
+        buy = dict(side="buy", price=10, quantity=100, date="2026-01-05", time="10:03:02")
+        sell = dict(buy, side="sell", time="10:05")
+        tid = trades.create_trade(uid, self._batch(legs=self._ui_legs(buy, sell)))["id"]
+        conn = trades.get_conn()
+        try:
+            with conn:
+                conn.execute("UPDATE trade_legs SET time=CASE side WHEN 'buy' THEN '10:3:2' ELSE '10:5' END WHERE trade_id=?", (tid,))
+        finally:
+            conn.close()
+        for trade in (trades.get_trade(uid, tid), trades.list_trades(uid)[0][0],
+                      trades.list_trades(uid, chart=True)[0][0]):
+            self.assertEqual([leg["time"] for leg in trade["legs"]], ["10:03:02", "10:05"])
+
+    def test_equal_minute_and_second_follow_leg_sequence(self):
+        uid = self._make_user()
+        buy = dict(side="buy", price=10, quantity=100, date="2026-01-05", time="09:35:00")
+        sell = dict(buy, side="sell", price=12, time="0935")
+        t = trades.create_trade(uid, self._batch(legs=self._ui_legs(buy, sell)))
+        self.assertEqual(t["status"], "closed")
+        self.assertEqual(t["t_stats"]["positive"], 1)
+        self.assertEqual([l["time"] for l in t["legs"]], ["09:35:00", "09:35"])
+        t = trades.update_trade(uid, t["id"], {"model_id": None})
+        self.assertEqual([l["side"] for l in t["legs"]], ["buy", "sell"])
+        self._assert_value_error(trades.create_trade, uid, self._batch(legs=[dict(buy, time="09:60")]), sub="第1笔时间")
+
     @staticmethod
     def _batch(symbol="000001.SZ", name="平安银行", legs=None, model_id=None):
         return {"type": "batch", "symbol": symbol, "name": name,
@@ -760,6 +801,59 @@ class TestBatchTrade(TradesTestCase):
     def _ui_legs(*legs_first_to_last):
         """笔数序第1…第N → API 数组(最新在上, 与编辑器 collectLegs 一致)。"""
         return list(reversed(legs_first_to_last))
+
+    def test_convert_same_day_simple_with_only_entry_time(self):
+        uid = self._make_user()
+        day = "2026-01-05"
+        simple = trades.create_trade(uid, self._closed(entry_date=day, exit_date=day, entry_time="10:03:27"))
+        buy = dict(side="buy", date=day, time=simple["entry_time"], price=simple["entry_price"],
+                   quantity=simple["quantity"])
+        sell = dict(side="sell", date=day, time=simple["exit_time"], price=simple["exit_price"],
+                    quantity=simple["quantity"])
+        batch = trades.update_trade(uid, simple["id"], {"type": "batch", "legs": self._ui_legs(buy, sell)})
+        self.assertEqual((batch["status"], batch["quantity"], batch["pnl"]), ("closed", 0, 300))
+        self.assertEqual(batch["t_stats"]["positive"], 1)
+        chart = trades.list_trades(uid, chart=True)[0][0]
+        self.assertEqual([(leg["side"], leg["time"]) for leg in chart["legs"]],
+                         [("buy", "10:03:27"), ("sell", None)])
+
+    def test_untimed_sale_keeps_slot_between_out_of_order_timed_buys(self):
+        uid = self._make_user()
+        buy_late = dict(side="buy", date="2026-01-05", time="14:00", price=11, quantity=100)
+        sell = dict(buy_late, side="sell", time=None, price=13)
+        buy_early = dict(buy_late, time="10:00", price=9)
+        batch = trades.create_trade(uid, self._batch(legs=self._ui_legs(buy_late, sell, buy_early)))
+        # 按 9 元买入、13 元卖出、11 元买入滚动结算；对外展示仍按原笔序。
+        self.assertEqual((batch["quantity"], batch["entry_price"], batch["pnl"]), (100, 11, 400))
+        self.assertEqual([leg["time"] for leg in batch["legs"]], ["14:00", None, "10:00"])
+
+    def test_mixed_time_fallback_preserves_other_days_existing_cost_and_t_direction(self):
+        uid = self._make_user()
+        initial = dict(side="buy", date="2026-01-05", time="10:00", price=5, quantity=100)
+        sell = dict(initial, side="sell", date="2026-01-06", price=13)
+        untimed_buy = dict(sell, side="buy", time=None, price=20)
+        legs = [initial, sell, untimed_buy]
+        batch = trades.create_trade(uid, self._batch(legs=self._ui_legs(*legs)))
+        # 1 月 6 日按既有顺序先补仓，成本为 (5 + 20) / 2，卖出盈利 50 元。
+        self.assertEqual((batch["entry_price"], batch["pnl"], batch["t_stats"]["positive"]), (12.5, 50, 1))
+        legs.extend([
+            dict(initial, date="2026-01-07", price=15),
+            dict(sell, date="2026-01-07", time=None, quantity=200, price=16),
+        ])
+        result = trades.update_trade(uid, batch["id"], {"legs": self._ui_legs(*legs)})
+        # 只有 1 月 7 日须用笔序解歧。前一日结转 100 股；当日加仓后卖 200 股获利 450 元。
+        self.assertEqual((result["quantity"], result["pnl"], result["t_stats"]["positive"]), (0, 500, 2))
+
+    def test_untimed_leg_does_not_allow_overselling(self):
+        uid = self._make_user()
+        buy = dict(side="buy", date="2026-01-05", time="10:00", price=10, quantity=100)
+        sell = dict(buy, side="sell", time=None)
+        for legs in (self._ui_legs(sell, buy),
+                     self._ui_legs(buy, dict(sell, quantity=101)),
+                     self._ui_legs(buy, dict(sell, time="09:35"), dict(buy, time=None, quantity=10))):
+            with self.subTest(legs=legs):
+                self._assert_value_error(trades.create_trade, uid, self._batch(legs=legs),
+                                         sub="卖出数量超过当前持仓")
 
     def test_batch_weighted_avg_pnl_and_return(self):
         uid = self._make_user()
@@ -993,6 +1087,9 @@ class TestBatchTrade(TradesTestCase):
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            INSERT INTO trades(user_id, symbol, name, status, entry_price, quantity, entry_date,
+                               entry_reason, created_at, updated_at)
+                VALUES(1, '000001.SZ', '旧记录', 'open', 10, 100, '2026-01-05', '买入', 'old', 'old');
         """)
         conn.commit()
         conn.close()
@@ -1001,6 +1098,10 @@ class TestBatchTrade(TradesTestCase):
         with trades.get_conn() as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(trades)")}
         self.assertIn("type", cols)
+        trades.init_db(old_db)
+        legacy = trades.get_trade(1, 1)
+        self.assertIsNone(legacy["entry_time"])
+        self.assertIsNone(legacy["exit_time"])
 
         uid = trades.create_user("alice", "secret123")
         t = trades.create_trade(uid, self._closed())

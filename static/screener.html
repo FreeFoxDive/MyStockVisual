@@ -141,6 +141,7 @@ td.sym a { color: var(--btn-active); text-decoration: none; }
   </div>
 </div>
 <script src="/js/api.js"></script>
+<script src="/js/dialog.js"></script>
 <script src="/js/live-market.js"></script>
 <script src="/js/market-clock.js"></script>
 <script src="/vendor/vue-3.5.13.global.prod.js"></script>
@@ -576,7 +577,13 @@ function factorRebuildTip(s) {
 }
 async function rebuildFactorsNow() {
   if (!isAdmin) return;
-  if (!confirm(factorRebuildTip(factorStatus))) return;
+  const tip = factorRebuildTip(factorStatus);
+  const snapshot = factorStatus?.snapshot_day;
+  if (!await VisualDialog.ask({
+    title: '重建因子库', message: tip, action: '确认重建', tone: 'warning',
+  })) return;
+  if (!isAdmin || factorStatus?.state === 'running' || snapshot !== factorStatus?.snapshot_day
+      || tip !== factorRebuildTip(factorStatus)) return;
   const btn = document.getElementById("factor-rebuild");
   if (btn) btn.disabled = true;
   try {
@@ -607,25 +614,34 @@ async function runScan() {
   if (scanStarting) return;
   scanStarting = true;
   try {
+    const readScan = () => JSON.stringify({
+      conditions,
+      mode: document.getElementById("cond-mode").value,
+      price_mode: document.getElementById("cond-price").value,
+    });
+    const request = readScan();
     // 现拉一次: 定时刷新 60s 一轮, 页面刚打开或刚过收盘时缓存的状态靠不住
     const stale = factorStaleMessage(await refreshFactorBar());
-    if (stale && !confirm(stale)) return;
-    await submitScan();
+    if (stale && !await VisualDialog.ask({
+      title: '确认扫描数据', message: stale, action: '继续扫描', tone: 'warning',
+    })) return;
+    if (busy) return;
+    if (editingIndex != null || request !== readScan()) {
+      showErr('扫描条件已变化，请重新确认后扫描');
+      return;
+    }
+    await submitScan(request);
   } finally {
     scanStarting = false;
   }
 }
-async function submitScan() {
+async function submitScan(request) {
   showErr("");
   document.getElementById("prog-wrap").style.display = "block";
   try {
     const r = await api("/api/screener/run", { method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        conditions,
-        mode: document.getElementById("cond-mode").value,
-        price_mode: document.getElementById("cond-price").value,
-      }) });
+      body: request });
     if (!r.ok) { document.getElementById("prog-wrap").style.display = "none"; showErr(r.error || "启动失败"); return; }
     composed = false;
     displayId = null;

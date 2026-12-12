@@ -710,6 +710,7 @@ const BAR = { time: '09:31', open: 10, high: 10.5, low: 9.9, close: 10.4,
               macd_dif: 0.012, macd_dea: 0.008, macd_hist: 0.004,
               kdj_k: 45.2, kdj_d: 52.1, kdj_j: 31.4,
               rsi6: 61.2, rsi12: 55.0, rsi24: 50.1, atr14: 0.123 };
+const tradeGroups = new Map(), tradeTipsHtml = () => '';
 // 固定窗口下 formatter 按**槽位**从 STATE.intradayData 取 bar (未启用固定窗口时
 // 槽位即下标, 这里就是那条老口径); 未启用的情形另见 test_intraday_window_js.py
 function intradayBarAt(slot) {

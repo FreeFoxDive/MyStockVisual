@@ -429,7 +429,7 @@ globalThis.showCnTab = (t) => { reloaded++; lastTab = t; };
 globalThis.refreshAlertsModal = () => { alertsReloaded++; };
 const els = {
   "cn-drawer": { style: { display: c.drawer } },
-  "alerts-modal": { style: { display: c.modal } },
+  "alerts-modal": { open: c.modal === "block" },
 };
 globalThis.document = { getElementById: (id) => els[id] || null };
 refreshSymbolPanels();
@@ -488,6 +488,11 @@ const label = document.getElementById('alert-symbol');
 const prices = document.getElementById('alerts-list');
 const trendlines = document.getElementById('tl-list');
 const modal = document.getElementById('alerts-modal');
+const VisualDialog = {
+  open: () => { modal.open = true; },
+  close: () => { modal.open = false; },
+  beginSave: () => true, endSave: () => {},
+};
 const pending = [], writes = [];
 const { VisualApi } = require(process.argv[1]);
 globalThis.fetch = path => new Promise((resolve, reject) => pending.push({
@@ -558,7 +563,7 @@ const closed = openAlertsModal();
 closeAlertsModal();
 finishLists(pending.splice(0), alerts, monitors);
 await closed;
-assert.equal(modal.style.display, 'none');
+assert.equal(modal.open, false);
 assert.equal(prices.innerHTML, '');
 assert.equal(trendlines.innerHTML, '');
 

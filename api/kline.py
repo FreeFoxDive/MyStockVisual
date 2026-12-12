@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import calendar
 from concurrent.futures import Future
 from datetime import date, datetime, time as clock_time, timedelta
 from functools import lru_cache
@@ -46,6 +47,7 @@ from market import (
     kline_cache,
     kline_cache_long,
     kline_cache_minute,
+    local_minute_frame,
     normalize_symbol,
     peek_instrument_meta,
     _quote_cache_lookup,
@@ -531,9 +533,54 @@ def _segment_sessions(market, day, zone, schedule_end):
     def local(field):
         return row[field].tz_convert(zone).tz_localize(None)
 
-    if pd.notna(row.get("break_start")):
+    if pd.notna(row.get("break_start")) and row["break_end"] < row["market_close"]:
         return ((local("market_open"), local("break_start")), (local("break_end"), local("market_close")))
     return ((local("market_open"), local("market_close")),)
+
+
+@lru_cache(maxsize=2048)
+def _minute_sessions_for_day(market, day):
+    # 按市场而非标的缓存，每月复用同一张交易日历，包含半日市。
+    month_end = day.replace(day=calendar.monthrange(day.year, day.month)[1])
+    return _segment_sessions(market, day, kline_source.exchange_zone(market), month_end)
+
+
+def _minute_timestamp_phases(symbol, period, index):
+    """从同源完整窗口的交易时段边界识别柱标签；切页前调用，内点不构成按日证据。"""
+    if period not in MINUTE_PERIODS:
+        return {}
+    market = _symbol_market(symbol)
+    if index.tz is not None:
+        index = index.tz_convert(kline_source.exchange_zone(market))
+    minutes_by_day = {}
+    for day, minute in zip(index.date, index.hour * 60 + index.minute):
+        minutes_by_day.setdefault(day, set()).add(minute)
+    by_day = {}
+    auction_seen = False
+    for day, minutes in minutes_by_day.items():
+        try:
+            sessions = _minute_sessions_for_day(market, day)
+        except (ValueError, KeyError, OverflowError, ImportError):
+            continue
+        if not sessions:
+            continue
+        opens = {a.hour * 60 + a.minute for a, _ in sessions}
+        closes = {b.hour * 60 + b.minute for _, b in sessions}
+        # A 股 09:30 的 1m 柱可能是独立集合竞价。只靠这一根不能判为起相位，
+        # 午后开市柱或明确结束柱才作为区分两种相位的证据。
+        morning_open = min(opens)
+        auction = market == "cn" and period == "1m" and morning_open in minutes
+        if auction:
+            opens.discard(morning_open)
+            auction_seen = True
+        if minutes & closes:
+            by_day[day.isoformat()] = "end_with_auction" if auction else "end"
+        elif minutes & opens:
+            by_day[day.isoformat()] = "start"
+    evidence = set(by_day.values())
+    # 只有内部分钟的残页沿用同源已知相位；没有证据时沿用历史末相位口径。
+    default = "start" if evidence == {"start"} else ("end_with_auction" if auction_seen else "end")
+    return {"timestamp_phase": default, "timestamp_phases": by_day}
 
 
 def _segment_trading_days(market, start, end, now, listing):
@@ -582,8 +629,8 @@ def _segment_endpoint_bars(symbol, source, first, last, now):
 
 
 def _segment_clock(symbol, period):
-    zone = {"us": "America/New_York", "hk": "Asia/Hong_Kong"}.get(_symbol_market(symbol), "Asia/Shanghai")
-    now = market_hours.now().replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(ZoneInfo(zone))
+    zone = kline_source.exchange_zone(_symbol_market(symbol))
+    now = market_hours.now().replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(zone)
     retention = (datetime.combine(now.date() - timedelta(days=MINUTE_HISTORY_DAYS), clock_time.min)
                  if period in MINUTE_PERIODS else None)
     return now, retention
@@ -607,6 +654,7 @@ def _fetch_minute_history_page(symbol, period, adjust, cursor, anchor_close, lim
         raise ValueError("分钟历史与当前图表无法对齐")
     if len(frame) == 1:
         return {**payload, "history_end": _bar_date(cursor, period)}
+    payload.update(_minute_timestamp_phases(symbol, period, frame.index))
     bars, _ = compute_all_indicators(frame.iloc[:-1], period, serialize=False)
     older = bars.tail(limit)
     more = older.index[0] > retention
@@ -786,7 +834,7 @@ def _segment_page_response(symbol, period, adjust):
             payload["anchor_row"] = serialize_bars(computed.iloc[index - seed:index - seed + 1], period, packed=True)[0]
             if previous is not None:
                 payload["previous_obv"] = _safe_float(computed["obv"].iloc[index - seed - 1])
-        return _json({**payload, "has_more": more,
+        return _json({**payload, **_minute_timestamp_phases(symbol, period, frame.index), "has_more": more,
                       "rows": serialize_bars(computed.iloc[start - seed:stop - seed], period, packed=True),
                       "anchor_obv": _safe_float(computed["obv"].iloc[index - seed]),
                       "warmup_closes": [_short_chart_price(float(close)) for close in frame["close"].iloc[seed:start]]
@@ -895,6 +943,7 @@ def _segment_kline_response(symbol, period, adjust):
         is_etf = _is_etf(symbol)
         return _json({
             "symbol": symbol, "period": period, "name": inst_meta.get("name") or name or symbol,
+            **_minute_timestamp_phases(symbol, period, frame.index),
             "count": len(rows), "has_more": False, "is_etf": is_etf, "is_index": _instrument_is_index(symbol),
             "fields": ["date", *(field for field, _ in _BAR_FIELDS)], "rows": rows,
             "segment_window": {"first": rows[left - start][0], "last": rows[right - start - 1][0]},
@@ -1057,6 +1106,8 @@ def _kline_body(timing):
     if df is None:
         return _error(f"无法获取 {symbol} 的K线数据", 404)
 
+    if period in MINUTE_PERIODS:
+        df = local_minute_frame(df, symbol)
     quote_fields = _today_quote_fields(df)
     try:
         with perf.Span(timing, "indicators_ms"):
@@ -1098,6 +1149,7 @@ def _kline_body(timing):
         "symbol": symbol,
         "name": name,
         "period": period,
+        **_minute_timestamp_phases(symbol, period, df.index),
         "count": len(klines),
         "_revision": revision,
         "is_etf": is_etf,
@@ -1384,22 +1436,23 @@ def intraday():
             session_bars = (session_minutes + minutes - 1) // minutes
             if market == "cn" and period == "1m":
                 session_bars += 1  # AlphaFeed 还可能带 09:30 集合竞价成交柱。
+            if request.args.get("count") == "session":
+                count = session_bars
             fetch_count = max(count, session_bars)
         df, source = kline_source.fetch_kline_df(
             "intraday", symbol, period, fetch_count, adjust="forward"
         )
         if df is None or len(df) == 0:
             return _error(f"无法获取 {symbol} 的分钟线", 404)
+        df = local_minute_frame(df, symbol)
         last_day = df.index.normalize().max()
         mask = df.index.normalize() == last_day
+        phases = _minute_timestamp_phases(symbol, period, df.index)
         df = df[mask]
         if len(df) == 0:
             return _error("无分时数据", 404)
-        timestamp_phase = None
-        if market == "cn" and period == "1m" and source == "alphafeed_intraday":
-            # 先看当日全量数据，即使 count 把竞价柱裁掉，横轴仍保留它的位置。
-            auction_time = last_day + pd.Timedelta(hours=9, minutes=30)
-            timestamp_phase = "end_with_auction" if auction_time in df.index else "end"
+        timestamp_phase = phases.get("timestamp_phases", {}).get(last_day.date().isoformat(),
+                                                                phases.get("timestamp_phase"))
         df, indicators = compute_all_indicators(df, period="1d", with_atr_val=True)
         # 指数的量额汇总自成分股，两者相除得不到指数点位。
         is_index = _instrument_is_index(symbol, market)

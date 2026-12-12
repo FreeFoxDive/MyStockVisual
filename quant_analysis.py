@@ -187,7 +187,7 @@ def compute_model_position_stats(user_id, model_id, *, cache=None):
         legs = {}
         for leg in conn.execute(
             "SELECT l.* FROM trades t JOIN trade_legs l ON l.trade_id=t.id "
-            f"WHERE {where} AND t.type='batch' ORDER BY l.trade_id, l.date, IFNULL(l.time, ''), l.id",
+            f"WHERE {where} AND t.type='batch' ORDER BY l.trade_id, l.id",
             args,
         ):
             legs.setdefault(leg["trade_id"], []).append(dict(leg))
@@ -404,12 +404,8 @@ def _fills(row, fee_config, deduct_fees):
     fees = fee_config if deduct_fees else None
     symbol = row["symbol"]
     if row.get("type") == "batch":
-        legs = sorted(
-            row.get("legs") or [],
-            key=lambda leg: (leg["date"], leg.get("time") or "", leg.get("id") or 0),
-        )
         out = []
-        for leg in legs:
+        for leg in trades._ordered_batch_legs(row.get("legs") or []):
             price = float(leg["price"])
             qty = float(leg["quantity"])
             fee = trades._calc_side_fees(symbol, leg["side"], price, qty, fees)["total"] if fees else 0.0
@@ -1010,13 +1006,7 @@ def _t_aggregate(preps, start_s, end_s):
     for prep in preps:
         if prep.raw.get("type") != "batch":
             continue
-        legs = [
-            leg for leg in (prep.raw.get("legs") or [])
-            if start_s <= leg.get("date", "") <= end_s
-        ]
-        if not legs:
-            continue
-        stats = trades._t_stats(legs)
+        stats = trades._t_stats(prep.raw.get("legs") or [], start_s, end_s)
         count += stats["count"]
         positive += stats["positive"]
         reverse += stats["reverse"]

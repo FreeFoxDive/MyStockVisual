@@ -36,16 +36,26 @@ input, select, textarea {
 input:focus, select:focus, textarea:focus { border-color: var(--btn-active); }
 
 /* ═══════════════ 主视图 ═══════════════ */
-#main-view { padding: 20px 24px; max-width: 1200px; margin: 0 auto; }
+#main-view { padding: 20px 12px; max-width: 1920px; margin: 0 auto; }
+@media (min-width: 1200px) {
+  #main-view { padding-inline: 16px; }
+}
 
 .section-title { font-size: 15px; font-weight: 700; margin: 26px 0 12px; display: flex; align-items: center; gap: 8px; }
 .section-title .bar { width: 4px; height: 16px; background: var(--btn-active); border-radius: 2px; }
 
 /* 概览卡片 */
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+@media (min-width: 840px) {
+  .cards { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
+@media (min-width: 1600px) {
+  .cards { grid-template-columns: repeat(10, minmax(0, 1fr)); }
+}
 .card {
   background: var(--bg-card); border: 1px solid var(--border);
-  border-radius: 10px; padding: 12px 14px; box-shadow: var(--shadow);
+  border-radius: 10px; padding: 12px 10px; box-shadow: var(--shadow);
+  overflow-wrap: anywhere;
 }
 .card .label { font-size: 11px; font-weight: 700; color: var(--text-secondary); margin-bottom: 4px; white-space: nowrap; }
 .card .value { font-size: 18px; font-weight: 700; }
@@ -58,7 +68,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--btn-active); }
 
 /* 图表面板 */
 .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-.chart-box { background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+/* 允许网格先于 ECharts 画布缩窄，让 resize() 读到新的容器宽度。 */
+.chart-box { min-width: 0; background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
 .chart-box--hold { overflow: visible; }
 .chart-box .chart-title { font-size: 13px; font-weight: 600; margin-bottom: 8px; color: var(--text-secondary); }
 .chart { width: 100%; height: 280px; }
@@ -95,7 +106,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--btn-active); }
   font-weight: 600; font-variant-numeric: tabular-nums; font-size: 12px;
 }
 .hold-model-name { font-weight: 600; }
-.hold-model-table-wrap { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+.hold-model-table-wrap { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; overflow-x: auto; }
 .hold-model-table { width: 100%; min-width: 0; font-size: 12px; border-collapse: collapse; }
 .hold-model-table th, .hold-model-table td { padding: 4px 8px; white-space: nowrap; border-bottom: 1px solid var(--border); }
 .hold-model-table th { background: var(--bg-panel); color: var(--text-secondary); font-weight: 600; font-size: 11px; }
@@ -129,6 +140,7 @@ tr:hover td { background: var(--btn-hover); }
 td.sym .code { color: var(--text-secondary); font-size: 12px; }
 td.sym a.sym-link { color: inherit; text-decoration: none; display: block; cursor: pointer; }
 td.sym a.sym-link:hover, td.sym a.sym-link:hover .code { text-decoration: underline; color: var(--btn-active); }
+.trade-name { display: block; max-width: clamp(7em, 9vw, 11em); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge { padding: 2px 8px; border-radius: 10px; font-size: 12px; }
 .badge.open { background: rgba(var(--up-rgb), 0.12); color: var(--up-text); }
 .badge.closed { background: rgba(var(--down-rgb), 0.12); color: var(--down-text); }
@@ -136,7 +148,27 @@ td.sym a.sym-link:hover, td.sym a.sym-link:hover .code { text-decoration: underl
 td.pos { color: var(--up-text); font-weight: 600; }
 td.neg { color: var(--down-text); font-weight: 600; }
 .reason-cell { max-width: 220px; white-space: normal; font-size: 12px; color: var(--text-secondary); }
+.reason-preview { display: block; min-width: 0; max-width: 200px; }
+.reason-line { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reason-with-count { display: flex; align-items: baseline; gap: 6px; }
+.reason-with-count .reason-line { min-width: 0; }
+.reason-count { flex-shrink: 0; white-space: nowrap; }
+.reason-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 .empty { text-align: center; color: var(--text-secondary); padding: 30px 0; }
+
+@media (min-width: 641px) {
+  .table-wrap th, .table-wrap td { padding-inline: 6px; }
+  .reason-preview { max-width: clamp(8em, 10vw, 14em); }
+  .trade-clock { display: block; }
+  .table-wrap :is(.row-pnl, .row-actions) {
+    position: sticky; z-index: 1;
+    background: var(--bg-card); box-shadow: -1px 0 var(--border);
+  }
+  .table-wrap .row-pnl { right: var(--trade-actions-width, 0px); }
+  .table-wrap .row-actions { right: 0; width: 1%; }
+  .table-wrap th:is(.row-pnl, .row-actions) { z-index: 2; background: var(--bg-panel); }
+  .table-wrap tr:hover td:is(.row-pnl, .row-actions) { background: var(--btn-hover); }
+}
 
 .pnl-cell { cursor: help; }
 #pnl-tip {
@@ -171,26 +203,13 @@ td.neg { color: var(--down-text); font-weight: 600; }
 .fee-toggle input { width: auto; margin: 0; }
 
 /* 弹窗 */
-.modal-mask {
-  display: none; position: fixed; inset: 0;
-  background: rgba(0,0,0,0.45); z-index: 100;
-  align-items: flex-start; justify-content: center;
-  padding: 40px 16px; overflow-y: auto;
-}
-.modal-mask.show { display: flex; }
-.modal {
-  background: var(--bg-card); border: 1px solid var(--border);
-  border-radius: 10px; width: 100%; max-width: 720px; padding: 20px 24px;
-  box-shadow: 0 10px 40px rgba(0,0,0,0.25);
-}
-.modal h2 { font-size: 17px; margin-bottom: 16px; }
-.modal .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.modal .full { grid-column: 1 / -1; }
-.modal label { display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
-.modal input, .modal select, .modal textarea { width: 100%; }
-.modal textarea { resize: vertical; min-height: 50px; }
-.modal .actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 18px; }
-.modal .err { color: var(--up-text); font-size: 13px; margin-top: 10px; }
+#modal-mask .modal { max-width: 720px; }
+#trade-editor-body { margin: 0; border: 0; padding: 0; min-width: 0; }
+#trade-editor-body :is(input:not([type=radio], [type=checkbox]), textarea, select) { width: 100%; min-width: 0; }
+#trade-view-actions, .trade-read-text { display: none; }
+#modal-mask.is-trade-view #trade-edit-actions, #modal-mask.is-trade-view .trade-edit-only { display: none; }
+#modal-mask.is-trade-view #trade-view-actions { display: flex; }
+#modal-mask.is-trade-view .trade-read-text { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
 .modal .trade-panels { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 4px; }
 .modal .trade-panels.single { grid-template-columns: 1fr; }
 .modal .panel { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin: 0; min-width: 0; }
@@ -210,24 +229,75 @@ td.neg { color: var(--down-text); font-weight: 600; }
 .type-toggle .type-opt input { width: auto; margin: 0; }
 
 /* 批次腿编辑器 */
+#legs-list { max-height: clamp(160px, 100dvh - 480px, 52dvh); overflow-y: auto; scrollbar-gutter: stable; }
+#legs-list:empty { display: none; }
 .legs-editor { margin-top: 12px; }
 .legs-editor .legs-toolbar { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
-.leg-row { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; background: var(--bg-panel); }
-.leg-row .leg-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
-.leg-row .leg-head .leg-no { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
-.leg-row .leg-head .leg-del { padding: 2px 8px; font-size: 12px; color: var(--up-text); border: none; background: transparent; cursor: pointer; }
-.leg-row .leg-head .leg-del:hover { text-decoration: underline; }
-.leg-row .leg-fields { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+.legs-toolbar .hint { color: var(--text-secondary); font-size: 12px; align-self: center; }
+.leg-row { border-bottom: 1px solid var(--border); font-size: 13px; }
+.leg-row:first-child { border-top: 1px solid var(--border); }
+.leg-row[open] { background: var(--bg-panel); }
+.leg-head {
+  display: grid; align-items: baseline; gap: 4px 10px; padding: 9px 6px;
+  grid-template-columns: 8px 4.2em 2.2em minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, .8fr);
+  grid-template-areas: "arrow number side date price quantity";
+  cursor: pointer; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.leg-head:hover { background: var(--btn-hover); }
+.leg-head:focus-visible { outline: 2px solid var(--btn-active); outline-offset: -2px; }
+.leg-head::-webkit-details-marker { display: none; }
+.leg-head::before { content: '▸'; grid-area: arrow; color: var(--text-secondary); }
+.leg-row[open] > .leg-head::before { content: '▾'; }
+.leg-head .leg-no { grid-area: number; font-weight: 600; }
+.leg-head .leg-side { grid-area: side; font-weight: 600; }
+.leg-head .buy { color: var(--up-text); }
+.leg-head .sell { color: var(--down-text); }
+.leg-head time { grid-area: date; color: var(--text-secondary); }
+.leg-head .leg-price { grid-area: price; }
+.leg-head .leg-qty { grid-area: quantity; text-align: right; }
+.leg-row .leg-del { display: block; margin: 4px 6px 8px auto; padding: 4px 8px; font-size: 12px; color: var(--up-text); }
+.leg-row .leg-fields { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; padding: 6px; }
 .leg-row .leg-fields > div { min-width: 0; }
 .leg-row .leg-fields .col-2 { grid-column: span 2; }
 .leg-row .leg-fields .col-3 { grid-column: span 3; }
 .leg-row .leg-fields label { display: block; font-size: 11px; color: var(--text-secondary); margin-bottom: 3px; }
 .leg-row .leg-fields input, .leg-row .leg-fields select { width: 100%; padding: 5px 8px; }
 .leg-reason-picker { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 8em); gap: 6px; }
+.trade-time-field { min-width: 0; }
+.trade-time-controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.trade-time-controls input { flex: 1 1 8em; min-width: 0; }
+.minute-lookup { font-size: 12px; padding: 4px 7px; }
+.trade-time-field small { display: block; color: var(--up-text); }
+.minute-picker { margin: 8px 0; padding: 10px; border: 1px solid var(--border); border-radius: 6px; }
+.minute-picker header { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.minute-picker input { margin: 6px 0; }
+.minute-picker .minute-status { color: var(--text-secondary); font-size: 12px; }
+.minute-options { max-height: 150px; overflow: auto; }
+.minute-options button { width: 100%; text-align: left; margin-top: 3px; font-variant-numeric: tabular-nums; }
 .leg-side-btns { display: inline-flex; border: 1px solid var(--input-border); border-radius: 4px; overflow: hidden; }
 .leg-side-btns button { border: none; border-radius: 0; padding: 5px 12px; }
 .leg-side-btns button.active.buy { background: var(--up-text); color: #fff; }
 .leg-side-btns button.active.sell { background: var(--down-text); color: #fff; }
+
+#batch-summary, #batch-review-btn, #batch-review-actions { display: none; }
+#modal-mask.is-batch #trade-save, #modal-mask.is-review #trade-scroll,
+#modal-mask.is-review #trade-edit-actions { display: none; }
+#modal-mask.is-batch #batch-review-btn { display: inline-block; }
+#modal-mask.is-batch #batch-summary { display: flex; gap: 12px; align-items: baseline; font-size: 13px; }
+#modal-mask.is-converting-batch #batch-summary { display: none; }
+#legs-count { color: var(--text-secondary); }
+#legs-net-qty { font-weight: 600; }
+#modal-mask.is-batch .actions { margin-top: 8px; }
+@media (min-width: 641px) {
+  #modal-mask.is-batch:not(.is-review) #trade-footer {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 0 12px;
+  }
+  #modal-mask.is-batch:not(.is-review) .actions { margin: 0 0 0 auto; }
+  #modal-err { order: -1; flex-basis: 100%; }
+}
+#modal-mask.is-review #batch-review-actions { display: flex; justify-content: space-between; }
+.batch-change { padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.batch-change p { white-space: pre-wrap; }
 
 /* 批次标签 */
 .badge.batch { background: rgba(var(--btn-active-rgb), 0.12); color: var(--btn-active); margin-left: 4px; }
@@ -264,16 +334,20 @@ td.neg { color: var(--down-text); font-weight: 600; }
   .filter-bar .date-range { flex: 1 1 100%; }
   .filter-bar .date-range input { flex: 1; min-width: 0; }
 
-  .modal { padding: 16px; }
-  .modal .grid { grid-template-columns: 1fr; }
   .modal .trade-panels { grid-template-columns: 1fr; }
+  #legs-list { max-height: 42dvh; }
+  .leg-head {
+    grid-template-columns: 8px 4em 2.2em minmax(0, 1fr) minmax(0, 1fr); gap: 3px 6px;
+    grid-template-areas: "arrow number side price quantity" ". date date date date";
+  }
   .leg-row .leg-fields { grid-template-columns: 1fr 1fr; }
   .leg-row .leg-fields .col-2 { grid-column: span 2; }
   .leg-row .leg-fields .col-3 { grid-column: span 2; }
+  .leg-row .leg-fields .leg-number { grid-column: span 1; }
 
   /* 表格 → 卡片 */
   .table-wrap { border: none; background: transparent; overflow: visible; }
-  .table-wrap table { min-width: 0; }
+  .table-wrap table { display: block; min-width: 0; }
   .table-wrap thead { display: none; }
   .table-wrap tbody { display: block; }
   .table-wrap tr { display: block; margin-bottom: 10px; padding: 4px 0; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-card); box-shadow: var(--shadow); }
@@ -281,8 +355,11 @@ td.neg { color: var(--down-text); font-weight: 600; }
   .table-wrap td { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 7px 12px; white-space: normal; border-bottom: 1px solid var(--border); text-align: right; }
   .table-wrap td::before { content: attr(data-label); color: var(--text-secondary); font-size: 12px; font-weight: 600; flex-shrink: 0; }
   .table-wrap td.sym { flex-direction: column; align-items: flex-start; text-align: left; }
+  .table-wrap td.sym > *, .trade-name { max-width: 100%; }
   .table-wrap td.sym::before, .table-wrap td.row-actions::before { content: none; }
   .table-wrap td.row-actions { justify-content: flex-end; border-bottom: none; }
+  .table-wrap td.reason-cell { max-width: none; }
+  .reason-preview { max-width: 100%; }
   .table-wrap td.empty { display: block; text-align: center; }
   /* 风控价三行: 移动端改回块级(避免 flex 把每个 span 拆成独立行), 每行 标签+价格+涨幅, 去掉冗余列标签 */
   .table-wrap td.risk-mini { display: block; text-align: left; }
@@ -301,6 +378,10 @@ td.neg { color: var(--down-text); font-weight: 600; }
 })();
 </script>
 <script src="/js/api.js"></script>
+<script src="/js/dialog.js"></script>
+<script src="/js/batch-trade-review.js"></script>
+<script src="/js/trade-bars.js"></script>
+<script src="/js/trade-time-input.js"></script>
 <script src="/js/live-market.js"></script>
 <script src="/js/market-clock.js"></script>
 <script src="/vendor/vue-3.5.13.global.prod.js"></script>
@@ -419,7 +500,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
         <tr>
           <th>代码 / 名称</th><th>状态</th><th>模型</th><th>买入价</th><th>退出价</th><th>现价</th><th>数量</th>
           <th>止盈/保本/止损</th>
-          <th>买入日</th><th>卖出日</th><th>买入理由</th><th>卖出理由</th><th>盈亏</th><th>操作</th>
+          <th>买入日</th><th>卖出日</th><th>买入理由</th><th>卖出理由</th><th class="row-pnl">盈亏</th><th class="row-actions">操作</th>
         </tr>
       </thead>
       <tbody id="trade-tbody"></tbody>
@@ -434,13 +515,17 @@ td.neg { color: var(--down-text); font-weight: 600; }
 </div>
 
 <!-- ═══════════════ 录入/编辑弹窗 ═══════════════ -->
-<div class="modal-mask" id="modal-mask">
+<dialog class="modal-mask" id="modal-mask">
   <div class="modal">
-    <h2 id="modal-title">新增交易记录</h2>
+    <h2 id="modal-title" tabindex="-1">新增交易记录</h2>
+    <!-- fieldset 只控制只读状态，独立容器负责滚动，避免浏览器聚焦末尾字段时带走标题和操作区。 -->
+    <div class="modal-body" id="trade-scroll">
+    <fieldset id="trade-editor-body" aria-labelledby="modal-title">
     <div class="grid">
       <div class="full autocomplete">
         <label>股票代码 / 名称 <span style="color:var(--up-text)">*</span></label>
-        <input type="text" id="t-symbol-input" placeholder="输入代码或名称搜索..." autocomplete="off">
+        <input type="text" class="trade-edit-only" id="t-symbol-input" placeholder="输入代码或名称搜索..." autocomplete="off">
+        <span class="trade-read-text"><span data-trade-value="name"></span> (<span data-trade-value="symbol"></span>)</span>
         <div class="dropdown" id="t-symbol-dropdown"></div>
       </div>
       <div class="full">
@@ -479,13 +564,22 @@ td.neg { color: var(--down-text); font-weight: 600; }
             <label>买入日期 <span style="color:var(--up-text)">*</span></label>
             <input type="date" id="t-entry-date">
           </div>
+          <div class="full trade-time-field">
+            <label for="t-entry-time">买入时间（可选）</label>
+            <div class="trade-time-controls">
+              <input type="text" inputmode="numeric" autocomplete="off" data-trade-time id="t-entry-time" placeholder="如 0935 或 093512">
+              <button type="button" class="minute-lookup trade-edit-only">按成交价找分钟</button>
+            </div>
+          </div>
           <div class="full">
             <label>买入理由 <span style="color:var(--up-text)">*</span></label>
-            <select id="t-entry-reason"></select>
+            <select id="t-entry-reason" class="trade-edit-only"></select>
+            <span class="trade-read-text" data-trade-value="entry_reason"></span>
           </div>
           <div class="full">
             <label>买入理由补充</label>
-            <textarea id="t-entry-note" placeholder="可选，自由文本补充"></textarea>
+            <textarea id="t-entry-note" class="trade-edit-only" placeholder="可选，自由文本补充"></textarea>
+            <span class="trade-read-text" data-trade-value="entry_note"></span>
           </div>
         </div>
       </fieldset>
@@ -500,23 +594,31 @@ td.neg { color: var(--down-text); font-weight: 600; }
             <label>卖出日期 <span style="color:var(--up-text)">*</span></label>
             <input type="date" id="t-exit-date">
           </div>
+          <div class="full trade-time-field">
+            <label for="t-exit-time">卖出时间（可选）</label>
+            <div class="trade-time-controls">
+              <input type="text" inputmode="numeric" autocomplete="off" data-trade-time id="t-exit-time" placeholder="如 0935 或 093512">
+              <button type="button" class="minute-lookup trade-edit-only">按成交价找分钟</button>
+            </div>
+          </div>
           <div class="full">
             <label>卖出理由 <span style="color:var(--up-text)" id="exit-reason-star">*</span></label>
-            <select id="t-exit-reason"></select>
+            <select id="t-exit-reason" class="trade-edit-only"></select>
+            <span class="trade-read-text" data-trade-value="exit_reason"></span>
           </div>
           <div class="full">
             <label>卖出理由补充</label>
-            <textarea id="t-exit-note" placeholder="可选，自由文本补充"></textarea>
+            <textarea id="t-exit-note" class="trade-edit-only" placeholder="可选，自由文本补充"></textarea>
+            <span class="trade-read-text" data-trade-value="exit_note"></span>
           </div>
         </div>
       </fieldset>
     </div>
     <div class="legs-editor" id="legs-editor" style="display:none">
-      <div class="legs-toolbar">
+      <div class="legs-toolbar trade-edit-only">
         <button class="primary" onclick="addLeg('buy')">＋ 买入</button>
         <button onclick="addLeg('sell')">＋ 卖出</button>
-        <span style="color:var(--text-secondary);font-size:12px;align-self:center">按时间顺序录入每笔买卖，系统自动加权平均并计算盈亏</span>
-        <span id="legs-net-qty" style="margin-left:auto;font-weight:600;font-size:13px;align-self:center">当前剩余 0 股</span>
+        <span class="hint">按时间顺序录入每笔买卖，系统自动加权平均并计算盈亏</span>
       </div>
       <div id="legs-list"></div>
     </div>
@@ -555,8 +657,9 @@ td.neg { color: var(--down-text); font-weight: 600; }
       <legend>国债逆回购（出借资金，到期自动结算收益）</legend>
       <div class="grid">
         <div class="full">
-          <label>代码 <span style="color:var(--up-text)">*</span></label>
-          <select id="t-repo-code" onchange="onRepoTermsChange()"></select>
+          <label for="t-repo-code">代码 / 名称 <span class="trade-edit-only" style="color:var(--up-text)">*</span></label>
+          <select id="t-repo-code" class="trade-edit-only" onchange="onRepoTermsChange()"></select>
+          <span class="trade-read-text"><span data-trade-value="name"></span> (<span data-trade-value="symbol"></span>)</span>
         </div>
         <div>
           <label>成交利率 (%) <span style="color:var(--up-text)">*</span></label>
@@ -576,43 +679,64 @@ td.neg { color: var(--down-text); font-weight: 600; }
         </div>
         <div class="full">
           <label>理由 (可选)</label>
-          <input type="text" id="t-repo-reason" placeholder="如 闲钱短期理财">
+          <input type="text" id="t-repo-reason" class="trade-edit-only" placeholder="如 闲钱短期理财">
+          <span class="trade-read-text" data-trade-value="entry_reason"></span>
         </div>
+        <div class="full trade-read-text"><label>备注</label><span data-trade-value="entry_note"></span></div>
         <div class="full repo-preview" id="repo-preview" style="font-size:13px;line-height:1.7">选择代码、填利率与本金后自动预览</div>
       </div>
     </fieldset>
-    <div class="err" id="modal-err"></div>
-    <div class="actions">
-      <button onclick="closeModal()">取消</button>
-      <button class="primary" onclick="saveTrade()">保存</button>
+    </fieldset>
+    </div>
+    <div class="modal-body" id="batch-review" hidden><div id="batch-changes"></div></div>
+    <div class="modal-footer" id="trade-footer">
+      <div id="batch-summary"><span id="legs-count">共 0 笔</span><span id="legs-net-qty">当前剩余 0 股</span></div>
+      <div class="err" id="modal-err" role="alert"></div>
+      <div class="actions" id="trade-view-actions">
+        <button type="button" onclick="closeModal()">关闭</button>
+        <button type="button" id="trade-unlock" class="primary" onclick="unlockTradeEditing()">切换编辑</button>
+      </div>
+      <div class="actions" id="trade-edit-actions">
+        <button type="button" onclick="closeModal()">取消</button>
+        <button type="button" id="trade-save" class="primary" onclick="saveTrade()">保存</button>
+        <button type="button" id="batch-review-btn" class="primary" onclick="saveTrade()" disabled>核对更改</button>
+      </div>
+      <div class="actions" id="batch-review-actions">
+        <button type="button" id="batch-confirm" class="primary" onclick="confirmBatchSave()">确认保存</button>
+        <button type="button" id="batch-back" onclick="backToBatchEdit()">返回编辑</button>
+      </div>
     </div>
   </div>
-</div>
+</dialog>
 
 <!-- ═══════════════ 费率设置弹窗 ═══════════════ -->
-<div class="modal-mask" id="fee-modal-mask">
+<dialog class="modal-mask" id="fee-modal-mask">
   <div class="modal" style="max-width:640px">
-    <h2>⚙ 交易费率设置</h2>
-    <div class="grid">
-      <div><label>沪深股票 佣金率 (%)</label><input type="number" id="fee-comm-stock" min="0" step="0.0001"></div>
-      <div><label>ETF 佣金率 (%)</label><input type="number" id="fee-comm-etf" min="0" step="0.0001"></div>
-      <div><label>港股通 佣金率 (%)</label><input type="number" id="fee-comm-hk" min="0" step="0.0001"></div>
-      <div><label>A股/ETF 每笔最低佣金 (元)</label><input type="number" id="fee-min-comm" min="0" step="0.01"></div>
-      <div><label>印花税 (%) 仅卖出</label><input type="number" id="fee-stamp" min="0" step="0.0001"></div>
-      <div><label>过户费 (%) 双向</label><input type="number" id="fee-transfer" min="0" step="0.0001"></div>
+    <h2>交易费率设置</h2>
+    <div class="modal-body">
+      <div class="grid">
+        <div><label>沪深股票 佣金率 (%)</label><input type="number" id="fee-comm-stock" min="0" step="0.0001"></div>
+        <div><label>ETF 佣金率 (%)</label><input type="number" id="fee-comm-etf" min="0" step="0.0001"></div>
+        <div><label>港股通 佣金率 (%)</label><input type="number" id="fee-comm-hk" min="0" step="0.0001"></div>
+        <div><label>A股/ETF 每笔最低佣金 (元)</label><input type="number" id="fee-min-comm" min="0" step="0.01"></div>
+        <div><label>印花税 (%) 仅卖出</label><input type="number" id="fee-stamp" min="0" step="0.0001"></div>
+        <div><label>过户费 (%) 双向</label><input type="number" id="fee-transfer" min="0" step="0.0001"></div>
+      </div>
+      <div style="margin-top:14px">
+        <label style="font-size:13px;font-weight:600">国债逆回购 佣金率 (十万分之)</label>
+        <div class="grid" style="grid-template-columns:repeat(3,1fr);margin-top:4px" id="fee-repo-grid"></div>
+      </div>
     </div>
-    <div style="margin-top:14px">
-      <label style="font-size:13px;font-weight:600">国债逆回购 佣金率 (十万分之)</label>
-      <div class="grid" style="grid-template-columns:repeat(3,1fr);margin-top:4px" id="fee-repo-grid"></div>
-    </div>
-    <div class="err" id="fee-err"></div>
-    <div class="actions">
-      <button onclick="resetFees()">恢复默认</button>
-      <button onclick="closeFeesModal()">取消</button>
-      <button class="primary" onclick="saveFees()">保存</button>
+    <div class="modal-footer">
+      <div class="err" id="fee-err" role="alert"></div>
+      <div class="actions">
+        <button onclick="resetFees()">恢复默认</button>
+        <button onclick="closeFeesModal()">取消</button>
+        <button class="primary" onclick="saveFees()">保存</button>
+      </div>
     </div>
   </div>
-</div>
+</dialog>
 
 <div id="pnl-tip"></div>
 
@@ -638,6 +762,10 @@ const state = {
   repoDaysAutoFill: true,
   selectedSymbol: null,   // {symbol, name}
   legs: [],               // 批次腿编辑器草稿
+  batchBaseline: null,
+  batchReviewedBody: null,
+  batchSaving: false,
+  nextReviewKey: 0,
   quotes: {},             // {symbol: quote|null} 持仓股票现价 (null=超时/失败, 显示 —)
   deductFees: true,       // 统计是否扣除佣金 (localStorage: trades-deduct-fees)
   fees: null,             // 当前用户费率配置 (来自 /api/fees)
@@ -868,12 +996,11 @@ async function loadFees() {
 function openFeesModal() {
   renderFeesForm(state.fees || DEFAULT_FEES_UI);
   document.getElementById('fee-err').textContent = '';
-  document.getElementById('fee-modal-mask').classList.add('show');
-  focusFirstInput('fee-modal-mask');
+  VisualDialog.open('fee-modal-mask', closeFeesModal);
 }
 
 function closeFeesModal() {
-  document.getElementById('fee-modal-mask').classList.remove('show');
+  VisualDialog.close('fee-modal-mask');
 }
 
 function readFeesForm() {
@@ -890,7 +1017,7 @@ function readFeesForm() {
   };
 }
 
-async function saveFees() {
+function saveFees() {
   document.getElementById('fee-err').textContent = '';
   const body = readFeesForm();
   for (const k in body) {
@@ -902,44 +1029,30 @@ async function saveFees() {
       document.getElementById('fee-err').textContent = '费率必须 ≥ 0'; return;
     }
   }
+  return persistFees(body);
+}
+
+function resetFees() {
+  renderFeesForm(DEFAULT_FEES_UI);
+  return persistFees(DEFAULT_FEES_UI);
+}
+
+async function persistFees(body) {
+  if (!VisualDialog.beginSave('fee-modal-mask')) return;
   try {
     const data = await api('/api/fees', { method: 'PUT', body: JSON.stringify(body) });
     state.fees = data.fees;
-    closeFeesModal();
-    if (state.deductFees) await loadStats();   // 已勾选扣佣则刷新统计, 新费率立即生效
   } catch (e) {
+    VisualDialog.endSave('fee-modal-mask');
     document.getElementById('fee-err').textContent = e.message;
+    return;
+  }
+  closeFeesModal();
+  if (state.deductFees) {
+    try { await loadStats(); }
+    catch (e) { await VisualDialog.error('费率已保存，刷新统计失败', e.message); }
   }
 }
-
-async function resetFees() {
-  renderFeesForm(DEFAULT_FEES_UI);
-  try {
-    const data = await api('/api/fees', { method: 'PUT', body: JSON.stringify(DEFAULT_FEES_UI) });
-    state.fees = data.fees;
-    closeFeesModal();
-    if (state.deductFees) await loadStats();
-  } catch (e) {
-    document.getElementById('fee-err').textContent = e.message;
-  }
-}
-
-document.getElementById('fee-modal-mask').addEventListener('click', function (e) {
-  if (e.target === this) closeFeesModal();
-});
-
-// ── 键盘可达性: Esc 关闭已打开的模态框; 打开模态自动聚焦首输入框 ──
-function focusFirstInput(maskId) {
-  setTimeout(() => {
-    const m = document.getElementById(maskId);
-    const f = m && m.querySelector('input:not([type=hidden]):not([disabled]), select, textarea');
-    if (f) f.focus();
-  }, 50);
-}
-document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape') return;
-  document.querySelectorAll('.modal-mask.show').forEach(m => m.classList.remove('show'));
-});
 
 // ═══════════════ 理由与统计 ═══════════════
 function reasonOptions(reasons, placeholder = '选预设') {
@@ -950,14 +1063,23 @@ function reasonOptions(reasons, placeholder = '选预设') {
 async function loadReasons() {
   const data = await api('/api/trade-reasons');
   state.reasons = data;
-  const entry = document.getElementById('t-entry-reason');
-  const exit = document.getElementById('t-exit-reason');
-  entry.innerHTML = reasonOptions(data.entry, '请选择...');
-  exit.innerHTML = reasonOptions(data.exit, '请选择...');
+  for (const side of ['entry', 'exit']) {
+    const current = document.getElementById('t-' + side + '-reason').value;
+    selectSavedReason(side, current);
+  }
   // 请求期间可能已开始录入批次，只更新下拉选项，保留输入框和焦点。
   document.querySelectorAll('#legs-list select[data-reasons]').forEach(picker => {
     picker.innerHTML = reasonOptions(data[picker.dataset.reasons]);
   });
+}
+
+function selectSavedReason(side, value) {
+  const select = document.getElementById('t-' + side + '-reason');
+  const choices = state.reasons[side];
+  // 历史记录可能用了已移除的理由，解锁后仍须能原样保存。
+  const options = value && !choices.includes(value) ? [...choices, value] : choices;
+  select.innerHTML = reasonOptions(options, '请选择...');
+  select.value = value || '';
 }
 
 async function loadModels() {
@@ -1010,10 +1132,11 @@ function renderModelSelect(selectedId) {
   sel.value = (selectedId === null || selectedId === undefined) ? '' : String(selectedId);
 }
 
-function modelLabel(modelId) {
+function modelLabel(modelId, { nameOnly = false } = {}) {
   if (modelId === null || modelId === undefined) return '无';
   const m = state.models.find(x => x.id === modelId);
   if (!m) return '无';
+  if (nameOnly) return m.name;
   const name = m.active ? m.name : `${m.name}（已删除）`;
   return m.hold_days ? `${name}（${m.hold_days}日）` : name;
 }
@@ -1951,18 +2074,30 @@ function setListRange(mode) {
 
 function resetAndLoad() { state.page = 1; loadTrades(); }
 
-/** 批次腿理由: 按笔数序 (legs 数组第1…第N) 合并同侧非空 reason(+note), 跳过空白。 */
+/** 列表按笔序预览前两条有内容的理由，完整内容在交易明细中查看。 */
 function formatBatchSideReasons(legs, side) {
   if (!Array.isArray(legs) || !legs.length) return '';
   const parts = [];
+  let count = 0;
   for (const leg of legs) {
     if (leg.side !== side) continue;
     const reason = (leg.reason == null ? '' : String(leg.reason)).trim();
     const note = (leg.note == null ? '' : String(leg.note)).trim();
     const text = [reason, note].filter(Boolean).join('；');
-    if (text) parts.push(text);
+    if (!text) continue;
+    count++;
+    if (parts.length < 2) parts.push('<span class="reason-line">' + escHtml(text) + '</span>');
   }
-  return parts.map(escHtml).join('<br>');
+  if (!count) return '';
+  if (count > 2) {
+    parts[1] = '<span class="reason-with-count">' + parts[1]
+      + '<span class="reason-count">另有 ' + (count - 2) + ' 笔</span></span>';
+  }
+  return '<span class="reason-preview">' + parts.join('') + '</span>';
+}
+
+function reasonPreviewHtml(text) {
+  return '<span class="reason-preview reason-clamp">' + escHtml(text || '—') + '</span>';
 }
 
 async function loadTrades() {
@@ -2080,26 +2215,26 @@ function renderTable() {
       } else {
         const entryReason = [t.entry_reason, t.entry_note].filter(Boolean).join('；');
         const exitReason = [t.exit_reason, t.exit_note].filter(Boolean).join('；');
-        entryReasonHtml = escHtml(entryReason || '—');
-        exitReasonHtml = escHtml(exitReason || '—');
+        entryReasonHtml = reasonPreviewHtml(entryReason);
+        exitReasonHtml = reasonPreviewHtml(exitReason);
       }
       const risk = formatRiskPrices(t, curPrice);
       return `<tr>
-        <td class="sym" data-label="代码"><a class="sym-link" href="/?symbol=${encodeURIComponent(t.symbol)}" title="查看K线">${escHtml(t.name)}<br><span class="code">${escHtml(t.symbol)}</span></a></td>
+        <td class="sym" data-label="代码"><a class="sym-link" href="/?symbol=${encodeURIComponent(t.symbol)}" title="${escHtml(t.name)} · 查看K线"><span class="trade-name">${escHtml(t.name)}</span><span class="code">${escHtml(t.symbol)}</span></a></td>
         <td data-label="状态">${badge}</td>
-        <td data-label="模型">${escHtml(modelLabel(t.model_id))}</td>
+        <td data-label="模型">${escHtml(modelLabel(t.model_id, { nameOnly: true }))}</td>
         <td data-label="${isBatch ? '成本价' : '买入价'}">${fmtPrice(isBatch && t.status === 'closed' ? t.cost_price : t.entry_price)}</td>
         <td class="${exitCls}" data-label="退出价">${fmtPrice(t.exit_price)}</td>
         <td class="${curCls}" data-label="现价">${fmtPrice(curPrice)}</td>
         <td data-label="${isBatch ? (t.status === 'closed' ? '总股数' : '净持仓') : '数量'}">${isBatch ? (t.status === 'closed' ? (t.total_buy_qty != null ? t.total_buy_qty : t.quantity) : t.quantity) : t.quantity}</td>
         <td class="risk-mini${risk.warn ? ' warn' : ''}" data-label="止盈/保本/止损">${risk.html}</td>
-        <td data-label="${isBatch ? '首买日' : '买入日'}">${escHtml(t.entry_date)}</td>
-        <td data-label="${isBatch ? '末卖日' : '卖出日'}">${t.exit_date ? escHtml(t.exit_date) : '—'}</td>
+        <td data-label="${isBatch ? '首买日' : '买入日'}">${tradeDateHtml(t.entry_date, t.entry_time)}</td>
+        <td data-label="${isBatch ? '末卖日' : '卖出日'}">${tradeDateHtml(t.exit_date, t.exit_time)}</td>
         <td class="reason-cell" data-label="买入理由">${entryReasonHtml}</td>
         <td class="reason-cell" data-label="卖出理由">${exitReasonHtml}</td>
-        <td class="${pnlCls}" data-label="盈亏"><span class="pnl-cell" data-tip-id="${t.id}">${pnlHtml}</span></td>
+        <td class="row-pnl ${pnlCls}" data-label="盈亏"><span class="pnl-cell" data-tip-id="${t.id}">${pnlHtml}</span></td>
         <td class="row-actions">
-          <button onclick="openModal(${t.id})">编辑</button>
+          <button onclick="openModal(${t.id})">${isFinishedTrade(t) ? '查看' : '编辑'}</button>
           <button class="danger" onclick="removeTrade(${t.id})">删除</button>
         </td>
       </tr>`;
@@ -2121,11 +2256,14 @@ function changePage(delta) {
   loadTrades();
 }
 
+function tradeDateHtml(date, time) {
+  const clock = time ? '<span class="trade-clock"> ' + escHtml(time) + '</span>' : '';
+  return '<span>' + escHtml(date || '—') + clock + '</span>';
+}
+
 // 逆回购列表行: 成交利率 / 期限 / 计息天数 / 本金 / 到期日 / 净收益
 function repoRowHtml(t) {
-  const now = new Date();
-  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  const matured = t.exit_date && t.exit_date <= todayStr;
+  const matured = isFinishedTrade(t);
   const net = (t.pnl != null) ? t.pnl : ((t.interest != null) ? t.interest - (t.fees || 0) : null);
   const pnlCls = net == null ? '' : pnlClass(net);
   const statusBadge = '<span class="status-badges">'
@@ -2139,7 +2277,7 @@ function repoRowHtml(t) {
     ? `利息 +${t.interest.toFixed(2)} / 佣金 ${fmtMoney(t.fees)}` : '—';
   const reason = [t.entry_reason, t.entry_note].filter(Boolean).join('；');
   return `<tr>
-    <td class="sym" data-label="代码"><span title="国债逆回购">${escHtml(t.name)}<br><span class="code">${escHtml(t.symbol)}</span></span></td>
+    <td class="sym" data-label="代码"><span title="${escHtml(t.name)} · 国债逆回购"><span class="trade-name">${escHtml(t.name)}</span><span class="code">${escHtml(t.symbol)}</span></span></td>
     <td data-label="状态">${statusBadge}</td>
     <td data-label="模型">—</td>
     <td data-label="成交利率">${t.entry_price}%</td>
@@ -2149,11 +2287,11 @@ function repoRowHtml(t) {
     <td class="risk-mini" data-label="到期日">到期 ${escHtml(t.exit_date || '—')}</td>
     <td data-label="买入日">${escHtml(t.entry_date)}</td>
     <td data-label="到期日">${escHtml(t.exit_date || '—')}</td>
-    <td class="reason-cell" data-label="买入理由">${escHtml(reason || '—')}</td>
+    <td class="reason-cell" data-label="买入理由">${reasonPreviewHtml(reason)}</td>
     <td class="reason-cell" data-label="利息/佣金">${interestStr}</td>
-    <td class="${pnlCls}" data-label="净收益">${pnlHtml}</td>
+    <td class="row-pnl ${pnlCls}" data-label="净收益"><span>${pnlHtml}</span></td>
     <td class="row-actions">
-      <button onclick="openModal(${t.id})">编辑</button>
+      <button onclick="openModal(${t.id})">${matured ? '查看' : '编辑'}</button>
       <button class="danger" onclick="removeTrade(${t.id})">删除</button>
     </td>
   </tr>`;
@@ -2161,12 +2299,15 @@ function repoRowHtml(t) {
 
 async function removeTrade(id) {
   const t = state.trades.find(x => x.id === id);
-  const name = t ? `${t.name} ${t.symbol}` : '该记录';
-  if (!confirm(`确认删除 ${name} 的交易记录？此操作不可撤销。`)) return;
+  if (!t || !await VisualDialog.ask({
+    title: '删除交易记录', message: `确定删除「${t.name} ${t.symbol}」的交易记录吗？删除后无法恢复。`,
+    action: '确认删除', tone: 'danger',
+  })) return;
+  if (!state.trades.includes(t)) return;
   try {
     await api('/api/trades/' + id, { method: 'DELETE' });
   } catch (e) {
-    alert(e.message);
+    await VisualDialog.error('删除交易记录失败', e.message);
     return;
   }
   notifyTradeChange();
@@ -2198,14 +2339,48 @@ function rejectFutureLocal(dateStr, label) {
   return null;
 }
 
+function isFinishedTrade(t) {
+  if (t.type === 'reverse_repo') return Boolean(t.exit_date && t.exit_date <= todayISO());
+  return t.status === 'closed';
+}
+
+function setTradeViewMode(readOnly) {
+  document.getElementById('trade-editor-body').disabled = readOnly;
+  document.getElementById('modal-mask').classList.toggle('is-trade-view', readOnly);
+  document.getElementById('modal-title').textContent = readOnly ? '查看交易记录'
+    : (state.editingId ? '编辑交易记录' : '新增交易记录');
+}
+
+async function unlockTradeEditing() {
+  const editor = document.getElementById('trade-editor-body');
+  const baseline = state.batchBaseline;
+  if (!editor.disabled || !await VisualDialog.ask({
+    title: '切换到编辑模式', message: '这条交易记录已结束。切换后可以修改记录，保存后会更新统计。', action: '切换编辑',
+  })) return;
+  if (!editor.disabled || !baseline || baseline !== state.batchBaseline) return;
+  setTradeViewMode(false);
+  document.getElementById('modal-title').focus({ preventScroll: true });
+}
+
 function openModal(id) {
+  if (state.batchSaving) return;
+  tradeTimePicker.reset();
   state.editingId = id || null;
+  state.batchBaseline = null;
+  state.batchReviewedBody = null;
+  state.nextReviewKey = 0;
   state.selectedSymbol = null;
   document.getElementById('modal-err').textContent = '';
-  document.getElementById('modal-title').textContent = id ? '编辑交易记录' : '新增交易记录';
   setTradeDateMaxs();
 
   const t = id ? state.trades.find(x => x.id === id) : null;
+  const readOnly = !!t && isFinishedTrade(t);
+  setTradeViewMode(readOnly);
+  if (readOnly) {
+    document.querySelectorAll('#trade-editor-body [data-trade-value]').forEach(el => {
+      el.textContent = t[el.dataset.tradeValue] || '—';
+    });
+  }
   const isBatch = !!(t && t.type === 'batch');
   const isRepo = !!(t && t.type === 'reverse_repo');
   document.getElementById('t-symbol-input').value = t ? `${t.name} (${t.symbol})` : '';
@@ -2213,10 +2388,12 @@ function openModal(id) {
   document.getElementById('t-quantity').value = t ? t.quantity : '';
   document.getElementById('t-entry-price').value = t ? t.entry_price : '';
   document.getElementById('t-entry-date').value = t ? t.entry_date : '';
+  document.getElementById('t-entry-time').value = t?.entry_time || '';
   document.getElementById('t-exit-price').value = t && t.exit_price !== null ? t.exit_price : '';
   document.getElementById('t-exit-date').value = t ? (t.exit_date || '') : '';
-  document.getElementById('t-entry-reason').value = t ? t.entry_reason : '';
-  document.getElementById('t-exit-reason').value = t ? (t.exit_reason || '') : '';
+  document.getElementById('t-exit-time').value = t?.exit_time || '';
+  selectSavedReason('entry', t?.entry_reason);
+  selectSavedReason('exit', t?.exit_reason);
   document.getElementById('t-entry-note').value = t ? (t.entry_note || '') : '';
   document.getElementById('t-exit-note').value = t ? (t.exit_note || '') : '';
   document.getElementById('t-take-profit').value = t && t.take_profit != null ? t.take_profit : '';
@@ -2245,15 +2422,26 @@ function openModal(id) {
 
   onTypeChange();
   refreshChandelierPreview();
+  // 新记录以空批次为基准；从已有单笔切为批次时，核对页也要列出类型变更。
+  state.batchBaseline = batchReviewSnapshot(t ? (t.type || 'simple') : 'batch');
+  updateBatchReviewButton();
   const mask = document.getElementById('modal-mask');
-  mask.classList.add('show');
-  mask.scrollTop = 0;
-  focusFirstInput('modal-mask');
+  mask.classList.remove('is-review');
+  document.getElementById('batch-review').hidden = true;
+  VisualDialog.open('modal-mask', () => {
+    if (state.batchReviewedBody) backToBatchEdit();
+    else closeModal();
+  }, readOnly || isBatch ? 'title' : 'input');
+  document.getElementById('legs-list').scrollTop = 0;
   hideSymbolDropdown();
 }
 
 function closeModal() {
-  document.getElementById('modal-mask').classList.remove('show');
+  if (state.batchSaving) return;
+  tradeTimePicker.reset();
+  VisualDialog.close('modal-mask');
+  state.batchBaseline = null;
+  state.batchReviewedBody = null;
   state.editingId = null;
 }
 
@@ -2270,6 +2458,10 @@ function onTypeChange() {
   const type = document.querySelector('input[name="t-type"]:checked').value;
   const batch = type === 'batch';
   const repo = type === 'reverse_repo';
+  const converting = !batch && editingSavedBatch();
+  const mask = document.getElementById('modal-mask');
+  mask.classList.toggle('is-batch', batch || converting);
+  mask.classList.toggle('is-converting-batch', converting);
   document.getElementById('t-status-wrap').style.display = (batch || repo) ? 'none' : '';
   document.getElementById('t-quantity-wrap').style.display = (batch || repo) ? 'none' : '';
   document.getElementById('trade-panels').style.display = (batch || repo) ? 'none' : '';
@@ -2287,6 +2479,7 @@ function onTypeChange() {
   } else {
     onStatusChange();
   }
+  if (converting) updateBatchReviewButton();
 }
 
 // ── 国债逆回购 ──
@@ -2388,12 +2581,16 @@ function seedLegsFromSimple() {
   const entryDate = document.getElementById('t-entry-date').value;
   if (!entryPrice && !entryDate) return;   // 新增记录, 无旧内容可带
   const qty = document.getElementById('t-quantity').value;
+  const timeValue = id => {
+    const raw = document.getElementById(id).value;
+    return TradeTimeInput.normalize(raw) ?? raw;
+  };
   const legs = [{
     side: 'buy',
     price: entryPrice,
     quantity: qty,
     date: entryDate,
-    time: '',
+    time: timeValue('t-entry-time'),
     reason: document.getElementById('t-entry-reason').value || '',
     note: document.getElementById('t-entry-note').value.trim(),
   }];
@@ -2406,23 +2603,29 @@ function seedLegsFromSimple() {
         price: exitPrice,
         quantity: qty,
         date: exitDate,
-        time: '',
+        time: timeValue('t-exit-time'),
         reason: document.getElementById('t-exit-reason').value || '',
         note: document.getElementById('t-exit-note').value.trim(),
       });
     }
   }
-  state.legs = legs.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  // 单笔的卖出在买入之后；同一时刻也沿用这个笔序（编辑框最新在前）。
+  state.legs = legs.reverse().sort((a, b) => b.date.localeCompare(a.date));
 }
 
 // ═══════════════ 批次腿编辑器 ═══════════════
 function newLeg(side) {
-  return { side, price: '', quantity: '', date: '', time: '', reason: '', note: '' };
+  return { side, price: '', quantity: '', date: '', time: '', reason: '', note: '', expanded: true };
 }
 
 function setLegField(idx, field, value) {
-  state.legs[idx][field] = value;
-  updateLegsSummary();
+  const leg = state.legs[idx];
+  leg[field] = value;
+  if (['price', 'quantity', 'date', 'time'].includes(field)) {
+    const summary = document.querySelector(`#legs-list [data-leg-index="${idx}"] > summary`);
+    summary.innerHTML = legSummaryHtml(leg, idx);
+  }
+  if (field === 'quantity') updateLegsSummary();
 }
 
 function selectLegReason(idx, picker) {
@@ -2440,6 +2643,7 @@ function updateLegsSummary() {
     const q = parseInt(l.quantity, 10) || 0;
     net += l.side === 'buy' ? q : -q;
   }
+  document.getElementById('legs-count').textContent = '共 ' + state.legs.length + ' 笔';
   el.textContent = '当前剩余 ' + net + ' 股';
   el.style.color = net < 0 ? 'var(--up-text)' : (net === 0 ? 'var(--text-secondary)' : 'inherit');
 }
@@ -2451,6 +2655,11 @@ function addLeg(side) {
   }
   state.legs.unshift(newLeg(side));
   renderLegs();
+  const list = document.getElementById('legs-list');
+  list.scrollTop = 0;
+  const summary = list.querySelector('summary');
+  summary.scrollIntoView({block: 'nearest'});
+  summary.focus({preventScroll: true});
 }
 
 function removeLeg(idx) {
@@ -2470,41 +2679,52 @@ function setLegSide(idx, side) {
   renderLegs();
 }
 
+function legSummaryHtml(leg, idx) {
+  const isBuy = leg.side === 'buy';
+  const when = [leg.date, leg.time].filter(Boolean).join(' ') || '日期待填';
+  return `<span class="leg-no">第 ${state.legs.length - idx} 笔</span>
+    <span class="leg-side ${isBuy ? 'buy' : 'sell'}">${isBuy ? '买入' : '卖出'}</span>
+    <time>${escHtml(when)}</time>
+    <span class="leg-price">价 ${escHtml(leg.price || '—')}</span>
+    <span class="leg-qty">${escHtml(leg.quantity || '—')} 股</span>`;
+}
+
 function legRowHtml(leg, idx) {
   const side = leg.side;
   const reasonKey = side === 'sell' ? 'exit' : 'entry';
-  return `<div class="leg-row" data-leg-index="${idx}">
-    <div class="leg-head">
-      <span class="leg-no">第 ${state.legs.length - idx} 笔</span>
-      <button type="button" class="leg-del" onclick="removeLeg(${idx})">✕ 删除</button>
-    </div>
+  return `<details class="leg-row" data-leg-index="${idx}" ${leg.expanded ? 'open' : ''}
+      ontoggle="if (this.offsetParent) state.legs[${idx}].expanded = this.open">
+    <summary class="leg-head">${legSummaryHtml(leg, idx)}</summary>
     <div class="leg-fields">
-      <div>
+      <div class="col-2">
         <label>方向</label>
         <div class="leg-side-btns">
           <button type="button" class="${side === 'buy' ? 'active buy' : ''}" onclick="setLegSide(${idx},'buy')">买</button>
           <button type="button" class="${side === 'sell' ? 'active sell' : ''}" onclick="setLegSide(${idx},'sell')">卖</button>
         </div>
       </div>
-      <div>
+      <div class="col-2 leg-number">
         <label>价格 <span style="color:var(--up-text)">*</span></label>
         <input type="number" min="0" step="0.001" data-leg-field="price" value="${leg.price}" placeholder="如 10.50" oninput="setLegField(${idx},'price',this.value)">
       </div>
-      <div>
+      <div class="col-2 leg-number">
         <label>数量 <span style="color:var(--up-text)">*</span></label>
         <input type="number" min="1" step="1" data-leg-field="quantity" value="${leg.quantity}" placeholder="如 100" oninput="setLegField(${idx},'quantity',this.value)">
       </div>
-      <div class="col-2">
+      <div class="col-3">
         <label>日期 <span style="color:var(--up-text)">*</span></label>
         <input type="date" data-leg-field="date" value="${leg.date}" max="${todayISO()}" oninput="setLegField(${idx},'date',this.value)">
       </div>
-      <div>
-        <label>时间 (可选)</label>
-        <input type="time" step="1" data-leg-field="time" value="${leg.time || ''}" oninput="setLegField(${idx},'time',this.value)">
+      <div class="trade-time-field col-3">
+        <label for="t-leg-time-${idx}">时间（可选）</label>
+        <div class="trade-time-controls">
+          <input type="text" inputmode="numeric" autocomplete="off" id="t-leg-time-${idx}" data-trade-time data-leg-field="time" value="${escHtml(leg.time || '')}" placeholder="如 0935 或 093512" oninput="setLegField(${idx},'time',this.value)">
+          <button type="button" class="minute-lookup trade-edit-only">按成交价找分钟</button>
+        </div>
       </div>
       <div class="col-3">
         <label for="t-leg-reason-${idx}">理由 (可选)</label>
-        <div class="leg-reason-picker">
+        <div class="leg-reason-picker trade-edit-only">
           <input type="text" id="t-leg-reason-${idx}" data-leg-field="reason" value="${escHtml(leg.reason || '')}"
             placeholder="可手填" oninput="setLegField(${idx},'reason',this.value)">
           <select aria-label="选择预设理由" data-reasons="${reasonKey}"
@@ -2512,18 +2732,25 @@ function legRowHtml(leg, idx) {
             ${reasonOptions(state.reasons[reasonKey])}
           </select>
         </div>
+        <span class="trade-read-text">${escHtml(leg.reason || '—')}</span>
       </div>
       <div class="col-3">
         <label>备注 (可选)</label>
-        <input type="text" data-leg-field="note" value="${escHtml(leg.note || '')}" oninput="setLegField(${idx},'note',this.value)">
+        <input type="text" class="trade-edit-only" data-leg-field="note" value="${escHtml(leg.note || '')}" oninput="setLegField(${idx},'note',this.value)">
+        <span class="trade-read-text">${escHtml(leg.note || '—')}</span>
       </div>
     </div>
-  </div>`;
+    <button type="button" class="leg-del trade-edit-only" onclick="removeLeg(${idx})">删除此笔</button>
+  </details>`;
 }
 
 function renderLegs() {
-  document.getElementById('legs-list').innerHTML = state.legs.map(legRowHtml).join('');
+  const list = document.getElementById('legs-list');
+  const scrollTop = list.scrollTop;
+  list.innerHTML = state.legs.map(legRowHtml).join('');
+  list.scrollTop = scrollTop;
   updateLegsSummary();
+  updateBatchReviewButton();
 }
 
 function collectLegs() {
@@ -2561,7 +2788,10 @@ function onSymbolInput() {
 
 function renderSymbolDropdown(results) {
   const dd = document.getElementById('t-symbol-dropdown');
-  if (!results.length) { hideSymbolDropdown(); return; }
+  if (!results.length || document.getElementById('trade-editor-body').disabled) {
+    hideSymbolDropdown();
+    return;
+  }
   dd.innerHTML = results.map(r =>
     `<div class="item" data-symbol="${escHtml(r.symbol)}" data-name="${escHtml(r.name)}" onclick="selectSymbol(this)">
        ${escHtml(r.name)}<span class="code">${escHtml(r.symbol)}</span>
@@ -2580,9 +2810,111 @@ function selectSymbol(el) {
   document.getElementById('t-symbol-input').value = `${name} (${symbol})`;
   hideSymbolDropdown();
   refreshChandelierPreview();
+  updateBatchReviewButton();
+}
+
+function batchReviewSnapshot(type, legs = state.legs) {
+  const model = document.getElementById('t-model');
+  return {
+    type,
+    symbol: state.selectedSymbol?.symbol || '',
+    name: state.selectedSymbol?.name || '',
+    model_id: model.value,
+    model_label: model.selectedOptions[0]?.textContent || '',
+    ...collectRiskPrices(),
+    legs: legs.map((leg, i) => {
+      // 删除和新增都会改变数组下标；核对时始终用同一笔草稿的标识匹配。
+      const draft = state.legs[i];
+      draft._reviewKey ??= String(++state.nextReviewKey);
+      const time = TradeTimeInput.normalize(leg.time || '') ?? leg.time;
+      return { ...leg, time, _reviewKey: draft._reviewKey };
+    }),
+  };
+}
+
+function editingSavedBatch() {
+  return !!state.editingId && state.batchBaseline?.type === 'batch';
+}
+
+function updateBatchReviewButton() {
+  if (!state.batchBaseline || !document.getElementById('modal-mask').classList.contains('is-batch')) return;
+  const type = document.querySelector('input[name="t-type"]:checked').value;
+  document.getElementById('batch-review-btn').disabled = type === 'batch'
+    && BatchTradeReview.diff(state.batchBaseline, batchReviewSnapshot(type)).length === 0;
+}
+
+function reviewOrSubmitTrade(body) {
+  if (body.type !== 'batch' && !editingSavedBatch()) return submitTrade(body);
+  if (!state.batchBaseline || state.batchReviewedBody) return;
+  // 转换已有批次必须显式传目标类型，否则接口按原批次重新写入明细。
+  body.type ??= 'simple';
+  const changes = body.type === 'batch'
+    ? BatchTradeReview.diff(state.batchBaseline, batchReviewSnapshot('batch', body.legs))
+    : BatchTradeReview.conversion(state.batchBaseline, body, modelLabel(body.model_id));
+  if (!changes.length) {
+    document.getElementById('batch-review-btn').disabled = true;
+    return;
+  }
+  BatchTradeReview.render(changes, document.getElementById('batch-changes'));
+  state.batchReviewedBody = body;
+  document.getElementById('modal-title').textContent = '核对批次更改';
+  document.getElementById('modal-mask').classList.add('is-review');
+  const review = document.getElementById('batch-review');
+  review.hidden = false;
+  review.scrollTop = 0;
+  document.getElementById('batch-back').focus({ preventScroll: true });
+}
+
+function backToBatchEdit() {
+  if (!state.batchReviewedBody || state.batchSaving) return;
+  state.batchReviewedBody = null;
+  document.getElementById('batch-review').hidden = true;
+  document.getElementById('modal-mask').classList.remove('is-review');
+  document.getElementById('modal-title').textContent = state.editingId ? '编辑交易记录' : '新增交易记录';
+  document.getElementById('batch-review-btn').focus({ preventScroll: true });
+}
+
+function confirmBatchSave() {
+  if (state.batchReviewedBody && !state.batchSaving) return submitTrade(state.batchReviewedBody);
+}
+
+function setBatchSaving(saving) {
+  state.batchSaving = saving;
+  document.getElementById('batch-back').disabled = saving;
+  const confirm = document.getElementById('batch-confirm');
+  confirm.disabled = saving;
+  confirm.textContent = saving ? '保存中…' : '确认保存';
+}
+
+async function submitTrade(body) {
+  if (!VisualDialog.beginSave('modal-mask')) return;
+  const reviewed = body === state.batchReviewedBody;
+  if (reviewed) setBatchSaving(true);
+  document.getElementById('modal-err').textContent = '';
+  try {
+    const id = state.editingId;
+    const result = await api(id ? '/api/trades/' + id : '/api/trades', {
+      method: id ? 'PUT' : 'POST', body: JSON.stringify(body),
+    });
+    // 列表与统计异步刷新期间重新打开，也要以刚保存的服务器版本为基准。
+    if (reviewed && id && result?.trade?.id === id) {
+      const index = state.trades.findIndex(t => t.id === id);
+      if (index !== -1) state.trades[index] = result.trade;
+    }
+  } catch (e) {
+    VisualDialog.endSave('modal-mask');
+    document.getElementById('modal-err').textContent = e.message;
+    return;
+  } finally {
+    if (reviewed) setBatchSaving(false);
+  }
+  closeModal();
+  notifyTradeChange();
+  await refreshTradePage(true);
 }
 
 async function saveTrade() {
+  if (document.getElementById('trade-editor-body').disabled) return;
   document.getElementById('modal-err').textContent = '';
   const err = m => { document.getElementById('modal-err').textContent = m; };
   const type = document.querySelector('input[name="t-type"]:checked').value;
@@ -2604,22 +2936,11 @@ async function saveTrade() {
     const futRepo = rejectFutureLocal(body.entry_date, '买入日期');
     if (futRepo) { err(futRepo); return; }
     if (!(body.repo_days > 0)) { err('请填写计息天数'); return; }
-    try {
-      if (state.editingId) {
-        await api('/api/trades/' + state.editingId, { method: 'PUT', body: JSON.stringify(body) });
-      } else {
-        await api('/api/trades', { method: 'POST', body: JSON.stringify(body) });
-      }
-      closeModal();
-      notifyTradeChange();
-      await refreshTradePage(true);
-    } catch (e) {
-      err(e.message);
-    }
-    return;
+    return reviewOrSubmitTrade(body);
   }
 
   if (!state.selectedSymbol) { err('请先搜索并选择股票'); return; }
+  if (!tradeTimePicker.validate(type, document.getElementById('t-status').value)) return;
 
   const modelId = document.getElementById('t-model').value;
   const chandelier = isChandelierTrade();
@@ -2665,6 +2986,7 @@ async function saveTrade() {
       quantity: parseInt(quantity, 10),
       entry_price: parseFloat(entryPrice),
       entry_date: entryDate,
+      entry_time: document.getElementById('t-entry-time').value || null,
       entry_reason: entryReason,
       entry_note: document.getElementById('t-entry-note').value.trim(),
       model_id: modelId ? parseInt(modelId, 10) : null,
@@ -2673,6 +2995,7 @@ async function saveTrade() {
     if (status === 'closed') {
       body.exit_price = parseFloat(document.getElementById('t-exit-price').value);
       body.exit_date = document.getElementById('t-exit-date').value;
+      body.exit_time = document.getElementById('t-exit-time').value || null;
       body.exit_reason = document.getElementById('t-exit-reason').value;
       body.exit_note = document.getElementById('t-exit-note').value.trim();
       if (!Number.isFinite(body.exit_price) || body.exit_price <= 0) {
@@ -2685,21 +3008,13 @@ async function saveTrade() {
     }
   }
 
-  try {
-    if (state.editingId) {
-      await api('/api/trades/' + state.editingId, { method: 'PUT', body: JSON.stringify(body) });
-    } else {
-      await api('/api/trades', { method: 'POST', body: JSON.stringify(body) });
-    }
-    closeModal();
-    notifyTradeChange();
-    await refreshTradePage(true);
-  } catch (e) {
-    document.getElementById('modal-err').textContent = e.message;
-  }
+  return reviewOrSubmitTrade(body);
 }
 
 document.getElementById('t-symbol-input').addEventListener('input', onSymbolInput);
+const tradeTimePicker = TradeTimeInput.attach(document.getElementById('trade-editor-body'), api, () => state.selectedSymbol);
+document.getElementById('trade-editor-body').addEventListener('input', updateBatchReviewButton);
+document.getElementById('trade-editor-body').addEventListener('change', updateBatchReviewButton);
 
 // 初始化主题 (与主页共享 visual-theme)
 VisualTheme.init({ buttonId: 'btn-theme' });
@@ -2730,6 +3045,14 @@ window.addEventListener('resize', () => {
   if (state.modelChart) state.modelChart.resize();
   if (state.holdChart) state.holdChart.resize();
 });
+
+// 按操作列实宽定位盈亏列，适配字体和表格宽度变化。
+const tradeActionsHeader = document.querySelector('.table-wrap th.row-actions');
+const tradeTableWrap = tradeActionsHeader.closest('.table-wrap');
+new ResizeObserver(() => {
+  const width = tradeActionsHeader.getBoundingClientRect().width;
+  tradeTableWrap.style.setProperty('--trade-actions-width', width + 'px');
+}).observe(tradeActionsHeader, { box: 'border-box' });
 
 // 盈亏明细 tooltip (事件委托; 固定定位避免被 .table-wrap 的 overflow 裁切)
 (function () {

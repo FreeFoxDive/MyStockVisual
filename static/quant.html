@@ -49,27 +49,7 @@ td.sym a.sym-link:hover, td.sym a.sym-link:hover .code { text-decoration: underl
 .pagination .info { color: var(--text-secondary); font-size: 13px; }
 
 /* 弹窗 */
-.modal-mask {
-  display: none; position: fixed; inset: 0;
-  background: rgba(0,0,0,0.45); z-index: 100;
-  align-items: flex-start; justify-content: center;
-  padding: 40px 16px; overflow-y: auto;
-}
-.modal-mask.show { display: flex; }
-.modal {
-  background: var(--bg-card); border: 1px solid var(--border);
-  border-radius: 10px; padding: 20px 24px; width: 100%; max-width: 620px;
-  box-shadow: 0 10px 40px rgba(0,0,0,0.25);
-  max-height: calc(100vh - 80px); overflow-y: auto;
-}
-.modal h2 { font-size: 17px; margin-bottom: 16px; }
-.modal .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.modal .full { grid-column: 1 / -1; }
-.modal label { display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
-.modal input, .modal select, .modal textarea { width: 100%; }
-.modal textarea { resize: vertical; min-height: 50px; }
-.modal .actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 18px; }
-.modal .err { color: var(--up-text); font-size: 13px; margin-top: 10px; }
+.modal-mask .modal { max-width: 620px; }
 .modal .hint { font-size: 11px; color: var(--text-secondary); margin-top: 4px; }
 
 /* 搜索补全 (与交易页面同款) */
@@ -93,8 +73,6 @@ td.sym a.sym-link:hover, td.sym a.sym-link:hover .code { text-decoration: underl
   #main-view { padding: 14px 12px; }
   .filter-bar > * { flex: 1 1 auto; }
   .filter-bar #f-iq { width: 100% !important; flex-basis: 100%; }
-  .modal { padding: 16px; }
-  .modal .grid { grid-template-columns: 1fr; }
 }
 </style>
 <script src="/js/theme.js"></script>
@@ -109,6 +87,7 @@ td.sym a.sym-link:hover, td.sym a.sym-link:hover .code { text-decoration: underl
 })();
 </script>
 <script src="/js/api.js"></script>
+<script src="/js/dialog.js"></script>
 </head>
 <body>
 
@@ -180,77 +159,85 @@ td.sym a.sym-link:hover, td.sym a.sym-link:hover .code { text-decoration: underl
 </div>
 
 <!-- ═══════════════ 量化模型弹窗 (仅 admin) ═══════════════ -->
-<div class="modal-mask" id="model-modal-mask">
+<dialog class="modal-mask" id="model-modal-mask">
   <div class="modal">
     <h2 id="model-modal-title">添加模型</h2>
-    <div class="field"><label>模型名称</label><input id="m-name" autocomplete="off" maxlength="64"></div>
-    <div class="field"><label>推荐持仓交易日</label>
-      <input id="m-hold-days" type="number" min="1" max="250" step="1" placeholder="留空则不提醒平仓" style="width:160px">
-      <div class="hint">到期日 10:00 / 14:00 钉钉提醒平仓。A/B/C/D 默认 3/20/10/7。</div>
+    <div class="modal-body">
+      <div class="field"><label>模型名称</label><input id="m-name" autocomplete="off" maxlength="64"></div>
+      <div class="field"><label>推荐持仓交易日</label>
+        <input id="m-hold-days" type="number" min="1" max="250" step="1" placeholder="留空则不提醒平仓" style="width:160px">
+        <div class="hint">到期日 10:00 / 14:00 钉钉提醒平仓。A/B/C/D 默认 3/20/10/7。</div>
+      </div>
+      <div class="field"><label>策略描述</label><textarea id="m-description" placeholder="可选，说明该模型的选股/买卖策略"></textarea></div>
+      <div class="field"><label><input type="checkbox" id="m-chandelier"> 吊灯监控</label>
+        <div class="hint">买入时填 N，按吊灯规则算初始止损和保本价。盘中盯止损，尾盘盯收盘线。</div>
+      </div>
     </div>
-    <div class="field"><label>策略描述</label><textarea id="m-description" placeholder="可选，说明该模型的选股/买卖策略"></textarea></div>
-    <div class="field"><label><input type="checkbox" id="m-chandelier"> 吊灯监控</label>
-      <div class="hint">买入时填 N，按吊灯规则算初始止损和保本价。盘中盯止损，尾盘盯收盘线。</div>
-    </div>
-    <div class="err" id="model-modal-err"></div>
-    <div class="actions">
-      <button onclick="closeModelModal()">取消</button>
-      <button class="primary" onclick="saveModel()">保存</button>
+    <div class="modal-footer">
+      <div class="err" id="model-modal-err" role="alert"></div>
+      <div class="actions">
+        <button onclick="closeModelModal()">取消</button>
+        <button class="primary" onclick="saveModel()">保存</button>
+      </div>
     </div>
   </div>
-</div>
+</dialog>
 
 <!-- ═══════════════ 信号忽视记录弹窗 (仅 admin) ═══════════════ -->
-<div class="modal-mask" id="ignore-modal-mask">
+<dialog class="modal-mask" id="ignore-modal-mask">
   <div class="modal">
     <h2 id="ignore-modal-title">新增信号忽视记录</h2>
-    <div class="grid">
-      <div class="full autocomplete">
-        <label>股票代码 / 名称 <span style="color:var(--up-text)">*</span></label>
-        <input type="text" id="i-symbol-input" placeholder="输入代码或名称搜索..." autocomplete="off">
-        <div class="dropdown" id="i-symbol-dropdown"></div>
+    <div class="modal-body">
+      <div class="grid">
+        <div class="full autocomplete">
+          <label>股票代码 / 名称 <span style="color:var(--up-text)">*</span></label>
+          <input type="text" id="i-symbol-input" placeholder="输入代码或名称搜索..." autocomplete="off">
+          <div class="dropdown" id="i-symbol-dropdown"></div>
+        </div>
+        <div>
+          <label>模型 <span style="color:var(--up-text)">*</span></label>
+          <select id="i-model"></select>
+        </div>
+        <div>
+          <label>信号日期 <span style="color:var(--up-text)">*</span></label>
+          <input type="date" id="i-signal-date">
+        </div>
+        <div class="full">
+          <label>剔除理由 <span style="color:var(--up-text)">*</span></label>
+          <select id="i-reason"></select>
+        </div>
+        <div class="full">
+          <label>剔除理由补充</label>
+          <textarea id="i-reason-note" maxlength="500" placeholder="可选，自由文本补充（如具体量能/位置判断）"></textarea>
+        </div>
+        <div>
+          <label>现价</label>
+          <input type="number" id="i-current-price" min="0" step="0.001" placeholder="选股时价格，可留空">
+        </div>
+        <div>
+          <label>止盈</label>
+          <input type="number" id="i-take-profit" min="0" step="0.001" placeholder="可留空">
+        </div>
+        <div>
+          <label>保本</label>
+          <input type="number" id="i-breakeven" min="0" step="0.001" placeholder="可留空">
+        </div>
+        <div>
+          <label>止损</label>
+          <input type="number" id="i-stop-loss" min="0" step="0.001" placeholder="可留空">
+        </div>
+        <div class="full hint">现价 / 止盈 / 保本 / 止损 可只填其中几项；同时填写时须满足 止盈 &gt; 保本 &gt; 止损。</div>
       </div>
-      <div>
-        <label>模型 <span style="color:var(--up-text)">*</span></label>
-        <select id="i-model"></select>
-      </div>
-      <div>
-        <label>信号日期 <span style="color:var(--up-text)">*</span></label>
-        <input type="date" id="i-signal-date">
-      </div>
-      <div class="full">
-        <label>剔除理由 <span style="color:var(--up-text)">*</span></label>
-        <select id="i-reason"></select>
-      </div>
-      <div class="full">
-        <label>剔除理由补充</label>
-        <textarea id="i-reason-note" maxlength="500" placeholder="可选，自由文本补充（如具体量能/位置判断）"></textarea>
-      </div>
-      <div>
-        <label>现价</label>
-        <input type="number" id="i-current-price" min="0" step="0.001" placeholder="选股时价格，可留空">
-      </div>
-      <div>
-        <label>止盈</label>
-        <input type="number" id="i-take-profit" min="0" step="0.001" placeholder="可留空">
-      </div>
-      <div>
-        <label>保本</label>
-        <input type="number" id="i-breakeven" min="0" step="0.001" placeholder="可留空">
-      </div>
-      <div>
-        <label>止损</label>
-        <input type="number" id="i-stop-loss" min="0" step="0.001" placeholder="可留空">
-      </div>
-      <div class="full hint">现价 / 止盈 / 保本 / 止损 可只填其中几项；同时填写时须满足 止盈 &gt; 保本 &gt; 止损。</div>
     </div>
-    <div class="err" id="ignore-modal-err"></div>
-    <div class="actions">
-      <button onclick="closeIgnoreModal()">取消</button>
-      <button class="primary" onclick="saveIgnore()">保存</button>
+    <div class="modal-footer">
+      <div class="err" id="ignore-modal-err" role="alert"></div>
+      <div class="actions">
+        <button onclick="closeIgnoreModal()">取消</button>
+        <button class="primary" onclick="saveIgnore()">保存</button>
+      </div>
     </div>
   </div>
-</div>
+</dialog>
 
 <script>
 // ═══════════════════════════════════════════════════════════════
@@ -338,12 +325,11 @@ function openModelModal(id) {
   document.getElementById('m-description').value = m ? (m.description || '') : '';
   document.getElementById('m-chandelier').checked = !!(m && m.exit_mode === 'chandelier');
   document.getElementById('model-modal-err').textContent = '';
-  document.getElementById('model-modal-mask').classList.add('show');
-  focusFirstInput('model-modal-mask');
+  VisualDialog.open('model-modal-mask', closeModelModal);
 }
 
 function closeModelModal() {
-  document.getElementById('model-modal-mask').classList.remove('show');
+  VisualDialog.close('model-modal-mask');
   modelModalTargetId = null;
 }
 
@@ -356,28 +342,35 @@ async function saveModel() {
     hold_days: holdRaw === '' ? null : parseInt(holdRaw, 10),
     exit_mode: document.getElementById('m-chandelier').checked ? 'chandelier' : '',
   };
+  if (!VisualDialog.beginSave('model-modal-mask')) return;
   try {
     if (modelModalMode === 'add') {
       await api('/api/models', { method: 'POST', body: JSON.stringify(body) });
     } else {
       await api('/api/models/' + modelModalTargetId, { method: 'PUT', body: JSON.stringify(body) });
     }
-    closeModelModal();
-    await loadModels();
   } catch (e) {
+    VisualDialog.endSave('model-modal-mask');
     document.getElementById('model-modal-err').textContent = e.message;
+    return;
   }
+  closeModelModal();
+  try { await loadModels(); }
+  catch (e) { await VisualDialog.error('刷新模型列表失败', e.message); }
 }
 
 async function deleteModel(id) {
   const m = state.models.find(x => x.id === id);
-  const name = m ? m.name : '该模型';
-  if (!confirm(`确认删除模型「${name}」？将标记为停用，其名下交易记录与统计历史不受影响。`)) return;
+  if (!m || !await VisualDialog.ask({
+    title: '删除模型', message: `模型「${m.name}」将停用，其名下交易记录与统计历史不受影响。`,
+    action: '确认删除', tone: 'danger',
+  })) return;
+  if (!state.models.includes(m)) return;
   try {
     await api('/api/models/' + id, { method: 'DELETE' });
     await loadModels();
   } catch (e) {
-    alert(e.message);
+    await VisualDialog.error('删除模型失败', e.message);
   }
 }
 
@@ -386,7 +379,7 @@ async function restoreModel(id) {
     await api('/api/models/' + id + '/restore', { method: 'POST' });
     await loadModels();
   } catch (e) {
-    alert(e.message);
+    await VisualDialog.error('恢复模型失败', e.message);
   }
 }
 
@@ -544,12 +537,11 @@ function openIgnoreModal(id) {
     document.getElementById(id2).value = (v === null || v === undefined) ? '' : v;
   }
   document.getElementById('ignore-modal-err').textContent = '';
-  document.getElementById('ignore-modal-mask').classList.add('show');
-  focusFirstInput('ignore-modal-mask');
+  VisualDialog.open('ignore-modal-mask', closeIgnoreModal);
 }
 
 function closeIgnoreModal() {
-  document.getElementById('ignore-modal-mask').classList.remove('show');
+  VisualDialog.close('ignore-modal-mask');
   ignoreModalTargetId = null;
   state.selectedSymbol = null;
 }
@@ -634,6 +626,7 @@ async function saveIgnore() {
   if (tp !== '' && be !== '' && !(tp > be)) { err('须满足止盈 > 保本'); return; }
   if (be !== '' && sl !== '' && !(be > sl)) { err('须满足保本 > 止损'); return; }
   if (tp !== '' && sl !== '' && !(tp > sl)) { err('须满足止盈 > 止损'); return; }
+  if (!VisualDialog.beginSave('ignore-modal-mask')) return;
   try {
     if (ignoreModalTargetId) {
       await api('/api/signal-ignores/' + ignoreModalTargetId, { method: 'PUT', body: JSON.stringify(body) });
@@ -643,19 +636,23 @@ async function saveIgnore() {
     closeIgnoreModal();
     await loadIgnores();
   } catch (e) {
+    VisualDialog.endSave('ignore-modal-mask');
     err(e.message);
   }
 }
 
 async function removeIgnore(id) {
   const t = state.ignores.find(x => x.id === id);
-  const label = t ? `${t.name}（${t.symbol}）` : '该记录';
-  if (!confirm(`确认删除 ${label} 的信号忽视记录？此操作不可撤销。`)) return;
+  if (!t || !await VisualDialog.ask({
+    title: '删除信号忽视记录', message: `确定删除「${t.name}（${t.symbol}）」的信号忽视记录吗？删除后无法恢复。`,
+    action: '确认删除', tone: 'danger',
+  })) return;
+  if (!state.ignores.includes(t)) return;
   try {
     await api('/api/signal-ignores/' + id, { method: 'DELETE' });
     await loadIgnores();
   } catch (e) {
-    alert(e.message);
+    await VisualDialog.error('删除记录失败', e.message);
   }
 }
 
@@ -664,27 +661,8 @@ function bindEnter(id, fn) {
   document.getElementById(id).addEventListener('keydown', e => { if (e.key === 'Enter') fn(); });
 }
 
-// ── 键盘可达性: Esc 关闭已打开的模态框; 打开模态自动聚焦首输入框 ──
-function focusFirstInput(maskId) {
-  setTimeout(() => {
-    const m = document.getElementById(maskId);
-    const f = m && m.querySelector('input:not([type=hidden]):not([disabled]), select, textarea');
-    if (f) f.focus();
-  }, 50);
-}
-document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape') return;
-  document.querySelectorAll('.modal-mask.show').forEach(m => m.classList.remove('show'));
-});
-
 document.getElementById('i-symbol-input').addEventListener('input', onIgnoreSymbolInput);
 document.getElementById('i-symbol-input').addEventListener('blur', () => setTimeout(hideSymbolDropdown, 150));
-document.getElementById('model-modal-mask').addEventListener('click', function (e) {
-  if (e.target === this) closeModelModal();
-});
-document.getElementById('ignore-modal-mask').addEventListener('click', function (e) {
-  if (e.target === this) closeIgnoreModal();
-});
 bindEnter('m-name', saveModel);
 
 // 初始化主题 (与其它页共享 visual-theme)

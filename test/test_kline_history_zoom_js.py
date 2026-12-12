@@ -47,7 +47,7 @@ Object.assign(globalThis, {
   effectiveMaBoll: () => ({ ma: [] }), maLineColors: () => [],
   isChipPeriod: () => false, drawNeedsFuture: () => STATE.draw.autoLines,
   isPhoneUi: () => false, mainRowOffsets: () => ({ title: 0 }), MAIN_TITLE_FONT: '',
-  applySidePanels: noop, chipBandFor: noop, fmtPrice3: noop, buildTradeMarkers: noop,
+  applySidePanels: noop, chipBandFor: noop, fmtPrice3: noop, buildTradeMarkers: noop, TradeBars: {group: () => new Map()},
   buildGapMarkArea: noop, buildKlineMarkLines: noop, drawPanLocked: noop,
   layoutPriceTagSlots: noop,
   markFirstChart: noop, cacheGridRects: noop, refreshPriceTagLayout: noop,

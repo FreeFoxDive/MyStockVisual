@@ -523,6 +523,15 @@ body {
   min-height: 0;
   position: relative;
 }
+/* 只有长成交清单接收滚动手势；指标、画线和短提示继续透传给图表。 */
+.trade-axis-tooltip { pointer-events: none !important; }
+.trade-tip-scroll {
+  pointer-events: auto;
+  max-height: min(36vh, 18em);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+}
 #chart-history-loading:not([hidden]) {
   position: absolute;
   inset: 0;
@@ -981,17 +990,11 @@ body {
   cursor: pointer; margin-right: 4px;
 }
 #indicator-bar .cfg-mini:hover { color: var(--btn-active); border-color: var(--btn-active); }
-#param-pop {
-  display: none; position: absolute; z-index: 320;
-  background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px;
-  box-shadow: 0 6px 20px rgba(0,0,0,0.2); padding: 10px 12px; font-size: 12px; color: var(--text);
-}
-#param-pop .pp-row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
-#param-pop input { width: 56px; padding: 3px 6px; font-size: 12px; }
-#param-pop .pp-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 4px; }
-#param-pop button { padding: 3px 10px; border-radius: 4px; border: 1px solid var(--border);
-  background: transparent; color: var(--text); cursor: pointer; font-size: 12px; }
-#param-pop button.pp-ok { background: var(--btn-active); color: var(--btn-active-text); border-color: var(--btn-active); }
+#param-pop .pp-row { display: flex; align-items: center; gap: 12px; }
+#param-pop input { flex: 1; min-width: 0; }
+#alert-add { flex: none; }
+#alerts-modal .modal-footer { display: flex; align-items: center; gap: 12px; }
+#alerts-modal .modal-footer .dim { color: var(--text-secondary); font-size: 11px; line-height: 1.6; }
 #poscalc-modal input[type="number"], #poscalc-modal select {
   width: 100%; box-sizing: border-box; padding: 4px 6px; font-size: 13px;
   border: 1px solid var(--border); border-radius: 4px; background: var(--bg-card); color: var(--text);
@@ -1371,116 +1374,121 @@ body {
 </div>
 
 <!-- 仓位计算（以损定量） -->
-<div id="poscalc-modal" style="display:none;position:fixed;inset:0;z-index:340;background:rgba(0,0,0,0.45)" onclick="if(event.target.id==='poscalc-modal')closePosCalcModal()">
-  <div style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:min(440px,94vw);
-       background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:16px 18px;max-height:86vh;overflow-y:auto">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
-      <b>仓位计算</b>
-      <button onclick="closePosCalcModal()" style="border:none;background:none;color:var(--text-secondary);cursor:pointer;font-size:16px" aria-label="关闭">✕</button>
-    </div>
-    <div id="poscalc-index-note" style="display:none;font-size:12px;color:var(--text-secondary);margin-bottom:8px">指数不可直接按股数建仓，以下按输入价试算。</div>
-    <div style="display:grid;grid-template-columns:72px 1fr;gap:8px 8px;align-items:center;font-size:13px">
-      <span>总资金</span>
-      <div>
-        <input type="number" id="pc-capital" min="1000" step="1000" inputmode="decimal">
-        <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">
-          <button type="button" class="pc-chip" data-capital="50000">5万</button>
-          <button type="button" class="pc-chip" data-capital="100000">10万</button>
-          <button type="button" class="pc-chip" data-capital="200000">20万</button>
-          <button type="button" class="pc-chip" data-capital="500000">50万</button>
-          <button type="button" class="pc-chip" data-capital="1000000">100万</button>
-        </div>
-      </div>
-      <span>单笔风险</span>
-      <div>
-        <span style="display:flex;align-items:center;gap:4px"><input type="number" id="pc-risk" min="0.05" max="50" step="0.1" inputmode="decimal" style="width:88px"><span style="color:var(--text-secondary)">%</span></span>
-        <div style="display:flex;gap:4px;margin-top:4px">
-          <button type="button" class="pc-chip" data-risk="1">1%</button>
-          <button type="button" class="pc-chip" data-risk="1.5">1.5%</button>
-          <button type="button" class="pc-chip" data-risk="2">2%</button>
-        </div>
-      </div>
-      <span>ATR</span>
-      <div>
-        <div style="display:flex;gap:4px">
-          <button type="button" class="pc-btn" id="pc-period-14" data-period="14">ATR14</button>
-          <button type="button" class="pc-btn" id="pc-period-20" data-period="20">ATR20</button>
-        </div>
-        <div id="pc-atr-readout" style="margin-top:4px;font-size:12px;color:var(--text-secondary)"></div>
-      </div>
-      <span>止损倍数</span>
-      <span style="display:flex;align-items:center;gap:4px"><input type="number" id="pc-mult" min="0.1" max="20" step="0.1" inputmode="decimal" style="width:88px"><span style="color:var(--text-secondary)">× ATR</span></span>
-      <span>买入价</span>
-      <input type="number" id="pc-entry" min="0" step="0.001" inputmode="decimal">
-      <span>ATR</span>
-      <input type="number" id="pc-atr" min="0" step="0.001" inputmode="decimal" title="默认用日线 ATR，可改成试算">
-      <div id="pc-hk-block" style="grid-column:1 / -1;margin-top:4px;padding-top:8px;border-top:1px solid var(--border)">
-        <div style="display:flex;align-items:center;gap:8px">
-          <span>半凯利</span>
-          <button type="button" class="pc-btn" id="pc-hk-off">关</button>
-          <button type="button" class="pc-btn" id="pc-hk-on">开</button>
-        </div>
-        <div id="pc-hk-body" style="display:none;margin-top:8px">
-          <div style="display:grid;grid-template-columns:72px 1fr;gap:8px 8px;align-items:center">
-            <span>来源</span>
-            <div style="display:flex;gap:4px">
-              <button type="button" class="pc-btn" id="pc-hk-src-manual">手动</button>
-              <button type="button" class="pc-btn" id="pc-hk-src-model">模型</button>
-            </div>
-            <span id="pc-hk-model-label">模型</span>
-            <select id="pc-hk-model"></select>
-            <span>胜率</span>
-            <span style="display:flex;align-items:center;gap:4px"><input type="number" id="pc-hk-win" min="0" max="100" step="0.1" inputmode="decimal" style="width:88px"><span style="color:var(--text-secondary)">%</span></span>
-            <span>盈亏比</span>
-            <input type="number" id="pc-hk-payoff" min="0.01" max="1000" step="0.01" inputmode="decimal" style="width:88px">
+<dialog id="poscalc-modal" class="modal-mask">
+  <div class="modal" style="max-width:440px">
+    <h2>仓位计算</h2>
+    <div class="modal-body">
+      <div id="poscalc-index-note" style="display:none;font-size:12px;color:var(--text-secondary);margin-bottom:8px">指数不可直接按股数建仓，以下按输入价试算。</div>
+      <div style="display:grid;grid-template-columns:72px minmax(0,1fr);gap:8px 8px;align-items:center;font-size:13px">
+        <span>总资金</span>
+        <div>
+          <input type="number" id="pc-capital" min="1000" step="1000" inputmode="decimal">
+          <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">
+            <button type="button" class="pc-chip" data-capital="50000">5万</button>
+            <button type="button" class="pc-chip" data-capital="100000">10万</button>
+            <button type="button" class="pc-chip" data-capital="200000">20万</button>
+            <button type="button" class="pc-chip" data-capital="500000">50万</button>
+            <button type="button" class="pc-chip" data-capital="1000000">100万</button>
           </div>
-          <div id="pc-hk-note"></div>
+        </div>
+        <span>单笔风险</span>
+        <div>
+          <span style="display:flex;align-items:center;gap:4px"><input type="number" id="pc-risk" min="0.05" max="50" step="0.1" inputmode="decimal" style="width:88px"><span style="color:var(--text-secondary)">%</span></span>
+          <div style="display:flex;gap:4px;margin-top:4px">
+            <button type="button" class="pc-chip" data-risk="1">1%</button>
+            <button type="button" class="pc-chip" data-risk="1.5">1.5%</button>
+            <button type="button" class="pc-chip" data-risk="2">2%</button>
+          </div>
+        </div>
+        <span>ATR</span>
+        <div>
+          <div style="display:flex;gap:4px">
+            <button type="button" class="pc-btn" id="pc-period-14" data-period="14">ATR14</button>
+            <button type="button" class="pc-btn" id="pc-period-20" data-period="20">ATR20</button>
+          </div>
+          <div id="pc-atr-readout" style="margin-top:4px;font-size:12px;color:var(--text-secondary)"></div>
+        </div>
+        <span>止损倍数</span>
+        <span style="display:flex;align-items:center;gap:4px"><input type="number" id="pc-mult" min="0.1" max="20" step="0.1" inputmode="decimal" style="width:88px"><span style="color:var(--text-secondary)">× ATR</span></span>
+        <span>买入价</span>
+        <input type="number" id="pc-entry" min="0" step="0.001" inputmode="decimal">
+        <span>ATR</span>
+        <input type="number" id="pc-atr" min="0" step="0.001" inputmode="decimal" title="默认用日线 ATR，可改成试算">
+        <div id="pc-hk-block" style="grid-column:1 / -1;margin-top:4px;padding-top:8px;border-top:1px solid var(--border)">
+          <div style="display:flex;align-items:center;gap:8px">
+            <span>半凯利</span>
+            <button type="button" class="pc-btn" id="pc-hk-off">关</button>
+            <button type="button" class="pc-btn" id="pc-hk-on">开</button>
+          </div>
+          <div id="pc-hk-body" style="display:none;margin-top:8px">
+            <div style="display:grid;grid-template-columns:72px 1fr;gap:8px 8px;align-items:center">
+              <span>来源</span>
+              <div style="display:flex;gap:4px">
+                <button type="button" class="pc-btn" id="pc-hk-src-manual">手动</button>
+                <button type="button" class="pc-btn" id="pc-hk-src-model">模型</button>
+              </div>
+              <span id="pc-hk-model-label">模型</span>
+              <select id="pc-hk-model"></select>
+              <span>胜率</span>
+              <span style="display:flex;align-items:center;gap:4px"><input type="number" id="pc-hk-win" min="0" max="100" step="0.1" inputmode="decimal" style="width:88px"><span style="color:var(--text-secondary)">%</span></span>
+              <span>盈亏比</span>
+              <input type="number" id="pc-hk-payoff" min="0.01" max="1000" step="0.01" inputmode="decimal" style="width:88px">
+            </div>
+            <div id="pc-hk-note"></div>
+          </div>
         </div>
       </div>
+      <div id="poscalc-result"></div>
     </div>
-    <div style="display:flex;gap:8px;margin-top:10px">
-      <button type="button" class="pc-btn" id="pc-follow">跟随现价</button>
-      <button type="button" class="pc-btn" id="pc-reset">恢复默认</button>
+    <div class="modal-footer actions">
+      <button type="button" id="pc-reset">恢复默认</button>
+      <button type="button" id="pc-follow">跟随现价</button>
     </div>
-    <div id="poscalc-result"></div>
   </div>
-</div>
+</dialog>
 
 <!-- 价格预警弹窗 -->
-<div id="alerts-modal" style="display:none;position:fixed;inset:0;z-index:340;background:rgba(0,0,0,0.45)">
-  <div style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:min(560px,94vw);
-       background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:16px 18px;max-height:86vh;overflow-y:auto">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
-      <b>🔔 价格预警</b>
-      <button onclick="closeAlertsModal()" style="border:none;background:none;color:var(--text-secondary);cursor:pointer;font-size:16px">✕</button>
-    </div>
-    <div id="alerts-list" style="max-height:220px;overflow-y:auto;margin-bottom:12px"></div>
-    <div style="border-top:1px solid var(--border);padding-top:8px;margin-bottom:12px">
-      <div style="font-weight:600;margin-bottom:6px">📈 趋势线监控 (图表画线菜单开启)</div>
-      <div id="tl-list" style="max-height:150px;overflow-y:auto;font-size:13px"></div>
-    </div>
-    <div style="border-top:1px solid var(--border);padding-top:10px">
-      <div style="font-weight:600;margin-bottom:8px">新建预警 (当前标的)</div>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px">
-        <span id="alert-symbol" style="font-weight:700"></span>
-        <select id="alert-metric">
-          <option value="price">现价</option>
-          <option value="change_pct">当日涨跌幅%</option>
-        </select>
-        <select id="alert-op"><option value=">=">≥</option><option value="<=">≤</option></select>
-        <input type="number" id="alert-value" step="any" style="width:90px" placeholder="数值">
-        <input type="text" id="alert-name" style="width:110px" placeholder="备注 (可选)">
+<dialog id="alerts-modal" class="modal-mask">
+  <div class="modal">
+    <h2>价格预警</h2>
+    <div class="modal-body">
+      <div id="alerts-list" style="max-height:220px;overflow-y:auto;margin-bottom:12px"></div>
+      <div style="border-top:1px solid var(--border);padding-top:8px;margin-bottom:12px">
+        <div style="font-weight:600;margin-bottom:6px">📈 趋势线监控 (图表画线菜单开启)</div>
+        <div id="tl-list" style="max-height:150px;overflow-y:auto;font-size:13px"></div>
       </div>
-      <div style="margin-top:8px;display:flex;gap:8px;align-items:center">
-        <span class="dim" style="font-size:11px;color:var(--text-secondary)">多个条件为 AND 组合; 触发后 30 分钟冷却, 推送钉钉/ntfy</span>
-        <button id="alert-add" onclick="addAlert()" style="margin-left:auto;padding:4px 14px;border:1px solid var(--btn-active);border-radius:6px;background:var(--btn-active);color:var(--btn-active-text);cursor:pointer">添加</button>
+      <div style="border-top:1px solid var(--border);padding-top:10px">
+        <div style="font-weight:600;margin-bottom:8px">新建预警 (当前标的)</div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px">
+          <span id="alert-symbol" style="font-weight:700"></span>
+          <select id="alert-metric">
+            <option value="price">现价</option>
+            <option value="change_pct">当日涨跌幅%</option>
+          </select>
+          <select id="alert-op"><option value=">=">≥</option><option value="<=">≤</option></select>
+          <input type="number" id="alert-value" step="any" style="width:90px" placeholder="数值">
+          <input type="text" id="alert-name" style="width:110px" placeholder="备注 (可选)">
+        </div>
       </div>
+    </div>
+    <div class="modal-footer actions">
+      <span class="dim" style="flex:1">多个条件需同时满足，触发后冷却 30 分钟，推送至钉钉 / ntfy</span>
+      <button id="alert-add" class="primary" onclick="addAlert()">添加预警</button>
     </div>
   </div>
-</div>
+</dialog>
 
 <!-- 指标参数编辑弹窗 -->
-<div id="param-pop"></div>
+<dialog id="param-pop" class="modal-mask">
+  <div class="modal" style="max-width:360px">
+    <h2></h2>
+    <div class="modal-body"></div>
+    <div class="modal-footer actions">
+      <button id="pp-reset">恢复默认</button>
+      <button class="primary" id="pp-ok">应用</button>
+    </div>
+  </div>
+</dialog>
 
 <!-- Toast 通知 (非阻塞) -->
 <div id="toast-box"></div>
@@ -1490,6 +1498,7 @@ body {
 <script src="/vendor/vue-demi-0.14.10.iife.js"></script>
 <script src="/vendor/pinia-2.2.6.iife.prod.js"></script>
 <script src="/js/api.js"></script>
+<script src="/js/dialog.js"></script>
 <script src="/js/live-market.js"></script>
 <script src="/js/market-clock.js"></script>
 <script src="/js/market-store.js"></script>
@@ -1499,6 +1508,7 @@ body {
 <script src="/js/draw-input.js"></script>
 <script src="/js/patterns.js"></script>
 <script src="/js/pos-calc.js"></script>
+<script src="/js/trade-bars.js"></script>
 <script>
 // ═══════════════════════════════════════════════════════════════
 // 未登录访问 /api/* 返回 401 → 跳登录页 (带 next 回跳)
@@ -1820,11 +1830,13 @@ function intradaySessionSlots(symbol, bars, timestampPhase) {
     return out;
   };
   const endPhase = range('09:31', '11:30').concat(range('13:01', '15:00'));
+  const startPhase = range('09:30', '11:29').concat(range('13:00', '14:59'));
   const auctionPhase = ['09:30', ...endPhase];
   let phases;
   if (timestampPhase === 'end_with_auction') phases = [auctionPhase];
   else if (timestampPhase === 'end') phases = [endPhase];
-  else phases = [endPhase, range('09:30', '11:29').concat(range('13:00', '14:59')), auctionPhase];
+  else if (timestampPhase === 'start') phases = [startPhase];
+  else phases = [endPhase, startPhase, auctionPhase];
   let slots = null;
   for (const cand of phases) {
     const at = new Set(cand);
@@ -1834,7 +1846,8 @@ function intradaySessionSlots(symbol, bars, timestampPhase) {
   const at = new Map(slots.map((t, i) => [t, i]));
   const barAt = new Array(slots.length).fill(null);
   for (const b of bars) barAt[at.get(b.time)] = b;
-  return { slots, barAt };
+  const phase = slots === endPhase ? 'end' : slots === auctionPhase ? 'end_with_auction' : 'start';
+  return { slots, barAt, phase };
 }
 
 /** 固定窗口里空槽的取值: candlestick **不能**吃 null/undefined。
@@ -2494,8 +2507,9 @@ function syncPosition() {
 }
 
 /** 交易记录统一入口: 写入后立即刷新持仓状态/风控显示 */
-function setTrades(list) {
+function setTrades(list, sessionsByDay = {}) {
   STATE.trades = list;
+  STATE.tradeSessions = sessionsByDay;
   syncPosition();
 }
 
@@ -2782,7 +2796,17 @@ function renderFetchedKline(data) {
 function unpackChartRows(data) {
   if (!Array.isArray(data?.fields) || !Array.isArray(data.rows)) return null;
   if (data.rows.some(row => !Array.isArray(row) || row.length !== data.fields.length)) return null;
-  return data.rows.map(row => Object.fromEntries(data.fields.map((field, i) => [field, row[i]])));
+  return data.rows.map(row => {
+    const bar = Object.fromEntries(data.fields.map((field, i) => [field, row[i]]));
+    // 分页可能来自不同供应商。逐柱保留该页口径和交易日的边界证据。
+    if (data.timestamp_phase || data.timestamp_phases) {
+      bar.timestamp_phase ||= data.timestamp_phase;
+      bar.timestamp_source = data.meta?.source || '';
+      const observed = data.timestamp_phases?.[bar.date?.slice(0, 10) || data.date];
+      if (observed) bar.observed_phase = observed;
+    }
+    return bar;
+  });
 }
 
 function chartWindowKey(data) {
@@ -2881,7 +2905,7 @@ function prependOlderKlinePage(current, data, full) {
       throw new Error('补页行情与当前图表无法对齐');
     }
     if (data.anchor_row?.[0] === anchor.date) {
-      const replacement = unpackChartRows({ fields: data.fields, rows: [data.anchor_row] })[0];
+      const replacement = unpackChartRows({ ...data, rows: [data.anchor_row] })[0];
       newer = [replacement, ...newer.slice(1)];
       if (!current.history_extended) current.history_anchor = anchor.date;
     }
@@ -3713,7 +3737,7 @@ async function loadTrades(symbol, force = false) {
     if (!resp.ok) return;
     const data = await resp.json();
     if (stale()) return; // 已切到新股票 / 已被更新的请求取代
-    setTrades(data.trades || []);
+    setTrades(data.trades || [], data.trade_sessions);
     if (STATE.period === 'intraday' && STATE.intradayData) renderIntraday(STATE.intradayData);
     else if (STATE.klineData?.symbol === symbol && STATE.klineData.period === STATE.period) updateChart(false);
   } catch (_) { /* 保留已显示的交易标记 */ }
@@ -4608,78 +4632,51 @@ const KLINE_MARKPOINT_TOOLTIP = {
 };
 
 /** 一笔买卖的提示文案 (markPoint.name/value 与 axis tooltip 共用, 避免两处文案漂移)。 */
-function tradeLegTip(side, date, price, qty) {
-  if (!date || price == null || isNaN(price)) return null;
+function tradeLegTip({side, date, time, price, quantity}) {
   const isBuy = side === 'buy';
-  const qtyText = (qty != null && qty !== '') ? (qty + ' 股') : '';
+  const qtyText = quantity != null ? ' · ' + quantity + ' 股' : '';
+  const priceText = Number(fmtPrice3(price)) === Number(price) ? fmtPrice3(price) : String(price);
   return {
     isBuy,
     name: isBuy ? '买入' : '卖出',
-    value: fmtPrice3(price) + ' 元' + (qtyText ? ' · ' + qtyText : '') + ' (' + date + ')',
+    value: priceText + ' 元' + qtyText + ' (' + date + (time ? ' ' + time : '') + ')',
   };
 }
 
-function forEachTradeLeg(trades, fn) {
-  if (!trades) return;
-  for (const t of trades) {
-    if (t.type === 'batch') {
-      for (const l of (t.legs || [])) fn(l.side, l.date, l.price, l.quantity);
-    } else {
-      fn('buy', t.entry_date, t.entry_price, t.quantity);
-      if (t.status === 'closed') fn('sell', t.exit_date, t.exit_price, t.quantity);
-    }
-  }
-}
-
 /** 该 bar 上的买卖摘要 (axis tooltip 注入; 标记 silent 后 item tooltip 不再弹出)。 */
-function tradeTipsHtml(dates, idx) {
-  const rows = [];
-  forEachTradeLeg(STATE.trades, (side, date, price, qty) => {
-    if (matchBarIndex(dates, date, STATE.period) !== idx) return;
-    const tip = tradeLegTip(side, date, price, qty);
-    if (!tip) return;
+function tradeTipsHtml(tradeGroups, idx) {
+  const legs = tradeGroups.get(idx);
+  if (!legs) return '';
+  const rows = legs.map(leg => {
+    const tip = tradeLegTip(leg);
     const color = tip.isBuy ? C().up : C().down;
-    rows.push(`<div><span style="color:${color};font-weight:700">${escHtml(tip.name)}</span> ${escHtml(tip.value)}</div>`);
+    return `<div><span style="color:${color};font-weight:700">${escHtml(tip.name)}</span> ${escHtml(tip.value)}</div>`;
   });
-  if (!rows.length) return '';
-  return `<div style="margin-top:4px;padding-top:4px;border-top:1px solid ${C().tipBorder}">${rows.join('')}</div>`;
+  const scroll = legs.length > 6 ? ' class="trade-tip-scroll" tabindex="0" role="region" aria-label="本柱成交明细"' : '';
+  return `<div${scroll} style="margin-top:4px;padding-top:4px;border-top:1px solid ${C().tipBorder}">${rows.join('')}</div>`;
 }
 
 // 依据交易记录构建 ECharts markPoint (同花顺样式: 红底白B挂柱体下/绿底白S挂柱体上, 不遮实体)
 // silent: 不抢鼠标, 悬停继续走 K 线 axis tooltip (含买卖摘要与画线相交价)。
-function buildTradeMarkers(klines, dates) {
-  const trades = STATE.trades;
-  if (!trades || !trades.length) return { symbol: 'none', silent: true, tooltip: KLINE_MARKPOINT_TOOLTIP };
-
+function buildTradeMarkers(klines, tradeGroups) {
   const points = [];
-  const push = (side, date, price, qty) => {
-    const tip = tradeLegTip(side, date, price, qty);
-    if (!tip) return;
-    const idx = matchBarIndex(dates, date, STATE.period);
-    if (idx < 0) return; // K 线窗口外不显示
+  for (const [idx, legs] of tradeGroups) {
     const bar = klines[idx];
-    points.push({
-      coord: [idx, tip.isBuy ? bar.low : bar.high],
-      symbol: 'circle',
-      symbolSize: 14,
-      symbolOffset: [0, tip.isBuy ? 8 : -8],
-      silent: true,
-      name: tip.name,
-      value: tip.value,
-      itemStyle: { color: tip.isBuy ? C().up : C().down },
-      label: {
-        show: true,
-        formatter: tip.isBuy ? 'B' : 'S',
-        color: '#fff',
-        fontSize: 10,
-        fontWeight: 'bold',
-        position: 'inside',
-      },
-    });
-  };
-
-  forEachTradeLeg(trades, push);
-
+    for (const side of ['buy', 'sell']) {
+      const fills = legs.filter(leg => leg.side === side);
+      if (!fills.length) continue;
+      const tip = tradeLegTip(fills[0]);
+      points.push({
+        coord: [idx, tip.isBuy ? bar.low : bar.high],
+        tradeSide: side,
+        symbol: 'circle', symbolSize: 14, symbolOffset: [0, tip.isBuy ? 8 : -8], silent: true,
+        name: tip.name, value: fills.length > 1 ? fills.length + ' 笔' : tip.value,
+        itemStyle: { color: tip.isBuy ? C().up : C().down },
+        label: { show: true, formatter: tip.isBuy ? 'B' : 'S', color: '#fff',
+          fontSize: 10, fontWeight: 'bold', position: 'inside' },
+      });
+    }
+  }
   if (!points.length) return { symbol: 'none', silent: true, tooltip: KLINE_MARKPOINT_TOOLTIP };
   return { silent: true, tooltip: KLINE_MARKPOINT_TOOLTIP, data: points };
 }
@@ -5201,6 +5198,11 @@ function patchLastBarOnChart() {
     const zoneItem = buildFutureZoneMarkArea(drawn.dates, drawn.futureBars, C());
     pK.markArea = mergeFutureZone(gapMark, zoneItem);
     pK.markLine = markLine;
+    const marks = klineS.markPoint?.data;
+    if (marks?.some(m => m.tradeSide && m.coord[0] === lastIdx)) {
+      pK.markPoint = {data: marks.map(m => m.tradeSide && m.coord[0] === lastIdx
+        ? {...m, coord: [lastIdx, m.tradeSide === 'buy' ? k.low : k.high]} : m)};
+    }
     seriesPatch.push(pK);
   }
   const pV = copyLast('成交量', buildVolPoint(k));
@@ -6063,7 +6065,7 @@ async function fetchIntraday(opts) {
   try {
     const base = STATE.intradayData?.symbol === symbol ? STATE.intradayData : null;
     const since = base?.version ? '&since=' + encodeURIComponent(base.version) : '';
-    const idResp = await fetch(`/api/intraday?symbol=${encodeURIComponent(symbol)}&period=1m&count=241&format=rows${since}`);
+    const idResp = await fetch(`/api/intraday?symbol=${encodeURIComponent(symbol)}&period=1m&count=session&format=rows${since}`);
     const id = await idResp.json();
     if (!still()) return;
     const packed = unpackChartRows(id);
@@ -6126,6 +6128,10 @@ function renderIntraday(data) {
   const axis = intradaySessionSlots(data.symbol || STATE.symbol, bars, data.timestamp_phase);
   STATE.intradayAxis = axis;
   const times = axis ? axis.slots : bars.map(b => b.time);
+  const slotBars = axis ? axis.barAt : bars;
+  const tradeGroups = TradeBars.group(STATE.trades, data.symbol, '1m', slotBars, {
+    day: data.date, phase: data.timestamp_phase || axis?.phase, sessionsByDay: STATE.tradeSessions,
+  });
   // 每个 series 都按槽位对齐 (空槽留空): K线/均价/成交量/各指标必须共用同一份槽位,
   // 否则均价线与 K 线会错位。axis 为 null 时等价于原来的 bars.map(fn)。
   // K 线那处的空槽要用 '-' (candlestick 吃 null 会抛, 见 INTRADAY_EMPTY_CANDLE)。
@@ -6154,6 +6160,7 @@ function renderIntraday(data) {
   const series = [
     { name: 'K线', type: 'candlestick', xAxisIndex: 0, yAxisIndex: 0, data: ohlc,
       itemStyle: { color: C().up, color0: C().down, borderColor: C().up, borderColor0: C().down },
+      markPoint: buildTradeMarkers(slotBars, tradeGroups),
       markLine: buildKlineMarkLines(bars) },
   ];
   // 分时黄线：股票取累计成交均价，指数取当日分钟收盘点位的累计平均。
@@ -6242,6 +6249,8 @@ function renderIntraday(data) {
     animation: false,
     tooltip: {
       trigger: 'axis',
+      className: 'trade-axis-tooltip',
+      enterable: true,
       confine: isPhoneUi(),   // 手机: 提示框限制在容器内, 点边缘 bar 不会跑到屏幕外
       extraCssText: isPhoneUi() ? 'max-width: calc(100vw - 22px); white-space: normal; word-break: break-word;' : '',
       axisPointer: { type: 'cross' },
@@ -6296,7 +6305,7 @@ function renderIntraday(data) {
         if (document.getElementById('tip-kdj').checked && b.kdj_k != null) h += `<div><span style="color:${C().kdjK}">K</span> ${cKdjV(b.kdj_k,C().kdjK)} <span style="color:${C().kdjD}">D</span> ${cKdjV(b.kdj_d,C().kdjD)} <span style="color:${C().kdjJ}">J</span> ${cKdjV(b.kdj_j,C().kdjJ)}</div>`;
         if (document.getElementById('tip-rsi').checked && b.rsi6 != null) h += `<div><span style="color:${C().rsi6}">RSI1</span> ${cRsiV(b.rsi6,C().rsi6)} <span style="color:${C().rsi12}">RSI2</span> ${cRsiV(b.rsi12,C().rsi12)} <span style="color:${C().rsi24}">RSI3</span> ${cRsiV(b.rsi24,C().rsi24)}</div>`;
         if (document.getElementById('tip-atr').checked && b.atr14 != null) h += `<div><span style="color:${C().atr}">ATR</span> ${b.atr14.toFixed(3)}</div>`;
-        return h;
+        return h + tradeTipsHtml(tradeGroups, slot);
       }
     },
     grid: grids, xAxis: xAxes, yAxis: yAxes,
@@ -6753,6 +6762,7 @@ function bindChartWheelPan(dom, chart) {
   let previousAxis, fraction = 0;
   let lastWheelAt = -Infinity, gestureAxis = null, initialX = 0, initialY = 0;
   dom.addEventListener('wheel', event => {
+    if (event.target?.closest?.('.trade-tip-scroll')) return;
     if (event.ctrlKey || event.metaKey) {
       lastWheelAt = -Infinity;
       return;
@@ -7368,7 +7378,10 @@ function updateChart(reTheme) {
       });
     });
   }
-  const mpBase = buildTradeMarkers(klines, dates);
+  const tradeGroups = TradeBars.group(STATE.trades, data.symbol, data.period, klines, {
+    phase: data.timestamp_phase, sessionsByDay: STATE.tradeSessions,
+  });
+  const mpBase = buildTradeMarkers(klines, tradeGroups);
   const klineMarkPoint = mpBase || { data: [] };
   if (extraMarks.length) {
     klineMarkPoint.data = (klineMarkPoint.data || []).concat(extraMarks);
@@ -7630,6 +7643,8 @@ function updateChart(reTheme) {
   const tooltip = {
     show: !STATE.draw.enabled,
     trigger: 'axis',
+    className: 'trade-axis-tooltip',
+    enterable: true,
     confine: phoneTip,
     extraCssText: phoneTip ? 'max-width: calc(100vw - 22px); white-space: normal; word-break: break-word;' : '',
     axisPointer: { type: 'cross',
@@ -7717,7 +7732,7 @@ function updateChart(reTheme) {
             + ` <span class="dim">${escHtml(patternTip.note || '')}</span></div>`;
         }
         // 买卖标记 silent, 明细改由 axis tooltip 注入 (与画线相交价同一提示框)
-        html += tradeTipsHtml(dates, idx);
+        html += tradeTipsHtml(tradeGroups, idx);
         // 线型画线与该 bar 相交时: 相交价 + 相对 close 的偏离百分比 (正负着色)
         html += drawingCrossTooltipHtml(idx, k.close);
         return `<div style="font:${tipFontSize}px/${tipFontSize + 6}px monospace">${html}</div>`;
@@ -9102,7 +9117,7 @@ function refreshSymbolPanels() {
   const drawer = document.getElementById('cn-drawer');
   if (drawer && drawer.style.display === 'block') showCnTab(_cnTab); // 重载当前 tab (seq 守卫丢弃旧股响应)
   const modal = document.getElementById('alerts-modal');
-  if (modal && modal.style.display === 'block') refreshAlertsModal();
+  if (modal && modal.open) refreshAlertsModal();
 }
 
 // ── 价格预警管理 ──
@@ -9117,7 +9132,7 @@ async function refreshTrendlineMonitors() {
   const box = document.getElementById("tl-list");
   const symbol = STATE.symbol;
   const seq = ++_trendlineMonitorsSeq;
-  const isCurrent = () => modal.style.display === "block" && symbol === STATE.symbol && seq === _trendlineMonitorsSeq;
+  const isCurrent = () => modal.open && symbol === STATE.symbol && seq === _trendlineMonitorsSeq;
   try {
     const data = await VisualApi.api("/api/trendline-monitors");
     if (!isCurrent()) return;
@@ -9148,12 +9163,12 @@ function refreshAlertsModal() {
 }
 
 function openAlertsModal() {
-  document.getElementById("alerts-modal").style.display = "block";
+  VisualDialog.open('alerts-modal', closeAlertsModal, 'title');
   return refreshAlertsModal();
 }
 
 function closeAlertsModal() {
-  document.getElementById("alerts-modal").style.display = "none";
+  VisualDialog.close('alerts-modal');
 }
 
 function condText(rule) {
@@ -9163,29 +9178,39 @@ function condText(rule) {
 
 async function refreshAlerts() {
   const modal = document.getElementById("alerts-modal");
-  if (modal.style.display !== "block") return;
+  if (!modal.open) return;
   const box = document.getElementById("alerts-list");
   const symbol = STATE.symbol;
   const seq = ++_priceAlertsSeq;
-  const isCurrent = () => modal.style.display === "block" && symbol === STATE.symbol && seq === _priceAlertsSeq;
+  const isCurrent = () => modal.open && symbol === STATE.symbol && seq === _priceAlertsSeq;
+  function replaceList(html) {
+    // 只恢复即将移除的焦点，避免抢走新建预警表单的输入焦点。
+    const active = document.activeElement;
+    const restore = active && box.contains(active);
+    box.innerHTML = html;
+    if (restore) {
+      const replacement = active.id && document.getElementById(active.id);
+      (replacement || modal.querySelector('h2')).focus({ preventScroll: true });
+    }
+  }
   try {
     const data = await VisualApi.api("/api/alerts");
     if (!isCurrent()) return;
     if (!Array.isArray(data?.alerts)) throw new Error("无效的预警列表");
     const alerts = data.alerts.filter(a => a.symbol === symbol);
-    if (!alerts.length) { box.innerHTML = '<div class="dim" style="text-align:center;color:var(--text-secondary);padding:10px 0">暂无预警</div>'; return; }
-    box.innerHTML = alerts.map(a => `
+    if (!alerts.length) { replaceList('<div class="dim" style="text-align:center;color:var(--text-secondary);padding:10px 0">暂无预警</div>'); return; }
+    replaceList(alerts.map(a => `
       <div style="display:flex;align-items:center;gap:8px;padding:6px 4px;border-bottom:1px solid var(--border);font-size:13px">
-        <input type="checkbox" ${a.enabled ? "checked" : ""} onchange="toggleAlert(${a.id}, this.checked)" title="启停">
+        <input id="alert-toggle-${a.id}" type="checkbox" ${a.enabled ? "checked" : ""} onchange="toggleAlert(${a.id}, this.checked)" title="启停">
         <div style="flex:1;min-width:0">
           <b>${escHtml(a.symbol)}</b> <span style="color:var(--text-secondary)">${escHtml(a.name || "")}</span>
           <div style="font-size:12px;color:var(--text-secondary)">${escHtml(condText(a.rule))}${a.note ? " · " + escHtml(a.note) : ""}</div>
         </div>
         <span class="dim" style="font-size:11px">${a.last_fired_at ? a.last_fired_at.replace("T", " ").slice(5, 16) : "未触发"}</span>
-        <button onclick="delAlert(${a.id})" style="border:none;background:none;color:var(--down-text);cursor:pointer">删除</button>
-      </div>`).join("");
+        <button id="alert-delete-${a.id}" onclick="delAlert(${a.id})" style="border:none;background:none;color:var(--down-text);cursor:pointer">删除</button>
+      </div>`).join(""));
   } catch {
-    if (isCurrent()) box.innerHTML = ALERTS_LIST_LOAD_ERROR;
+    if (isCurrent()) replaceList(ALERTS_LIST_LOAD_ERROR);
   }
 }
 
@@ -9201,11 +9226,13 @@ async function addAlert() {
     note: document.getElementById("alert-name").value,
   };
   if (!Number.isFinite(body.rule[0].value)) { showToast("请填写触发数值", { type: "warn" }); return; }
+  if (!VisualDialog.beginSave('alerts-modal')) return;
   try {
     const r = await api("/api/alerts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     if (r.ok) { showToast("预警已添加"); document.getElementById("alert-value").value = ""; refreshAlerts(); }
     else showToast(r.error || "添加失败", { type: "err" });
   } catch (e) { showToast("添加失败", { type: "err" }); }
+  finally { VisualDialog.endSave('alerts-modal'); }
 }
 
 async function toggleAlert(id, enabled) {
@@ -9222,8 +9249,6 @@ async function delAlert(id) {
 /** 指标参数编辑弹窗 (MA / BOLL) */
 function openParamEditor(kind) {
   const pop = document.getElementById('param-pop');
-  const btn = document.getElementById(kind === 'ma' ? 'cfg-ma' : 'cfg-boll');
-  const rect = btn.getBoundingClientRect();
   const defs = kind === 'ma'
     ? { title: '均线参数', rows: [
         { label: '短', key: 0, val: STATE.maPeriods[0] },
@@ -9232,13 +9257,11 @@ function openParamEditor(kind) {
     : { title: 'BOLL 参数', rows: [
         { label: 'N', key: 'n', val: STATE.bollParams.n },
         { label: 'K', key: 'k', val: STATE.bollParams.k }] };
-  pop.innerHTML = `<div style="font-weight:700;margin-bottom:8px">${defs.title}</div>`
-    + defs.rows.map(r => `<div class="pp-row"><span style="width:14px">${r.label}</span>`
-      + `<input type="number" step="any" min="1" id="pp-${r.key}" value="${r.val}"></div>`).join('')
-    + '<div class="pp-actions"><button id="pp-reset">默认</button><button class="pp-ok" id="pp-ok">应用</button></div>';
-  pop.style.display = 'block';
-  pop.style.left = Math.min(rect.left, window.innerWidth - 160) + 'px';
-  pop.style.top = (rect.bottom + 6) + 'px';
+  pop.querySelector('h2').textContent = defs.title;
+  pop.querySelector('.modal-body').innerHTML = defs.rows.map(r =>
+    `<label class="pp-row"><span style="width:14px">${r.label}</span>`
+      + `<input type="number" step="any" min="1" id="pp-${r.key}" value="${r.val}"></label>`).join('');
+  VisualDialog.open('param-pop', closeParamPop);
   document.getElementById('pp-ok').onclick = () => {
     if (kind === 'ma') {
       const vals = defs.rows.map(r => parseInt(document.getElementById('pp-' + r.key).value, 10));
@@ -9268,14 +9291,8 @@ function openParamEditor(kind) {
 }
 
 function closeParamPop() {
-  const pop = document.getElementById('param-pop');
-  if (pop) pop.style.display = 'none';
+  VisualDialog.close('param-pop');
 }
-document.addEventListener('click', (e) => {
-  const pop = document.getElementById('param-pop');
-  if (pop && pop.style.display === 'block'
-      && !pop.contains(e.target) && !e.target.closest('.cfg-mini')) closeParamPop();
-});
 
 // 垂直线与蜡烛共用 zrender 的绘制顺序。线、手柄和悬停预览都在蜡烛 (z=2) 下方。
 function syncVerticalLines(chart, P, ctx) {
@@ -10705,7 +10722,7 @@ function setDrawTool(tool) {
   redrawDrawings();
 }
 
-function onPaletteAction(id, btn) {
+async function onPaletteAction(id, btn) {
   const dr = STATE.draw;
   if (id === 'magnet') {
     dr.magnet = !dr.magnet;
@@ -10731,7 +10748,16 @@ function onPaletteAction(id, btn) {
     drawUndo();
   } else if (id === 'clear') {
     if (!dr.drawings.length) return;
-    if (!confirm('清空当前代码/周期下的全部 ' + dr.drawings.length + ' 条画线?')) return;
+    const { symbol, period, adjust } = STATE;
+    const drawings = dr.drawings;
+    const snapshot = drawings.slice();
+    if (!await VisualDialog.ask({
+      title: '清空画线', message: `确定清空 ${symbol} 当前周期下的全部 ${snapshot.length} 条画线吗？`,
+      action: '确认清空', tone: 'danger',
+    })) return;
+    if (STATE.symbol !== symbol || STATE.period !== period || STATE.adjust !== adjust
+        || STATE.draw !== dr || dr.drawings !== drawings || drawings.length !== snapshot.length
+        || snapshot.some((line, i) => line !== drawings[i])) return;
     dr.undo.push({ op: 'del-all', list: dr.drawings });
     dr.drawings = [];
     selectDrawing(null);   // 选中的线没了: 依附它的控件一并收起
@@ -11848,7 +11874,7 @@ let _posCalcFollow = true;
 
 function posCalcModalOpen() {
   const el = document.getElementById('poscalc-modal');
-  return !!(el && el.style.display === 'block');
+  return !!(el && el.open);
 }
 
 function dailyAtrPair() {
@@ -12223,7 +12249,7 @@ function openPosCalcModal() {
   _posCalcFollow = true;
   const modal = document.getElementById('poscalc-modal');
   if (!modal) return;
-  modal.style.display = 'block';
+  VisualDialog.open('poscalc-modal', closePosCalcModal, 'title');
   renderPosCalcModal({ refill: true });
   if (!STATE.stockInfo) fetchStockInfo();
   const cfg = VisualPosCalc.normalizePosCalcConfig(STATE.posCalc);
@@ -12254,8 +12280,7 @@ function closePosCalcModal() {
     }
     if (Object.keys(partial).length) commitPosCalc(partial);
   }
-  const modal = document.getElementById('poscalc-modal');
-  if (modal) modal.style.display = 'none';
+  VisualDialog.close('poscalc-modal');
 }
 
 function wirePosCalc() {
@@ -12351,9 +12376,6 @@ function wirePosCalc() {
     saveConfig();
     if (STATE.stockInfo) renderStockInfo(STATE.stockInfo);
     renderPosCalcModal({ refill: true });
-  });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && posCalcModalOpen()) closePosCalcModal();
   });
 }
 

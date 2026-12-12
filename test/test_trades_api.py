@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -102,6 +103,143 @@ class TradesApiTest(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertEqual(r.get_json()["error"], "缺少股票代码")
         self._assert_no_exception_leak(r)
+
+    def test_edit_third_leg_round_trips_all_80_legs_in_recorded_order(self):
+        symbol, day = "600001.SH", "2026-08-20"
+        recorded = []
+        for i in range(80):
+            side = "sell" if i % 4 == 3 else "buy"
+            clock = f"10:{i // 2:02}"
+            if i % 2:
+                clock += ":27"
+            if i % 9 == 0 and side == "buy":
+                clock = None
+            recorded.append(dict(side=side, price=round(10 + i / 100, 2), quantity=100,
+                                 date=day, time=clock, reason=f"成交理由 {i + 1}", note=f"备注 {i + 1}"))
+        headers = self._csrf(self.client)
+        body = dict(symbol=symbol, name="离线批次样本", type="batch", legs=list(reversed(recorded)))
+        with mock.patch("market.get_daily_bars", return_value={day: _fake_bar(symbol, day)}):
+            created = self.client.post("/api/trades", json=body, headers=headers)
+            self.assertEqual(created.status_code, 201, created.data)
+            tid = created.get_json()["trade"]["id"]
+            before = self.client.get("/api/trades", query_string={"symbol": symbol}).get_json()["trades"][0]
+            self.assertEqual(before["id"], tid)
+            self.assertEqual(before["quantity"], 4000)
+            fields = tuple(recorded[0])
+            draft = [{field: leg[field] for field in fields} for leg in before["legs"]]
+            self.assertEqual(draft, recorded)
+            draft[2]["quantity"] = 200
+            body["legs"] = list(reversed(draft))  # 编辑框提交顺序为第80…第1笔。
+            saved = self.client.put(f"/api/trades/{tid}", json=body, headers=headers)
+        self.assertEqual(saved.status_code, 200, saved.data)
+        after = self.client.get("/api/trades", query_string={"symbol": symbol}).get_json()["trades"][0]
+        self.assertEqual(after["id"], tid)
+        self.assertEqual(after["quantity"], 4100)
+        expected = list(recorded)
+        expected[2] = dict(expected[2], quantity=200)
+        self.assertEqual([{field: leg[field] for field in fields} for leg in after["legs"]], expected)
+
+    def test_minute_lookup_returns_only_day_session_fills_and_shares_cache(self):
+        import pandas as pd
+        from api import trades as trade_api
+        index = pd.to_datetime(["2026-12-09 15:00", "2026-12-10 09:30", "2026-12-10 09:31",
+                                "2026-12-10 09:32", "2026-12-10 09:33", "2026-12-10 12:01",
+                                "2026-12-10 13:01", "2026-12-11 09:31"])
+        # 同一未复权端点在 float32 行情中带尾差；价格恰好 10.2 也应命中。
+        frame = pd.DataFrame({"low": 10, "high": [11, 11, 10.199999809265137, 11, float("nan"), 11, 12, 11],
+                              "volume": [1, 1, 1, 0, 1, 1, 1000, 1]}, index=index)
+        url = "/api/trades/minute-bars?symbol=600000.SH&date=2026-12-10"
+        trade_api._minute_days.clear()
+        with mock.patch("market_hours.now", return_value=datetime(2026, 12, 11, 12)), \
+             mock.patch("market.fetch_af_history", return_value=frame) as fetch:
+            self.assertEqual(self.app.test_client().get(url).status_code, 401)
+            res = self.client.get(url)
+            self.assertEqual(res.status_code, 200, res.data)
+            data = res.get_json()
+            self.assertEqual(data["phase"], "end_with_auction")
+            self.assertEqual(data["sessions"], [["09:30", "11:30"], ["13:00", "15:00"]])
+            self.assertEqual(data["bars"], [{"time": t, "low": 10, "high": h} for t, h in
+                                           (("09:30", 11), ("09:31", 10.2), ("13:01", 12))])
+            self.assertEqual(self.client.get(url).get_json(), data)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(fetch.call_args.args[:2], ("600000.SH", "1m"))
+            self.assertEqual(fetch.call_args.args[3], "none")
+            self.assertEqual(fetch.call_args.kwargs, {"minute_symbol": True})
+
+    def test_minute_lookup_refreshes_current_day_and_distinguishes_failures(self):
+        import pandas as pd
+        import kline_source
+        from api import trades as trade_api
+        base = "/api/trades/minute-bars?symbol=600000.SH&date="
+        trade_api._minute_days.clear()
+        with mock.patch("market_hours.now", return_value=datetime(2026, 12, 10, 10, 5, 23)) as clock, \
+             mock.patch("market.fetch_af_history", return_value=pd.DataFrame()) as fetch:
+            for day, status in (("yesterday", 400), ("2026-12-11", 422), ("2025-12-09", 422)):
+                self.assertEqual(self.client.get(base + day).status_code, status)
+            self.assertEqual(fetch.call_count, 0)
+            url = base + "2026-12-10"
+            self.assertEqual(self.client.get(url).status_code, 404)
+            self.assertEqual(self.client.get(url).status_code, 404)
+            self.assertEqual(fetch.call_count, 1)
+            clock.return_value = datetime(2026, 12, 10, 10, 6, 1)
+            fetch.side_effect = kline_source.SourceBusy("额度")
+            self.assertEqual(self.client.get(url).status_code, 429)
+            fetch.side_effect = RuntimeError("offline failure")
+            self.assertEqual(self.client.get(url).status_code, 503)
+            self.assertEqual(fetch.call_count, 3)
+
+    def test_minute_lookup_respects_exchange_half_days_and_local_time(self):
+        import pandas as pd
+        from api import kline, trades as trade_api
+        for symbol, day, stamps, sessions, times in [
+            ("00700.HK", "2026-02-16", ["01:31", "04:00", "05:01"], [["09:30", "12:00"]], ["09:31", "12:00"]),
+            ("AAPL", "2026-11-27", ["14:31", "18:00", "18:01"], [["09:30", "13:00"]], ["09:31", "13:00"]),
+        ]:
+            with self.subTest(symbol=symbol):
+                index = pd.to_datetime([day + " " + stamp for stamp in stamps], utc=True)
+                frame = pd.DataFrame(dict(open=10., low=10., high=11., close=10., volume=100, amount=1000.), index=index)
+                trade_api._minute_days.clear()
+                kline.kline_cache_minute.clear()
+                with mock.patch("market_hours.now", return_value=datetime(2026, 12, 11)), \
+                     mock.patch("market._fetch_af_kline_frame", return_value=frame), \
+                     mock.patch.object(kline, "fetch_kline_ex", return_value=(frame.iloc[:2], "样本", "alphafeed")), \
+                     mock.patch.object(kline.kline_source, "fetch_kline_df", return_value=(frame.iloc[:2], "alphafeed_intraday")), \
+                     mock.patch.object(kline, "_attach_quote"), mock.patch.object(kline, "peek_instrument_meta", return_value=None):
+                    res = self.client.get("/api/trades/minute-bars", query_string={"symbol": symbol, "date": day})
+                    for endpoint, labels in (("/api/kline", [day + " " + t for t in times]), ("/api/intraday", times)):
+                        response = self.client.get(endpoint, query_string=dict(symbol=symbol, period="1m", format="rows"))
+                        self.assertEqual(response.status_code, 200, response.data)
+                        self.assertEqual([row[0] for row in response.get_json()["rows"]], labels)
+                        self.assertEqual(response.get_json()["timestamp_phase"], "end")
+                self.assertEqual(res.status_code, 200, res.data)
+                self.assertEqual(res.get_json()["sessions"], sessions)
+                self.assertEqual([bar["time"] for bar in res.get_json()["bars"]], times)
+
+    def test_trade_lookup_intraday_and_chart_agree_on_start_labeled_data(self):
+        import pandas as pd
+        from api import kline, trades as trade_api
+        day, symbol = "2026-12-10", "600008.SH"
+        stamps = ["09:30", "10:03", "11:29", "13:00", "14:59"]
+        index = pd.to_datetime([day + " " + stamp for stamp in stamps])
+        frame = pd.DataFrame(dict(open=10., high=11., low=9., close=10., volume=100, amount=1000.), index=index)
+        trade_api._minute_days.clear()
+        kline.kline_cache_minute.clear()
+        with mock.patch("market_hours.now", return_value=datetime(2026, 12, 11)), \
+             mock.patch("market.fetch_af_history", return_value=frame), \
+             mock.patch.object(kline.kline_source, "fetch_kline_df", return_value=(frame, "akshare")), \
+             mock.patch.object(kline, "fetch_kline_ex", return_value=(frame, "样本", "akshare")), \
+             mock.patch.object(kline, "_attach_quote"), mock.patch.object(kline, "peek_instrument_meta", return_value=None):
+            picked = self.client.get("/api/trades/minute-bars", query_string=dict(symbol=symbol, date=day)).get_json()
+            self.assertEqual(picked["phase"], "start")
+            self.assertEqual([b["time"] for b in picked["bars"]], stamps)
+            for endpoint in ("/api/intraday", "/api/kline"):
+                with self.subTest(endpoint=endpoint):
+                    result = self.client.get(endpoint, query_string=dict(symbol=symbol, period="1m", format="rows", limit=1)).get_json()
+                    self.assertEqual(result["timestamp_phase"], "start")
+                    if endpoint == "/api/kline":
+                        # 当前响应只含最后一柱，证据来自被裁掉的开盘午盘边界。
+                        self.assertEqual(len(result["rows"]), 1)
+                        self.assertEqual(result["timestamp_phases"], {day: "start"})
 
     def test_update_invalid_price_returns_specific_message(self):
         r = self._create()

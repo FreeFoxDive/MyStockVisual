@@ -325,9 +325,9 @@ class MarkPointTooltipTest(unittest.TestCase):
         self.assertIn("return { silent: true, tooltip: KLINE_MARKPOINT_TOOLTIP, data: points }", trades)
 
     def test_axis_tooltip_injects_trades_and_drawings(self):
-        self.assertIn("html += tradeTipsHtml(dates, idx);", self.src)
+        self.assertIn("html += tradeTipsHtml(tradeGroups, idx);", self.src)
         self.assertIn("html += drawingCrossTooltipHtml(idx, k.close);", self.src)
-        self.assertIn("function tradeTipsHtml(dates, idx)", self.src)
+        self.assertIn("function tradeTipsHtml(tradeGroups, idx)", self.src)
 
     def test_pattern_items_carry_name_value_and_hide_label(self):
         block = self._marks_block()

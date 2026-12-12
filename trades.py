@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import secrets
 import sqlite3
 from contextlib import closing
@@ -165,6 +166,8 @@ CREATE TABLE IF NOT EXISTS trades (
     quantity     INTEGER NOT NULL,        -- 数量/股数
     entry_date   TEXT NOT NULL,           -- YYYY-MM-DD
     exit_date    TEXT,                    -- YYYY-MM-DD
+    entry_time   TEXT,                    -- 交易所当地时间 HH:MM 或 HH:MM:SS
+    exit_time    TEXT,
     entry_reason TEXT NOT NULL,
     entry_note   TEXT,
     exit_reason  TEXT,                    -- open 时为空
@@ -436,6 +439,8 @@ def init_db(db_path=None):
         if "repo_days" not in tcols:
             conn.execute("ALTER TABLE trades ADD COLUMN repo_days INTEGER")
         for col, decl in (
+            ("entry_time", "TEXT"),
+            ("exit_time", "TEXT"),
             ("atr_n", "REAL"),
             ("ch_asof", "TEXT"),
             ("ch_stop", "REAL"),
@@ -1633,6 +1638,56 @@ def _today_iso():
     return _now().date().isoformat()
 
 
+def _clean_trade_time(value, label):
+    """保留录入精度；旧批次允许的一位数字时、分、秒补零。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None, None
+    raw = value.strip() if isinstance(value, str) else ""
+    if re.fullmatch(r"[0-9]{4}(?:[0-9]{2})?", raw):
+        parts = [raw[i:i + 2] for i in range(0, len(raw), 2)]
+    elif re.fullmatch(r"[0-9]{1,2}(?::[0-9]{1,2}){1,2}", raw):
+        parts = raw.split(":")
+    else:
+        parts = []
+    if not parts or any(int(part) >= cap for part, cap in zip(parts, (24, 60, 60))):
+        return None, f"{label}无效 (格式 HH:MM 或 HH:MM:SS)"
+    return ":".join(part.zfill(2) for part in parts), None
+
+
+def _leg_chronology(leg):
+    # 09:35 与 09:35:00 属同一时刻，其次按入库笔序；没有 id 时 sorted 保留原序。
+    clock, _ = _clean_trade_time(leg.get("time"), "时间")
+    stamp = clock or "00:00"
+    if len(stamp) == 5:
+        stamp += ":00"
+    return leg["date"], stamp, leg.get("id", 0)
+
+
+def _ordered_batch_legs(legs):
+    """返回核算顺序。旧顺序出现负持仓时，用当天原笔序定位未填时间的明细。"""
+    days = {}
+    for leg in legs:
+        days.setdefault(leg["date"], []).append(leg)
+    ordered = []
+    held = 0
+    for day in sorted(days):
+        original = days[day]
+        chronological = sorted(original, key=_leg_chronology)
+        oversold = False
+        for leg in chronological:
+            held += leg["quantity"] if leg["side"] == "buy" else -leg["quantity"]
+            if held < 0:
+                oversold = True
+        # 每日净变动与日内笔序无关，held 已含次日结转。保留能正常核算的旧批次成本。
+        if oversold and any(not leg.get("time") for leg in original):
+            # 数据库 id 递增即原笔序；未入库的草稿已经从第 1 笔排起。
+            recorded = sorted(original, key=lambda leg: leg.get("id", 0))
+            timed = iter(leg for leg in chronological if leg.get("time"))
+            chronological = [next(timed) if leg.get("time") else leg for leg in recorded]
+        ordered.extend(chronological)
+    return ordered
+
+
 def _reject_future_date(date_str, label="日期"):
     """未来日返回错误文案，否则 None。"""
     if date_str > _today_iso():
@@ -1902,6 +1957,9 @@ def _clean_batch(data, existing=None):
     raw_legs = merged.get("legs")
     if not isinstance(raw_legs, list) or not raw_legs:
         return None, "批次交易至少需要一笔"
+    if existing and data.get("legs") is None:
+        # 未传明细的局部更新复用数据库笔序；校验入口按编辑器的反向笔序处理。
+        raw_legs = list(reversed(raw_legs))
 
     legs = []
     has_buy = False
@@ -1931,11 +1989,9 @@ def _clean_batch(data, existing=None):
         fut = _reject_future_date(date_str, f"第{leg_no}笔日期")
         if fut:
             return None, fut
-        time_str = s(leg.get("time")) or None
-        if time_str is not None:
-            parts = time_str.split(":")
-            if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
-                return None, f"第{leg_no}笔时间无效 (格式 HH:MM 或 HH:MM:SS)"
+        time_str, err = _clean_trade_time(leg.get("time"), f"第{leg_no}笔时间")
+        if err:
+            return None, err
         if side == "buy":
             has_buy = True
         legs.append({
@@ -1971,13 +2027,9 @@ def _clean_batch(data, existing=None):
     # 理由展示与入库均按笔数, 不按日期/时间重排 (同日同时也保持笔数).
     # 超卖/持仓滚动仍按实际日期时间校验.
     legs.reverse()
-    chrono = sorted(
-        enumerate(legs),
-        key=lambda pair: (pair[1]["date"], pair[1]["time"] or "00:00:00", pair[0]),
-    )
     held = 0
     cost_total = 0.0
-    for _i, leg in chrono:
+    for leg in _ordered_batch_legs(legs):
         if leg["side"] == "buy":
             held += leg["quantity"]
             cost_total += leg["price"] * leg["quantity"]
@@ -1995,7 +2047,7 @@ def _clean_batch(data, existing=None):
     # 买入/卖出理由字段均以该侧笔数最前一笔为准
     first_sell = sells[0] if sells else None
     # 末卖日取日历上最后一笔卖出 (与笔数序无关)
-    last_sell_by_date = max(sells, key=lambda l: (l["date"], l["time"] or "")) if sells else None
+    last_sell_by_date = max(sells, key=_leg_chronology) if sells else None
 
     clean = {
         "symbol": symbol,
@@ -2044,7 +2096,7 @@ def _clean(data, existing=None):
     if existing:
         merged.update(existing)
     for k, v in data.items():
-        if v is not None or k == "model_id" or k in _RISK_KEYS:
+        if v is not None or k in ("model_id", "entry_time", "exit_time") or k in _RISK_KEYS:
             merged[k] = v
 
     def s(v):
@@ -2078,6 +2130,9 @@ def _clean(data, existing=None):
     entry_date = _canonical_date(s(merged.get("entry_date", "")))
     if not entry_date:
         return None, "买入日期无效 (格式 YYYY-MM-DD)"
+    entry_time, err = _clean_trade_time(merged.get("entry_time"), "买入时间")
+    if err:
+        return None, err
     fut = _reject_future_date(entry_date, "买入日期")
     if fut:
         return None, fut
@@ -2109,6 +2164,7 @@ def _clean(data, existing=None):
         "entry_price": entry_price,
         "quantity": quantity,
         "entry_date": entry_date,
+        "entry_time": entry_time,
         "entry_reason": entry_reason,
         "entry_note": entry_note,
         "model_id": model_id,
@@ -2148,6 +2204,9 @@ def _clean(data, existing=None):
         exit_date = _canonical_date(s(merged.get("exit_date", "")))
         if not exit_date:
             return None, "卖出日期无效 (格式 YYYY-MM-DD)"
+        exit_time, err = _clean_trade_time(merged.get("exit_time"), "卖出时间")
+        if err:
+            return None, err
         if exit_date < entry_date:
             return None, "卖出日期不能早于买入日期"
         fut = _reject_future_date(exit_date, "卖出日期")
@@ -2164,6 +2223,7 @@ def _clean(data, existing=None):
         clean.update({
             "exit_price": exit_price,
             "exit_date": exit_date,
+            "exit_time": exit_time,
             "exit_reason": exit_reason,
             "exit_note": exit_note,
         })
@@ -2176,6 +2236,16 @@ def _clean(data, existing=None):
         })
 
     return clean, None
+
+
+def _leg_from_row(row):
+    leg = dict(row)
+    if leg.get("time"):
+        # 早期校验使用 strptime，允许 9:3:2 并原样入库。读出即补零，保留秒精度。
+        clock, error = _clean_trade_time(leg["time"], "时间")
+        if not error:
+            leg["time"] = clock
+    return leg
 
 
 def attach_batch_legs(conn, rows):
@@ -2191,7 +2261,7 @@ def attach_batch_legs(conn, rows):
             "SELECT trade_id,id,side,price,quantity,date,time,reason,note FROM trade_legs "
             f"WHERE trade_id IN ({placeholders}) ORDER BY trade_id,id", group
         ):
-            item = dict(leg)
+            item = _leg_from_row(leg)
             batches[item.pop("trade_id")]["legs"].append(item)
 
 
@@ -2204,7 +2274,7 @@ def _get_legs(trade_id):
             "FROM trade_legs WHERE trade_id=? ORDER BY id",
             (trade_id,),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [_leg_from_row(r) for r in rows]
     finally:
         conn.close()
 
@@ -2225,7 +2295,7 @@ def _batch_metrics(symbol, legs, fee_config):
       - cost_price = 买入均价 Σ(价×量)/Σ量, 不随卖出更新 —— 与 avg_cost 是两个概念,
         仅作"平均买入价"展示用, 勿当作移动加权成本。
     """
-    legs = sorted(legs, key=lambda l: (l["date"], l["time"] or "", l.get("id", 0)))
+    legs = _ordered_batch_legs(legs)
     held = 0
     cost_total = 0.0
     realized = 0.0
@@ -2291,7 +2361,7 @@ def _batch_metrics(symbol, legs, fee_config):
     }
 
 
-def _t_stats(legs):
+def _t_stats(legs, start=None, end=None):
     """做T统计: 同日既有买又有卖记一次做T (机械定义, 不要求先有底仓)。
 
     正T = 当日首腿为买; 反T = 当日首腿为卖。
@@ -2299,10 +2369,10 @@ def _t_stats(legs):
     返回 {count, positive, reverse, success, success_rate, pnl}。
     """
     days = {}
-    for leg in legs:
-        days.setdefault(leg["date"], []).append(leg)
-    for ls in days.values():
-        ls.sort(key=lambda l: (l["time"] or "", l.get("id", 0)))
+    for leg in _ordered_batch_legs(legs):
+        day = leg["date"]
+        if (start is None or day >= start) and (end is None or day <= end):
+            days.setdefault(day, []).append(leg)
 
     count = 0
     positive = 0
@@ -2490,6 +2560,7 @@ def get_trade(user_id, tid):
 
 _CHART_TRADE_FIELDS = (
     "id", "type", "status", "entry_date", "exit_date", "entry_price", "exit_price", "quantity",
+    "entry_time", "exit_time",
     "model_id", "atr_n", "take_profit", "breakeven", "stop_loss", "ch_asof", "ch_stop",
     "ch_armed", "ch_close", "ch_reason", "ch_held", "ch_entry_scale", "ch_basis_verified",
 )
@@ -2503,10 +2574,10 @@ def _chart_trades(conn, rows):
         for row in batches.values():
             row["legs"] = []
         for leg in conn.execute(
-            "SELECT trade_id, side, price, quantity, date FROM trade_legs "
+            "SELECT trade_id, side, price, quantity, date, time FROM trade_legs "
             f"WHERE trade_id IN ({placeholders}) ORDER BY id", list(batches),
         ):
-            item = dict(leg)
+            item = _leg_from_row(leg)
             batches[item.pop("trade_id")]["legs"].append(item)
         for row in batches.values():
             buys = [leg for leg in row["legs"] if leg["side"] == "buy"]
@@ -2652,8 +2723,8 @@ def try_create_trade(user_id, data):
             "INSERT INTO trades(user_id, symbol, name, status, entry_price, exit_price, "
             "quantity, entry_date, exit_date, entry_reason, entry_note, exit_reason, "
             "exit_note, model_id, type, take_profit, stop_loss, breakeven, atr_n, repo_days, "
-            "created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "entry_time, exit_time, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 user_id, clean["symbol"], clean["name"], clean["status"],
                 clean["entry_price"], clean["exit_price"], clean["quantity"],
@@ -2662,6 +2733,7 @@ def try_create_trade(user_id, data):
                 clean["model_id"], clean.get("type", "simple"),
                 clean.get("take_profit"), clean.get("stop_loss"), clean.get("breakeven"),
                 clean.get("atr_n"), clean.get("repo_days"),
+                clean.get("entry_time"), clean.get("exit_time"),
                 now, now,
             ),
         )
@@ -2695,7 +2767,7 @@ def try_update_trade(user_id, tid, data):
             "UPDATE trades SET symbol=?, name=?, status=?, entry_price=?, exit_price=?, "
             "quantity=?, entry_date=?, exit_date=?, entry_reason=?, entry_note=?, "
             "exit_reason=?, exit_note=?, model_id=?, type=?, "
-            "take_profit=?, stop_loss=?, breakeven=?, atr_n=?, repo_days=?, updated_at=? "
+            "take_profit=?, stop_loss=?, breakeven=?, atr_n=?, repo_days=?, entry_time=?, exit_time=?, updated_at=? "
             "WHERE id=? AND user_id=?",
             (
                 clean["symbol"], clean["name"], clean["status"], clean["entry_price"],
@@ -2705,6 +2777,7 @@ def try_update_trade(user_id, tid, data):
                 clean.get("type", "simple"),
                 clean.get("take_profit"), clean.get("stop_loss"), clean.get("breakeven"),
                 clean.get("atr_n"), clean.get("repo_days"),
+                clean.get("entry_time"), clean.get("exit_time"),
                 _now_iso(), tid, user_id,
             ),
         )
