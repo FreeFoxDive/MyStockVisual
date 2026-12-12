@@ -1,7 +1,8 @@
 /* The host and the trades iframe share an isolated loopback origin. */
 (async function () {
   const frame = document.getElementById('viewport');
-  const trade = (await (await fetch('/api/trades')).json()).trades[0];
+  const scenario = frame.dataset.scenario;
+  const progress = step => console.info('[batch-trade]', scenario, Math.round(performance.now()), step);
   const assert = (ok, label) => { if (!ok) throw new Error(label); };
   const pause = () => new Promise(resolve => setTimeout(resolve, 20));
 
@@ -12,6 +13,9 @@
   }
 
   async function exercise(width, height) {
+    progress('加载离线交易样本');
+    const trade = (await (await fetch('/api/trades')).json()).trades[0];
+    progress('加载交易页面');
     frame.width = width;
     frame.height = height;
     const loaded = new Promise(resolve => { frame.onload = resolve; });
@@ -108,64 +112,6 @@
     assert(models.map(cell => cell.textContent).join(',') === '趋势模型,历史模型,—,—,无',
       '交易记录模型列只显示模型名，无模型仍显示原占位');
 
-    const tradeFetch = win.fetch;
-    let feePuts = 0, rejectFees;
-    win.fetch = (url, options) => {
-      if (url !== '/api/fees' || options?.method !== 'PUT') return tradeFetch(url, options);
-      feePuts++;
-      return new Promise(resolve => {
-        rejectFees = () => resolve(win.Response.json({error: '费率保存失败'}, {status: 503}));
-      });
-    };
-    get('#btn-fees').click();
-    const feeMask = get('#fee-modal-mask');
-    const feeSave = get('#fee-modal-mask .primary');
-    assert(centered(feeMask.querySelector('.modal')) && viewportButton(feeSave), '费率设置居中');
-    feeSave.click();
-    feeSave.click();
-    key('Escape');
-    assert(feePuts === 1 && feeMask.open, '保存期间不能关闭或重复提交费率');
-    rejectFees();
-    await waitFor(() => get('#fee-err').textContent.includes('费率保存失败'), '费率错误显示在表单内');
-    get('#fee-modal-mask .modal-close').click();
-    assert(!feeMask.open, '费率保存失败后可关闭');
-    win.fetch = tradeFetch;
-
-    if (width === 390) {
-      const remove = actions[0].closest('tr').querySelector('.danger');
-      const deleted = [];
-      win.fetch = (url, options) => {
-        if (options?.method !== 'DELETE') return tradeFetch(url, options);
-        deleted.push(url);
-        return Promise.resolve(win.Response.json({error: '测试拦截删除'}, {status: 409}));
-      };
-      // 让原按钮与居中确认框的危险按钮重叠，复现同一坐标 80ms 内连点。
-      remove.click();
-      const ok = get('#visual-dialog .primary');
-      const target = ok.getBoundingClientRect();
-      key('Escape');
-      assert(!get('#visual-dialog').open, '保护期间可以立即取消');
-      const trigger = remove.getBoundingClientRect();
-      win.scrollBy(0, trigger.y + trigger.height / 2 - target.y - target.height / 2);
-      const rect = remove.getBoundingClientRect();
-      const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
-      assert(doc.elementFromPoint(x, y) === remove, '首次点击命中删除交易');
-      remove.click();
-      await new Promise(resolve => setTimeout(resolve, 80));
-      const box = ok.getBoundingClientRect();
-      assert(x > box.left && x < box.right && y > box.top && y < box.bottom, '确认与原按钮位置重叠');
-      doc.elementFromPoint(x, y).click();
-      await pause();
-      assert(get('#visual-dialog').open && ok.disabled && !deleted.length, '连点不能确认删除');
-      await waitFor(() => !ok.disabled && doc.elementFromPoint(x, y) === ok, '保护结束可正常确认');
-      ok.click();
-      await waitFor(() => get('#visual-dialog[open][data-tone=error]'), '接口错误显示');
-      assert(deleted.join() === '/api/trades/' + trade.id, '确认只发一次删除');
-      key('Escape');
-      win.scrollTo(0, 0);
-      win.fetch = tradeFetch;
-    }
-
     function checkProfit(row, values, bounds, offset) {
       const profit = row.querySelector('[data-label="盈亏"], [data-label="净收益"]');
       const actionsCell = row.querySelector('.row-actions');
@@ -192,7 +138,7 @@
       }
     }
 
-    if (width === 1280) {
+    if (scenario === 'layout') {
       const wrap = get('#trade-tbody').closest('.table-wrap');
       const charts = [...doc.querySelectorAll('.chart')];
       const cards = [...doc.querySelectorAll('#stat-cards .card')];
@@ -201,6 +147,7 @@
       assert(profitHeader.textContent === '盈亏' && profitHeader.nextElementSibling === actionsHeader,
         '盈亏表头在操作表头左侧');
       for (const viewWidth of [2160, 1920, 1600, 1440, 1366, 1280, 1200, 1199, 1024, 900, 840, 768, 1024, 641, 640, 390, 320]) {
+        progress('检查列表和图表宽度 ' + viewWidth);
         frame.width = viewWidth;
         await waitFor(() => win.innerWidth === viewWidth && charts.every(chart =>
           Math.abs(chart.querySelector('canvas')?.clientWidth - chart.clientWidth) <= 1),
@@ -260,11 +207,69 @@
             viewWidth + 'px 长标的名称省略且保留全称');
         }
       }
-      frame.width = width;
-      wrap.scrollLeft = 0;
-      win.scrollTo(0, 0);
-      await pause();
+      return;
     }
+
+    progress('费率设置与删除保护');
+    const tradeFetch = win.fetch;
+    let feePuts = 0, rejectFees;
+    win.fetch = (url, options) => {
+      if (url !== '/api/fees' || options?.method !== 'PUT') return tradeFetch(url, options);
+      feePuts++;
+      return new Promise(resolve => {
+        rejectFees = () => resolve(win.Response.json({error: '费率保存失败'}, {status: 503}));
+      });
+    };
+    get('#btn-fees').click();
+    const feeMask = get('#fee-modal-mask');
+    const feeSave = get('#fee-modal-mask .primary');
+    assert(centered(feeMask.querySelector('.modal')) && viewportButton(feeSave), '费率设置居中');
+    feeSave.click();
+    feeSave.click();
+    key('Escape');
+    assert(feePuts === 1 && feeMask.open, '保存期间不能关闭或重复提交费率');
+    rejectFees();
+    await waitFor(() => get('#fee-err').textContent.includes('费率保存失败'), '费率错误显示在表单内');
+    get('#fee-modal-mask .modal-close').click();
+    assert(!feeMask.open, '费率保存失败后可关闭');
+    win.fetch = tradeFetch;
+
+    if (width === 390) {
+      const remove = actions[0].closest('tr').querySelector('.danger');
+      const deleted = [];
+      win.fetch = (url, options) => {
+        if (options?.method !== 'DELETE') return tradeFetch(url, options);
+        deleted.push(url);
+        return Promise.resolve(win.Response.json({error: '测试拦截删除'}, {status: 409}));
+      };
+      // 让原按钮与居中确认框的危险按钮重叠，复现同一坐标 80ms 内连点。
+      remove.click();
+      const ok = get('#visual-dialog .primary');
+      const target = ok.getBoundingClientRect();
+      key('Escape');
+      assert(!get('#visual-dialog').open, '保护期间可以立即取消');
+      const trigger = remove.getBoundingClientRect();
+      win.scrollBy(0, trigger.y + trigger.height / 2 - target.y - target.height / 2);
+      const rect = remove.getBoundingClientRect();
+      const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+      assert(doc.elementFromPoint(x, y) === remove, '首次点击命中删除交易');
+      remove.click();
+      await new Promise(resolve => setTimeout(resolve, 80));
+      const box = ok.getBoundingClientRect();
+      assert(x > box.left && x < box.right && y > box.top && y < box.bottom, '确认与原按钮位置重叠');
+      doc.elementFromPoint(x, y).click();
+      await pause();
+      assert(get('#visual-dialog').open && ok.disabled && !deleted.length, '连点不能确认删除');
+      await waitFor(() => !ok.disabled && doc.elementFromPoint(x, y) === ok, '保护结束可正常确认');
+      ok.click();
+      await waitFor(() => get('#visual-dialog[open][data-tone=error]'), '接口错误显示');
+      assert(deleted.join() === '/api/trades/' + trade.id, '确认只发一次删除');
+      key('Escape');
+      win.scrollTo(0, 0);
+      win.fetch = tradeFetch;
+    }
+
+    progress('查阅和解锁');
     const reasonCells = [...actions[0].closest('tr').querySelectorAll('.reason-cell')];
     assert(reasonCells.every(el => el.querySelectorAll('.reason-line').length === 2 &&
       /另有 38 笔/.test(el.textContent)), '每侧只预览前两笔非空理由');
@@ -378,6 +383,7 @@
     header(third).click();
     assert(!visible(field(third, 'quantity')) && header(third).textContent.includes('200'), '收起后摘要已更新');
     header(third).click();
+    progress('80 笔核对、保存和重试');
     const previousScroll = list.scrollTop;
     assert(previousScroll > 0 && viewportButton(review), '浏览旧笔时不用再滚动即可核对');
     const oldRect = review.getBoundingClientRect();
@@ -428,6 +434,7 @@
     get('.row-actions button').click();
     await unlock();
     get('.legs-toolbar button').click();
+    progress('增删明细、风控和新建批次');
     const added = rows()[0];
     assert(rows().length === 81 && visible(field(added, 'price')) && list.scrollTop === 0,
       '新增一笔自动在顶部展开');
@@ -472,6 +479,7 @@
     expectedMethod = 'PUT';
     get('.row-actions button').click();
     await unlock();
+    progress('批次转单笔');
     const simpleType = get('input[name="t-type"][value="simple"]');
     simpleType.click();
     fillSimple();
@@ -497,6 +505,7 @@
     await selectStock();
     fillSimple();
     assert(!visible(review) && visible(get('#trade-save')), '普通新建单笔显示原保存按钮');
+    progress('成交时间和按价选分钟');
     const time = get('#t-entry-time');
     const lookup = time.closest('.trade-time-field').querySelector('.minute-lookup');
     assert(minuteReads === 0, '查看长批次不取分钟行情');
@@ -563,6 +572,7 @@
     get('.row-actions button').click();
     await unlock();
     get('input[name="t-type"][value="reverse_repo"]').click();
+    progress('批次转逆回购');
     const repoCode = get('#t-repo-code');
     repoCode.value = '204001.SH';
     repoCode.dispatchEvent(new win.Event('change', {bubbles: true}));
@@ -585,11 +595,13 @@
 
   let result = {ok: true};
   try {
-    await exercise(1280, 800);
-    await exercise(390, 844);
+    if (scenario === 'mobile') await exercise(390, 844);
+    else if (scenario === 'desktop' || scenario === 'layout') await exercise(1280, 800);
+    else throw new Error('未知测试场景 ' + scenario);
   } catch (error) {
-    result = {width: frame.width, error: String(error.stack || error)};
+    result = {scenario, width: frame.width, error: String(error.stack || error)};
   }
+  progress('上报结果');
   await fetch('/result', {method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(result)});
 })();

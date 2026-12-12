@@ -15,6 +15,8 @@ TEST_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TEST_DIR))
 from test_chart_browser import QuietHandler, chrome_binary, wait_for_browser
 
+BROWSER_TIMEOUT_SECONDS = 45
+
 
 class BatchTradeBrowserTest(unittest.TestCase):
     def test_long_batch_review_and_save(self):
@@ -49,7 +51,7 @@ class BatchTradeBrowserTest(unittest.TestCase):
         records = [trade, simple, repo, {**repo, "id": 76, "exit_date": "2099-01-01"},
                    {**simple, "id": 77, "status": "open", "exit_date": None, "exit_price": None,
                     "model_id": None, "pnl": None, "return_pct": None}]
-        self.run_page("batch_trade_browser.js", {
+        data = {
             "auth/me": {"username": "offline"},
             "models": [
                 {"id": 1, "name": "趋势模型", "active": True, "hold_days": 10},
@@ -63,7 +65,11 @@ class BatchTradeBrowserTest(unittest.TestCase):
             },
             "trades": {"trades": records, "total": len(records)},
             "search": {"results": [{"name": trade["name"], "symbol": trade["symbol"]}]},
-        })
+        }
+        # 布局巡检和两轮 80 笔编辑各自计时，避免慢速 CI 上累计用时耗尽同一个限额。
+        for scenario in ("layout", "desktop", "mobile"):
+            with self.subTest(scenario=scenario):
+                self.run_page("batch_trade_browser.js", data, scenario=scenario)
 
     def test_shared_dialogs(self):
         self.run_page("dialog_browser.js", {
@@ -76,7 +82,7 @@ class BatchTradeBrowserTest(unittest.TestCase):
             },
         })
 
-    def run_page(self, script, data):
+    def run_page(self, script, data, *, scenario="dialogs"):
         chrome = chrome_binary()
         if not chrome:
             if os.getenv("VISUAL_REQUIRE_CHROME") == "1":
@@ -90,7 +96,7 @@ class BatchTradeBrowserTest(unittest.TestCase):
         @app.get("/")
         def host():
             return ('<!doctype html><meta charset="utf-8"><title>Batch trade test</title>'
-                    '<iframe id="viewport" style="border:0" width="1280" height="800"></iframe>'
+                    f'<iframe id="viewport" data-scenario="{scenario}" style="border:0" width="1280" height="800"></iframe>'
                     '<script src="/runner.js"></script>')
 
         @app.get("/runner.js")
@@ -114,8 +120,11 @@ class BatchTradeBrowserTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
             flags = ["--headless=new", "--window-size=1440,1000", "--disable-gpu", "--no-first-run",
                      "--no-default-browser-check", "--disable-background-networking", "--no-proxy-server",
+                     "--disable-component-update", "--enable-logging=stderr",
                      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                      f"--user-data-dir={profile}"]
+            if sys.platform.startswith("linux"):
+                flags.append("--disable-dev-shm-usage")
             if hasattr(os, "geteuid") and os.geteuid() == 0:
                 flags.append("--no-sandbox")
             log_path = Path(profile) / "chrome.log"
@@ -123,13 +132,20 @@ class BatchTradeBrowserTest(unittest.TestCase):
                     [chrome, *flags, f"http://127.0.0.1:{server.server_port}/"],
                     stdout=subprocess.DEVNULL, stderr=log) as browser:
                 try:
-                    completed = wait_for_browser(finished, browser, 35)
+                    completed = wait_for_browser(finished, browser, BROWSER_TIMEOUT_SECONDS)
+                    status = browser.poll()
                 finally:
-                    browser.terminate()
-                    try:
-                        browser.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        browser.kill()
-            self.assertTrue(completed, f"浏览器用例未返回 (exit {browser.returncode})\n"
-                            + log_path.read_bytes()[-2500:].decode(errors="replace"))
-            self.assertEqual(results, [{"ok": True}])
+                    if browser.poll() is None:
+                        browser.terminate()
+                        try:
+                            browser.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            browser.kill()
+                            browser.wait()
+            if not completed:
+                reason = (f"等待结果超过 {BROWSER_TIMEOUT_SECONDS} 秒" if status is None
+                          else f"浏览器提前退出 (exit {status})")
+                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                console = [line for line in lines if "CONSOLE" in line]
+                self.fail(f"{script} [{scenario}] {reason}\n" + "\n".join((console or lines)[-10:]))
+            self.assertEqual(results, [{"ok": True}], scenario)
