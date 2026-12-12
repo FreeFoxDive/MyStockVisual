@@ -9767,7 +9767,8 @@ function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTi
           ? Drawings.HANDLE_R + (STATE.draw.selectedPoint === i ? 5 : 1) : 0;
         c2.save();
         c2.lineCap = 'butt';
-        for (const { line, index, dir, kind, dashOffset } of highlights) {
+        for (const highlight of highlights) {
+          const { line, index, dir, kind, dashOffset } = highlight;
           paintPolyAccent(c2, line, kind, dir > 0 ? colors.up : colors.down, width, dashOffset, P, ctx,
             candleWidth, inset(index), inset(index + 1));
         }
