@@ -798,6 +798,11 @@ bars[6].macd_dif = -0.125;
 bars[2].macd_dif = Infinity;
 out.missingReference = at(5);
 bars[2].macd_dif = 0.375;
+bars[5].macd_hist = 7;
+out.difOnly = at(5);
+line.points.reverse();
+out.reversedDif = at(5);
+line.points.reverse();
 bars[5].macd_hist = null;
 out.missingArea = at(5);
 line.points[3] = {t: null, off: 2, p: 16};
@@ -807,10 +812,10 @@ process.stdout.write(JSON.stringify(out));
         out = run_drawings_js(script)
         self.assertEqual((out["top"]["dif"], out["top"]["base"], out["top"]["result"]), (-.125, .375, True))
         self.assertIn("顶背离", out["top"]["html"])
-        self.assertEqual(out["top"]["accent"], {"dir": 1, "doubleDivergence": True})
+        self.assertEqual(out["top"]["accent"], {"dir": 1, "kind": "double"})
         self.assertIn("本段终点 DIF -0.125　第 1 段终点 DIF 0.375　差值 -0.500", out["top"]["html"])
         self.assertIn("底背离", out["bottom"]["html"])
-        self.assertEqual(out["bottom"]["accent"], {"dir": -1, "doubleDivergence": True})
+        self.assertEqual(out["bottom"]["accent"], {"dir": -1, "kind": "double"})
         self.assertIn("本段终点 DIF -0.100　第 2 段终点 DIF -0.321　差值 +0.221", out["bottom"]["html"])
         self.assertIn("无可比线段", out["first"]["html"])
         self.assertIn("本段终点 DIF 0.375", out["first"]["html"])
@@ -830,11 +835,14 @@ process.stdout.write(JSON.stringify(out));
         self.assertIn("顶背离", out["missingArea"]["html"])
         for key in ("top", "bottom", "rawPrecision"):
             self.assertIn("双背驰", out[key]["html"])
-        for key in ("first", "equalPrice", "equalDif", "missingCurrent", "missingReference", "missingArea", "future"):
+        for key in ("first", "equalPrice", "equalDif", "missingCurrent", "missingReference", "missingArea", "difOnly", "reversedDif", "future"):
             self.assertNotIn("双背驰", out[key]["html"])
         for key in ("equalDif", "missingCurrent", "missingReference"):
-            self.assertEqual(out[key]["accent"], {"dir": 1, "doubleDivergence": False})
-        for key in ("first", "equalPrice", "missingArea", "future"):
+            self.assertEqual(out[key]["accent"], {"dir": 1, "kind": "area"})
+        self.assertEqual(out["difOnly"]["area"], 0)
+        for key in ("difOnly", "reversedDif", "missingArea"):
+            self.assertEqual(out[key]["accent"], {"dir": 1, "kind": "dif"})
+        for key in ("first", "equalPrice", "future"):
             self.assertNotIn("accent", out[key])
 
     def test_zhongshu_divergence_uses_nearest_eligible_segment_in_time(self):
@@ -869,8 +877,8 @@ process.stdout.write(JSON.stringify(out));
         self.assertEqual(out["inside"], [5, 3, .75, True, .75, True])
         self.assertEqual(out["outside"], [7, 1, .75, False, .8, True])
         self.assertEqual(out["ordinary"], [7, 5, 0, False, .3, False])
-        self.assertEqual(out["accents"], [[5, {"dir": 1, "doubleDivergence": True}],
-                                          [7, {"dir": 1, "doubleDivergence": True}]])
+        self.assertEqual(out["accents"], [[5, {"dir": 1, "kind": "double"}],
+                                          [7, {"dir": 1, "kind": "double"}]])
         self.assertEqual(out["noReference"], [3, None, None, False, None, None])
         self.assertEqual(out["reverse"], [out["inside"], out["outside"]])
         self.assertEqual(out["incomplete"], [7, 1, None, False, .8, True])

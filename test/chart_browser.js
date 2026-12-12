@@ -4,6 +4,89 @@ window.addEventListener('load', async () => {
   const a = '600000.SH', b = '600001.SH';
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const assert = (ok, message) => { if (!ok) throw Error(message); };
+  function checkAccentPixels() {
+    // 在 4 倍画布上分别采样原线和加宽部分，避免抗锯齿影响边界判断。
+    const cv = document.createElement('canvas');
+    cv.width = 440; cv.height = 80;
+    const pen = cv.getContext('2d', { willReadFrequently: true });
+    pen.scale(4, 4);
+    const P = { x: i => 24 + 30 * i, idxAt: x => (x - 24) / 30, y: p => 20 - p };
+    const bars = [{ high: 16, low: 4, open: 14, close: 13 }, { high: 16, low: 4, open: 8, close: 12 }];
+    function draw(kind, start, end, offset = null, candles = [], head = 0, tail = 0) {
+      pen.clearRect(0, 0, 110, 20);
+      paintPolyAccent(pen, [start, 10, end, 10], kind, '#fff', 2, offset, P,
+        { bars: candles, n: candles.length }, 12, head, tail);
+      const pixels = pen.getImageData(0, 0, cv.width, cv.height).data;
+      return (x, y = 10) => pixels[(4 * y * cv.width + 4 * x) * 4 + 3] > 0;
+    }
+    for (const [start, end] of [[0, 110], [110, 0]]) {
+      const bare = draw('double', start, end), crossed = draw('double', start, end, null, bars);
+      for (let x = 0; x < 110; x++) {
+        assert(bare(x) === crossed(x), 'narrowing preserves phase through wick and body');
+      }
+    }
+    const crossed = draw('double', 0, 110, null, bars);
+    for (const x of [24, 54, 56.75]) {
+      assert(crossed(x) && !crossed(x, 11), 'wick and body use only the original width');
+    }
+    assert(crossed(2, 11) && crossed(68, 11), 'pair widens again in empty space');
+    const short = draw('double', 0, 9);
+    assert(short(1) && !short(4) && short(7), 'short segment fits a pair');
+    const single = draw('dif', 0, 15);
+    assert(!single(1) && single(7) && !single(13), 'one centered DIF mark on short line');
+    // 实体内两档都收窄到原宽。极短实线和虚线末尾的实线节仍应能凭纹长区分。
+    for (const [start, end, phase] of [[54, 56.5, null], [48, 56, 4], [44, 54, 3]]) {
+      const dif = draw('dif', start, end, phase, bars);
+      const area = draw('area', start, end, phase, bars);
+      const left = phase == null ? start : start + 10 - phase;
+      const mid = (left + end) / 2;
+      assert(dif(mid) && area(mid) && !dif(left) && area(left), 'DIF is shorter than area on tiny strokes');
+      assert(!dif(mid, 11) && !area(mid, 11), 'tiny strokes stay narrow over candles');
+      if (phase != null) assert(!dif(left - 1) && !area(left - 1), 'tiny strokes respect dash gap');
+    }
+    for (const kind of ['dif', 'area', 'double']) {
+      const selected = draw(kind, 0, 28, 59, bars, 6, 10);
+      assert(selected(12.75) && !selected(8) && !selected(17.5), 'handle insets preserve the base dash phase');
+      for (const length of [9, 110]) {
+        const dashed = draw(kind, 0, length, 57, bars);
+        assert(dashed(4.75), 'first visible dash contains a mark');
+        for (let x = 0; x < length; x++) {
+          if ((x + 7) % 10 >= 6) assert(!dashed(x), 'base dash gap stays clear');
+        }
+      }
+    }
+  }
+  function checkSelectedAccentPixels() {
+    const bars = [3, -2, 5, -4, 1, 7, 1].map((macd_hist, i) => ({
+      date: '2026-10-0' + (i + 1), open: 1, close: 1, high: 1, low: 1, macd_hist, macd_dif: i === 2 ? 0.5 : 1,
+    }));
+    const ctx = { bars, n: bars.length, dateMap: Drawings.buildDateIndexMap(bars) };
+    const line = Drawings.createDrawing('poly', [5, 10, 7, 13].map((p, i) =>
+      Drawings.pointFromIdx(2 * i, p, ctx.dateMap, ctx.n)));
+    const cv = document.createElement('canvas');
+    const pen = cv.getContext('2d', { willReadFrequently: true });
+    for (const dpr of [1, 2, 4]) {
+      cv.width = 140 * dpr; cv.height = 90 * dpr;
+      pen.scale(dpr, dpr);
+      // 第三段的水平、垂直跨度分别是 length 的 0.8 和 0.6 倍。
+      for (const length of [19, 20, 22, 25, 27, 28, 29, 30, 31, 32, 33, 34]) {
+        const P = { x: i => 12 + length * 0.4 * i, idxAt: x => (x - 12) / (0.4 * length),
+          y: p => 80 - length * 0.1 * p, grid: { left: 0, right: 140, top: 0, bottom: 90 } };
+        const pixels = kind => {
+          bars[5].macd_hist = kind === 'area' ? -1 : 7;
+          bars[6].macd_dif = kind === 'dif' ? 0.3 : 1;
+          pen.clearRect(0, 0, 140, 90);
+          paintDrawing(pen, line, P, ctx, true, [], [], [], [], false);
+          return pen.getImageData((P.x(5) - 2) * dpr, (P.y(10) - 2) * dpr, 4 * dpr, 4 * dpr).data;
+        };
+        const plain = pixels('plain');
+        for (const kind of ['dif', 'area']) {
+          assert(pixels(kind).some((v, i) => Math.abs(v - plain[i]) > 20),
+            kind + ' mark visible between selected handles at ' + length + 'px, DPR ' + dpr);
+        }
+      }
+    }
+  }
   const continuedDates = [1, 2, 3, 6, 9, 11, 13].map(day => `2026-10-${String(day).padStart(2, '0')}`);
   const pointDates = points => points.map(point => point.t).join();
   async function waitFor(condition, label) {
@@ -675,57 +758,58 @@ window.addEventListener('load', async () => {
     }
     tip.remove();
 
+    checkAccentPixels();
+    checkSelectedAccentPixels();
     const ctx = drawCtx(), originalDrawings = STATE.draw.drawings;
-    const accentLine = Drawings.createDrawing('poly', [9.5, 10.4, 9.9, 10.6, 9.4].map((p, i) =>
+    // 第 3、4 段双背离，第 5 段仅 DIF，第 6 段仅面积。
+    const accentLine = Drawings.createDrawing('poly', [9.5, 10.4, 9.9, 10.6, 9.4, 10.7, 9.3].map((p, i) =>
       Drawings.pointFromIdx(2 + i * 2, p, ctx.dateMap, ctx.n)));
     const savedMacd = ctx.bars.map(bar => [bar.macd_hist, bar.macd_dif]);
-    [3, -2, 5, -4, 1, -1, 1, -2, 0].forEach((hist, i) => { ctx.bars[i + 2].macd_hist = hist; });
-    [0.375, -0.321, -0.125, -0.100].forEach((dif, i) => { ctx.bars[4 + i * 2].macd_dif = dif; });
-    const accents = [], highlights = [], doubleLabels = [];
+    [3, -2, 5, -4, 1, -1, 1, -2, 0, 4, 0, -1, 0].forEach((hist, i) => { ctx.bars[i + 2].macd_hist = hist; });
+    [0.375, -0.321, -0.125, -0.100, -0.2, -0.3].forEach((dif, i) => { ctx.bars[4 + i * 2].macd_dif = dif; });
+    const highlights = [], doubleLabels = [];
     const stroke = canvas.stroke, fillLabel = canvas.fillText;
     canvas.stroke = function(...args) {
-      if (this.lineWidth === accentLine.style.width + 6) accents.push(this.strokeStyle);
-      if (this.lineWidth === 1 && this.getLineDash().length === 4) {
-        highlights.push({ color: this.strokeStyle, dash: this.getLineDash().join() });
+      const dash = this.getLineDash().join();
+      if ((dash && dash !== '6,4') || this.lineWidth > 3) {
+        highlights.push({ color: this.strokeStyle, width: this.lineWidth, dash });
       }
       stroke.apply(this, args);
     };
     canvas.fillText = function(label, ...args) {
-      if (label === '双') doubleLabels.push(label);
+      if (String(label).endsWith('双')) doubleLabels.push(label);
       fillLabel.call(this, label, ...args);
     };
     try {
       STATE.draw.drawings = [accentLine];
-      const colorProbe = document.createElement('canvas').getContext('2d');
-      const normalized = color => { colorProbe.strokeStyle = color; return colorProbe.strokeStyle; };
-      const luminance = color => drawingColorLuminance(echarts.color.parse(color));
+      const luminance = color => drawingColorLuminance(echarts.color.parse(color)) + 0.05;
+      const contrast = (a, b) => Math.max(a, b) / Math.min(a, b);
       for (const theme of ['light', 'dark']) {
         applyTheme(theme);
-        for (const lineColor of [C().up, C().down, '#f56c6c']) {
-          accentLine.style.color = lineColor;
-          accents.length = highlights.length = doubleLabels.length = 0;
-          _renderDrawingsNow();
-          assert(!accents.length && highlights.length === 2 && highlights.every(h => h.dash === '5,3,5,9'),
-            'double divergences use the 1px paired marks in both themes');
-          const base = luminance(lineColor) + 0.05;
-          assert(highlights.every(h => {
-            const mark = luminance(h.color) + 0.05;
-            return Math.max(base, mark) / Math.min(base, mark) >= 3;
-          }), 'paired marks retain contrast on matching and near-matching line colors');
-          assert(doubleLabels.length === 2, 'both double divergence labels appear with segment numbers off');
+        for (const color of [...Drawings.PALETTE, C().up, C().down]) {
+          for (const width of [1, 2]) for (const dash of [false, true]) {
+            accentLine.style = { color, width, dash };
+            highlights.length = doubleLabels.length = 0;
+            _renderDrawingsNow();
+            const patterns = dash ? ['3,27', '6,14', '2,2,2,4'] : ['3,25', '6,14', '5,3,5,9'];
+            assert(highlights.every(h => patterns.includes(h.dash) && h.width <= 3), 'no wide glow or extra marks');
+            patterns.forEach((pattern, index) => {
+              const marks = highlights.filter(h => h.dash === pattern);
+              assert(Math.max(...marks.map(h => h.width)) === width + index / 2, 'tier width ' + pattern);
+              assert(new Set(marks.map(h => h.color)).size === (index === 2 ? 2 : 1), 'direction colors ' + pattern);
+            });
+            assert(highlights.every(h => contrast(luminance(h.color), luminance(color)) >= 3
+              && contrast(luminance(h.color), luminance(C().bg)) >= 2), 'mark contrast ' + theme + ' ' + color);
+            assert(doubleLabels.join() === '双,双', 'only doubles have labels with segment numbers off');
+          }
         }
       }
-      ctx.bars[8].macd_dif = ctx.bars[4].macd_dif;
-      accents.length = highlights.length = doubleLabels.length = 0;
+      STATE.draw.polyNumbers = true;
+      doubleLabels.length = 0;
       _renderDrawingsNow();
-      assert(accents.join() === normalized(C().up) && highlights.length === 1 && doubleLabels.length === 1,
-        'histogram-only divergence keeps the existing glow, paired marks and label identify the double');
-      accentLine.style.dash = true;
-      highlights.length = 0;
-      _renderDrawingsNow();
-      assert(highlights.length === 1 && highlights[0].dash === '5,5,5,15',
-        'paired marks on dashed lines follow the original dash period');
+      assert(doubleLabels.join() === '3 双,4 双', 'double labels share the segment number slot');
     } finally {
+      STATE.draw.polyNumbers = false;
       delete canvas.stroke;
       delete canvas.fillText;
       STATE.draw.drawings = originalDrawings;

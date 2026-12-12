@@ -619,9 +619,10 @@
     const references = polyReferences(segments);
     for (const number of segmentNumbers) {
       const segment = polySegmentStats(segments[number - 1], references, ctx.bars);
-      if (segment.divergence > 0) {
-        accents.set(number, { dir: segment.dir, doubleDivergence: segment.doubleDivergence });
-      }
+      const kind = segment.doubleDivergence ? 'double'
+        : segment.divergence > 0 ? 'area'
+        : segment.difDivergence ? 'dif' : null;
+      if (kind) accents.set(number, { dir: segment.dir, kind });
     }
     return accents;
   }

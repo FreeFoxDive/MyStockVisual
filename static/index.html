@@ -9462,7 +9462,7 @@ function paintPolyLabels(c2, g, P, ctx, occupied, showNumbers, accents) {
   c2.fillStyle = C().text;
   g.segments.forEach((segment, i) => {
     const number = g.segmentNumbers[i];
-    const doubleDivergence = accents.get(number)?.doubleDivergence;
+    const doubleDivergence = accents.get(number)?.kind === 'double';
     if (!showNumbers && !doubleDivergence) return;
     const label = doubleDivergence ? (showNumbers ? `${number} 双` : '双') : String(number);
     const box = placePolyLabel(segment, c2.measureText(label).width, P, ctx, candleWidth, occupied);
@@ -9593,25 +9593,121 @@ function drawingColorLuminance([r, g, b]) {
   return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
 }
 
+const polyHighlightCache = new Map();
 function polyHighlightColors(lineColor, colors) {
   const { up, down } = colors;
+  const key = [lineColor, colors.bg, up, down].join('|');
+  if (polyHighlightCache.has(key)) return polyHighlightCache.get(key);
   const background = echarts.color.parse(colors.bg);
   if (!background) return { up, down };
   const line = echarts.color.parse(lineColor) || background;
   const lineLuminance = drawingColorLuminance(
     background.slice(0, 3).map((channel, i) => line[3] * line[i] + (1 - line[3]) * channel)
   );
-  const contrast = color => {
-    const luminance = drawingColorLuminance(echarts.color.parse(color));
-    return (Math.max(luminance, lineLuminance) + 0.05) / (Math.min(luminance, lineLuminance) + 0.05);
-  };
-  const shade = contrast('#fff') > contrast('#000') ? '#fff' : '#000';
+  const bgLuminance = drawingColorLuminance(background);
+  const contrast = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  // 细纹抗锯齿后对比度会降低，尽量留到 4.5:1；同时避免深色主题的短纹融入背景。
   const highlight = accent => {
-    if (contrast(accent) >= 3) return accent;
-    const tinted = echarts.color.lerp(0.8, [accent, shade]);
-    return contrast(tinted) >= 3 ? tinted : shade;
+    const rgb = echarts.color.parse(accent).slice(0, 3);
+    let fallback, best, bestContrast = 0;
+    for (let step = 0; step <= 100; step++) {
+      for (const shade of [0, 255]) {
+        // 已达标时不再往纯白靠，避免红绿两种方向变成同一种颜色。
+        if (shade === 255 && best) continue;
+        const tint = rgb.map(c => Math.round(c + (shade - c) * step / 100));
+        const luminance = drawingColorLuminance(tint);
+        const ratio = contrast(luminance, lineLuminance);
+        if (ratio < 3) continue;
+        fallback ??= tint;
+        if (contrast(luminance, bgLuminance) < 2 || ratio <= bestContrast) continue;
+        best = tint;
+        bestContrast = ratio;
+      }
+      if (bestContrast >= 4.5) break;
+    }
+    return `rgb(${(best || fallback).join(',')})`;
   };
-  return { up: highlight(up), down: highlight(down) };
+  const result = { up: highlight(up), down: highlight(down) };
+  if (polyHighlightCache.size >= 64) polyHighlightCache.clear();
+  polyHighlightCache.set(key, result);
+  return result;
+}
+
+// CSS 像素。原线为 [6,4] 虚线时，在 6px 的实线内排短纹，双纹缩成 2+2+2。
+const POLY_ACCENTS = {
+  dif:    { extra: 0,   solid: [3, 25],       dashed: [3, 27] },
+  area:   { extra: 0.5, solid: [6, 14],       dashed: [6, 14] },
+  double: { extra: 1,   solid: [5, 3, 5, 9], dashed: [2, 2, 2, 4] },
+};
+
+function polyAccentPattern(style, length, dashOffset) {
+  const dashed = dashOffset != null;
+  const pattern = dashed ? style.dashed : style.solid;
+  const period = pattern.reduce((a, b) => a + b, 0);
+  const span = period - pattern.at(-1);
+  // 至少容得下两组完整短纹才从端点重复，否则只在可见线身中间放一组。
+  if (length >= period + span) {
+    return { dash: pattern, offset: dashed ? dashOffset + (span - 6) / 2 : 0 };
+  }
+  // 虚线取最靠近段中心的实线节，不能填上原有空隙。
+  let left = 0, right = length;
+  if (dashed) {
+    const center = Math.round((dashOffset + length / 2 - 3) / 10) * 10 + 3 - dashOffset;
+    left = Math.max(0, center - 3);
+    right = Math.min(length, center + 3);
+    if (right <= left) return null;
+  }
+  // 两种单纹按同一基准等比缩短，遇到蜡烛退回原线宽时仍保留 3:6 的长度差。
+  const scale = Math.min(1, (right - left) / Math.max(span, POLY_ACCENTS.area.solid[0]));
+  const dash = [...pattern.slice(0, -1).map(n => n * scale), period];
+  return { dash, offset: (span * scale - left - right) / 2 };
+}
+
+function paintPolyAccent(c2, line, kind, color, width, dashOffset, P, ctx, candleWidth, head = 0, tail = 0) {
+  const [x, y, x2, y2] = line;
+  const length = Math.hypot(x2 - x, y2 - y);
+  const available = length - head - tail;
+  if (available <= 0) return;
+  const style = POLY_ACCENTS[kind];
+  // 只在手柄之间排纹，虚线的相位仍沿用整条底线。
+  const pattern = polyAccentPattern(style, available, dashOffset == null ? null : dashOffset + head);
+  if (!pattern) return;
+  const dx = (x2 - x) / length, dy = (y2 - y) / length;
+  function stroke(from, to, weight) {
+    from = Math.max(from, head);
+    to = Math.min(to, length - tail);
+    if (to <= from) return;
+    c2.lineDashOffset = pattern.offset + from - head;
+    strokeSeg(c2, x + from * dx, y + from * dy, x + to * dx, y + to * dy, color, weight, pattern.dash);
+  }
+  if (!style.extra) return stroke(0, length, width);
+
+  // 投影到可见线段的弧长，合并影线、实体及相邻蜡烛重叠的区间。仅在空隙加宽。
+  const weight = width + style.extra, pad = weight / 2;
+  const intervals = [];
+  visitDrawingCandleBounds(P, ctx, candleWidth, Math.min(x, x2) - pad, Math.max(x, x2) + pad,
+    (left, right, top, bottom) => {
+      const hit = Drawings.clipSeg(...line, {
+        left: left - pad, right: right + pad, top: top - pad, bottom: bottom + pad,
+      }, true);
+      if (hit) intervals.push([
+        (hit[0] - x) * dx + (hit[1] - y) * dy,
+        (hit[2] - x) * dx + (hit[3] - y) * dy,
+      ]);
+    });
+  intervals.sort((a, b) => a[0] - b[0]);
+  let from = 0;
+  for (let i = 0; i < intervals.length; i++) {
+    const start = intervals[i][0];
+    let end = intervals[i][1];
+    while (i + 1 < intervals.length && intervals[i + 1][0] <= end) {
+      end = Math.max(end, intervals[++i][1]);
+    }
+    stroke(from, start, weight);
+    stroke(start, end, width);
+    from = end;
+  }
+  stroke(from, length, weight);
 }
 
 function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTitles, showPolyNumbers) {
@@ -9641,21 +9737,6 @@ function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTi
     case 'poly': {
       if (!g.segments.length) break;
       const accents = Drawings.polyDivergenceAccents(d, ctx, g.segmentNumbers, regions);
-      if (accents.size) {
-        const colors = C();
-        c2.save();
-        c2.lineCap = 'round';
-        g.segments.forEach((line, i) => {
-          const segment = accents.get(g.segmentNumbers[i]);
-          if (!segment || segment.doubleDivergence) return;
-          const accent = segment.dir > 0 ? colors.up : colors.down;
-          c2.globalAlpha = 0.30;
-          strokeSeg(c2, ...line, accent, width + 6, []);
-          c2.globalAlpha = 0.72;
-          strokeSeg(c2, ...line, accent, width + 2, []);
-        });
-        c2.restore();
-      }
       c2.beginPath();
       const highlights = [];
       let previous;
@@ -9669,7 +9750,9 @@ function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTi
         }
         c2.lineTo(x2, y2);
         const segment = accents.get(g.segmentNumbers[i]);
-        if (segment?.doubleDivergence) highlights.push({ line, dir: segment.dir, dashOffset });
+        if (segment) {
+          highlights.push({ line, index: g.segmentIndexes[i], ...segment, dashOffset: dash.length ? dashOffset : null });
+        }
         // 对齐旧画线的虚线节奏，让亮纹落在原线的实线部分。
         if (dash.length && accents.size) dashOffset += Math.hypot(x2 - x1, y2 - y1);
         previous = line;
@@ -9678,17 +9761,21 @@ function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTi
       c2.stroke(); c2.setLineDash([]);
       if (highlights.length) {
         const colors = polyHighlightColors(c2.strokeStyle, C());
-        const dashPeriod = dash.length ? dash[0] + dash[1] : 0;
-        const highlightDash = dash.length ? [5, dashPeriod - 5, 5, 2 * dashPeriod - 5] : [5, 3, 5, 9];
+        const candleWidth = drawingCandleWidth(P);
+        // 视窗裁剪产生的交点没有手柄，按原始节点索引判断两端实际占用。
+        const inset = i => selected && g.handles[i]
+          ? Drawings.HANDLE_R + (STATE.draw.selectedPoint === i ? 5 : 1) : 0;
         c2.save();
         c2.lineCap = 'butt';
-        for (const { line, dir, dashOffset } of highlights) {
-          c2.lineDashOffset = dashOffset;
-          strokeSeg(c2, ...line, dir > 0 ? colors.up : colors.down, 1, highlightDash);
+        for (const { line, index, dir, kind, dashOffset } of highlights) {
+          paintPolyAccent(c2, line, kind, dir > 0 ? colors.up : colors.down, width, dashOffset, P, ctx,
+            candleWidth, inset(index), inset(index + 1));
         }
         c2.restore();
       }
-      if (showPolyNumbers || highlights.length) paintPolyLabels(c2, g, P, ctx, polyLabels, showPolyNumbers, accents);
+      if (showPolyNumbers || highlights.some(h => h.kind === 'double')) {
+        paintPolyLabels(c2, g, P, ctx, polyLabels, showPolyNumbers, accents);
+      }
       break;
     }
     case 'rect':
