@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>周频策略账户 — Visual</title>
+<link rel="stylesheet" href="/css/theme.css">
+<link rel="stylesheet" href="/css/weekly.css">
+<script src="/js/theme.js"></script>
+<script>VisualTheme.init();</script>
+<style>
+#toolbar { flex-wrap: wrap; }
+#toolbar .user { overflow-wrap: anywhere; }
+main { max-width: 1460px; margin: 0 auto; padding: 22px 18px 40px; }
+.account-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+.account-header h1 { font-size: 21px; }
+.account-header a { color: var(--btn-active); text-decoration: none; font-size: 13px; }
+.account-header a:hover { text-decoration: underline; }
+#weekly table { border-collapse: collapse; }
+#weekly tbody tr + tr { border-top: 1px solid var(--border); }
+#weekly tbody tr:hover { background: var(--btn-hover); }
+@media (max-width: 770px) {
+  #toolbar { padding: 6px 8px; gap: 4px; }
+  #toolbar button { padding: 7px; }
+  main { padding: 16px 10px 30px; }
+  .account-header h1 { font-size: 18px; }
+  .account-header { margin-bottom: 12px; }
+}
+</style>
+</head>
+<body>
+<nav id="toolbar" aria-label="页面导航">
+  <button onclick="location.href='/'">← 主页</button>
+  <button id="trades-entry" onclick="location.href='/trades.html'">📒 交易记录</button>
+  <span class="spacer"></span>
+  <span class="user" id="toolbar-user"></span>
+  <button id="btn-theme" onclick="toggleTheme()" aria-label="切换主题"></button>
+  <button class="danger" id="btn-logout">退出登录</button>
+</nav>
+<main>
+  <header class="account-header">
+    <h1>周频策略账户</h1>
+    <a id="weekly-settings" href="/quant.html#weekly-admin" hidden>管理模型绑定与服务密钥 →</a>
+  </header>
+  <section class="wk" id="weekly" aria-label="策略持仓与资金"><p role="status">正在读取账户…</p></section>
+</main>
+<script src="/vendor/echarts-5.5.0.min.js"></script>
+<script src="/js/api.js"></script>
+<script src="/js/dialog.js"></script>
+<script src="/js/weekly.js"></script>
+<script>
+VisualTheme.syncButton('btn-theme');
+document.getElementById('btn-logout').onclick = async () => {
+  try {
+    await VisualApi.api('/api/auth/logout', {method:'POST'});
+    location.replace('/login.html');
+  } catch (e) { VisualDialog.error('退出登录失败', e.message); }
+};
+async function init() {
+  try {
+    const user = await VisualApi.api('/api/auth/me', {cache:'no-store'}, {
+      onUnauthorized: () => location.replace('/login.html?next=/weekly.html')
+    });
+    document.getElementById('toolbar-user').textContent = user.username;
+    document.getElementById('weekly-settings').hidden = !user.is_admin;
+    await WeeklyAccounts.refresh();
+  } catch (e) {
+    document.getElementById('weekly').textContent = '账户加载失败，请刷新页面。' + e.message;
+  }
+}
+init();
+window.addEventListener('pageshow', e => { if (e.persisted) init(); });
+window.addEventListener('storage', e => {
+  if (e.key === 'visual-weekly-binding' && !document.querySelector('dialog[open]')) WeeklyAccounts.refresh();
+});
+</script>
+</body>
+</html>

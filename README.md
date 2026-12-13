@@ -126,6 +126,7 @@ visual/
 │   ├── js/drawings.js # 画线模式纯逻辑 (坐标/命中/磁吸/ZigZag/评分/回归)
 │   ├── index.html
 │   ├── trades.html
+│   ├── weekly.html    # 周频策略账户、仓位、现金及实盘统计
 │   ├── admin.html
 │   ├── quant.html     # 量化管理 (模型管理 + 信号忽视记录, 仅管理员)
 │   └── login.html

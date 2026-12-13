@@ -105,7 +105,7 @@ class AuthRouteSmokeTest(unittest.TestCase):
 
     def test_protected_html_redirects(self):
         c = self.app.test_client()
-        for page in ("/trades.html", "/screener.html"):
+        for page in ("/trades.html", "/screener.html", "/weekly.html"):
             with self.subTest(page=page):
                 r = c.get(page, follow_redirects=False)
                 self.assertEqual(r.status_code, 302)

@@ -188,6 +188,7 @@ class LineMonitorEvalTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls.mon.invalidate_line_monitors()
         trades._db_path = cls._orig_db
         cls._tmpdir.cleanup()
 
@@ -376,11 +377,9 @@ class LineMonitorEvalTest(unittest.TestCase):
         self.assertEqual(mons[0]["adjust"], "none")
         now = datetime(2026, 9, 14, 10, 0, 0)
         with mock.patch.object(self.mon, "_load_bar_dates",
-                               return_value=(_dates(120), 120)) as lbd, \
-             mock.patch("dingtalk.send_markdown"), \
-             mock.patch("ntfy.send_markdown"):
+                               return_value=(_dates(120), 120)) as lbd:
             self.mon._evaluate_trendline_monitors(
-                mons, {self.SYM: _quote(now, 20.4)}, now)
+                mons, {self.SYM: _quote(now, 20.4)}, now, notify=False)
         lbd.assert_called_once_with(self.SYM, "1d", "none")
 
     def test_hfq_threshold_uses_same_day_open_across_ex_date(self):
@@ -565,6 +564,7 @@ class PollOnceIntegrationTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls.mon.invalidate_line_monitors()
         trades._db_path = cls._orig_db
         cls._tmpdir.cleanup()
 

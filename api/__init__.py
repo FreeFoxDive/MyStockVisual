@@ -29,6 +29,7 @@ from api import mr_data  # noqa: E402,F401
 from api import screener  # noqa: E402,F401
 from api import stream  # noqa: E402,F401
 from api import trades  # noqa: E402,F401
+from api import weekly  # noqa: E402,F401
 from api.auth import auth_bp  # noqa: E402,F401
 
 __all__ = ["api_bp", "auth_bp"]

@@ -168,6 +168,11 @@ def create_app():
             return _api_json_error("请求过于频繁，请稍后重试", 429)
 
         method = request.method.upper()
+        # These two endpoints accept a scoped service credential only. Never
+        # promote a service key to a web user or exempt browser mutations.
+        if request.endpoint in ("api.weekly_snapshot", "api.weekly_results"):
+            from api.weekly import authenticate_service
+            return authenticate_service()
         if method == "GET":
             is_public = request.path in PUBLIC_API_GET
         elif method == "POST":

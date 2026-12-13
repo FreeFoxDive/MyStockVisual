@@ -390,6 +390,19 @@ def init_db(db_path=None):
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.executescript(SCHEMA)
+        if __package__:
+            from .weekly_store import init_schema as init_weekly
+        else:
+            from weekly_store import init_schema as init_weekly
+        init_weekly(conn)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS weekly_service_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                prefix TEXT NOT NULL, digest BLOB NOT NULL UNIQUE,
+                created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT
+            )
+        """)
         drawing_cols = {row[1] for row in conn.execute("PRAGMA table_info(chart_drawings)")}
         for column in ("revision", "version_required"):
             if column not in drawing_cols:
@@ -1239,7 +1252,16 @@ def _parse_exit_mode(raw):
     raise ValueError("退出方式无效")
 
 
-def list_models(active_only=True):
+def _weekly_models(conn, user_id):
+    """模型是全局的，周频委托仅对绑定账户生效。"""
+    if user_id is None:
+        return {}
+    return dict(conn.execute(
+        "SELECT model_id, strategy FROM weekly_accounts WHERE user_id=?", (user_id,)
+    ))
+
+
+def list_models(active_only=True, *, user_id=None):
     """返回模型列表 {id, name, description, hold_days, exit_mode, active, created_at, deleted_at}。
 
     active_only=True 只返回启用中的 (供交易下拉); False 返回全部 (供管理员列表)。
@@ -1251,6 +1273,7 @@ def list_models(active_only=True):
     sql += " ORDER BY id"
     conn = get_conn()
     try:
+        weekly = _weekly_models(conn, user_id)
         rows = conn.execute(sql).fetchall()
         return [
             {
@@ -1259,6 +1282,7 @@ def list_models(active_only=True):
                 "description": r["description"],
                 "hold_days": r["hold_days"],
                 "exit_mode": r["exit_mode"] or "",
+                **({"weekly_strategy": weekly[r["id"]]} if r["id"] in weekly else {}),
                 "active": bool(r["active"]),
                 "created_at": r["created_at"],
                 "deleted_at": r["deleted_at"],
@@ -2074,21 +2098,28 @@ def _clean_batch(data, existing=None):
     return clean, None
 
 
-def _clean(data, existing=None):
+def _clean(data, existing=None, *, user_id=None):
     """合并并规范化字段。返回 (clean_dict, error_msg)。"""
     ttype = data.get("type") or (existing or {}).get("type") or "simple"
     if ttype == "reverse_repo":
         return _clean_reverse_repo(data, existing)
     if ttype not in ("simple", "batch"):
         return None, "type 必须为 simple 或 batch 或 reverse_repo"
+    mid = data.get("model_id", (existing or {}).get("model_id"))
+    try:
+        mid_i = int(mid) if mid not in (None, "") else None
+    except (TypeError, ValueError):
+        return None, "模型无效"
+    weekly = False
+    if mid_i and user_id is not None:
+        with closing(get_conn()) as conn:
+            weekly = mid_i in _weekly_models(conn, user_id)
+    if weekly:
+        # 周频 ATR 和止损线由收盘脚本维护，不接收隐藏表单中的三价。
+        data = {**data, **dict.fromkeys(_RISK_KEYS), "atr_n": None}
     if ttype == "batch":
-        mid = data.get("model_id", (existing or {}).get("model_id"))
-        try:
-            mid_i = int(mid) if mid not in (None, "") else None
-        except (TypeError, ValueError):
-            mid_i = None
         legacy_batch = existing and existing.get("type") == "batch" and existing.get("model_id") == mid_i
-        if mid_i is not None and model_exit_mode(mid_i) == "chandelier" and not legacy_batch:
+        if not weekly and mid_i is not None and model_exit_mode(mid_i) == "chandelier" and not legacy_batch:
             return None, "吊灯模型只支持单笔交易"
         return _clean_batch(data, existing)
 
@@ -2170,7 +2201,7 @@ def _clean(data, existing=None):
         "model_id": model_id,
     }
 
-    exit_mode = model_exit_mode(model_id)
+    exit_mode = "" if weekly else model_exit_mode(model_id)
     clean["exit_mode"] = exit_mode
     # 模型可在持仓创建之后启用吊灯。原仓仍按原风控，可照常登记卖出，
     # 也可通过填写 N 迁入吊灯；新建仓与主动换入吊灯模型仍须填写 N。
@@ -2520,16 +2551,18 @@ def _chandelier_snapshot_stale(existing, clean):
     return False
 
 
-def _attach_hold_days(records):
+def _attach_hold_days(records, user_id):
     """给交易 dict 补 hold_days / exit_mode (来自关联模型, 无模型为 None / '')。"""
     if not records:
         return records
     mids = {d.get("model_id") for d in records if d.get("model_id")}
     hold_map = {}
     mode_map = {}
+    weekly = {}
     if mids:
         conn = get_conn()
         try:
+            weekly = _weekly_models(conn, user_id)
             q = "SELECT id, hold_days, exit_mode FROM models WHERE id IN (%s)" % (
                 ",".join("?" * len(mids))
             )
@@ -2540,6 +2573,9 @@ def _attach_hold_days(records):
             conn.close()
     for d in records:
         mid = d.get("model_id")
+        if mid in weekly:
+            d.update(weekly_strategy=weekly[mid], hold_days=None, exit_mode="")
+            continue
         d["hold_days"] = hold_map.get(mid) if mid else None
         d["exit_mode"] = mode_map.get(mid, "") if mid else ""
     return records
@@ -2555,7 +2591,7 @@ def get_trade(user_id, tid):
         conn.close()
     if not row:
         return None
-    return _attach_hold_days([_row_to_dict(row)])[0]
+    return _attach_hold_days([_row_to_dict(row)], user_id)[0]
 
 
 _CHART_TRADE_FIELDS = (
@@ -2566,7 +2602,7 @@ _CHART_TRADE_FIELDS = (
 )
 
 
-def _chart_trades(conn, rows):
+def _chart_trades(conn, rows, user_id):
     records = [dict(row) for row in rows]
     batches = {row["id"]: row for row in records if row["type"] == "batch"}
     if batches:
@@ -2583,7 +2619,7 @@ def _chart_trades(conn, rows):
             buys = [leg for leg in row["legs"] if leg["side"] == "buy"]
             qty = sum(leg["quantity"] for leg in buys)
             row["cost_price"] = round(sum(leg["price"] * leg["quantity"] for leg in buys) / qty, 4) if qty else 0.0
-    return _attach_hold_days(records)
+    return _attach_hold_days(records, user_id)
 
 
 def list_trades(user_id, filters=None, fee_config=None, *, chart=False):
@@ -2660,13 +2696,13 @@ def list_trades(user_id, filters=None, fee_config=None, *, chart=False):
         args.extend([limit, offset])
         rows = conn.execute(sql, args).fetchall()
         if chart:
-            return _chart_trades(conn, rows), total
+            return _chart_trades(conn, rows, user_id), total
         rows = [dict(row) for row in rows]
         attach_batch_legs(conn, rows)
     finally:
         conn.close()
     recs = [_row_to_dict(r, fee_config) for r in rows]
-    return _attach_hold_days(recs), total
+    return _attach_hold_days(recs, user_id), total
 
 
 def _clamp_int(v, lo, hi, default):
@@ -2713,7 +2749,7 @@ def create_trade(user_id, data):
 
 def try_create_trade(user_id, data):
     """创建交易，返回 (交易, 校验文案)。"""
-    clean, err = _clean(data)
+    clean, err = _clean(data, user_id=user_id)
     if err:
         return None, err
     now = _now_iso()
@@ -2758,7 +2794,7 @@ def try_update_trade(user_id, tid, data):
     existing = get_trade(user_id, tid)
     if not existing:
         return None, None
-    clean, err = _clean(data, existing)
+    clean, err = _clean(data, existing, user_id=user_id)
     if err:
         return None, err
     conn = get_conn()
@@ -2847,6 +2883,7 @@ def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=N
             (user_id,),
         ).fetchall()
         open_count = len(open_rows)
+        weekly = _weekly_models(conn, user_id)
         where = " WHERE user_id=?"
         params = [user_id]
         if start:
@@ -2875,6 +2912,7 @@ def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=N
             "stop_loss": r["stop_loss"],
             "breakeven": r["breakeven"],
             "model_id": r["model_id"],
+            **({"weekly_strategy": weekly[r["model_id"]]} if r["model_id"] in weekly else {}),
         }
         for r in open_rows
     ]
@@ -3083,11 +3121,16 @@ def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=N
 
 
 # ── 持仓监控 ──
+# 所有基于交易的自动监控共用相同边界，包含已排队的吊灯收盘检查。
+_NON_WEEKLY = ("AND NOT EXISTS (SELECT 1 FROM weekly_accounts w "
+               "WHERE w.user_id=t.user_id AND w.model_id=t.model_id) ")
+
+
 def _queue_chandelier_close(conn, trade_id, asof):
     row = conn.execute(
         "SELECT entry_date, entry_price, atr_n, model_id, symbol, stop_loss, ch_asof, "
         "ch_stop, ch_close, ch_armed, ch_held, ch_reason, ch_expire, ch_entry_scale, "
-        "ch_reference_close, ch_basis_verified FROM trades WHERE id=? AND entry_date < ?",
+        f"ch_reference_close, ch_basis_verified FROM trades t WHERE id=? AND entry_date < ? {_NON_WEEKLY}",
         (trade_id, asof),
     ).fetchone()
     if row:
@@ -3114,7 +3157,7 @@ def due_chandelier_closes(through_day):
             "AS previous, EXISTS(SELECT 1 FROM chandelier_close_checks q WHERE q.trade_id=t.id AND q.day=?) "
             "AS queued FROM trades t JOIN models m ON m.id=t.model_id JOIN users u ON u.id=t.user_id "
             "WHERE t.entry_date<? AND t.status='open' AND m.exit_mode='chandelier' AND t.atr_n>0 "
-            "AND (u.monitor_enabled=1 OR u.is_admin=1)",
+            f"AND (u.monitor_enabled=1 OR u.is_admin=1) {_NON_WEEKLY}",
             (through_day, through_day, through_day),
         ).fetchall()
         for row in positions:
@@ -3138,7 +3181,7 @@ def due_chandelier_closes(through_day):
             "WHERE q.done=0 AND q.day<=? AND t.status='open' AND m.exit_mode='chandelier' "
             "AND NOT EXISTS (SELECT 1 FROM chandelier_close_checks older "
             "WHERE older.trade_id=t.id AND older.done=0 AND older.day<q.day) "
-            "AND (u.monitor_enabled=1 OR u.is_admin=1) ORDER BY q.day, t.id",
+            f"AND (u.monitor_enabled=1 OR u.is_admin=1) {_NON_WEEKLY} ORDER BY q.day, t.id",
             (through_day,),
         ).fetchall()
         return [{**dict(r), **json.loads(r["snapshot"]), "_close_snapshot": r["snapshot"]}
@@ -3179,7 +3222,7 @@ def list_monitored_positions(user_id=None):
             "AND t.type != 'reverse_repo' "
             "AND (u.is_admin=1 OR u.monitor_enabled=1) "
             "AND (t.take_profit IS NOT NULL OR t.stop_loss IS NOT NULL "
-            "     OR t.breakeven IS NOT NULL) "
+            f"     OR t.breakeven IS NOT NULL) {_NON_WEEKLY}"
         )
         args = []
         if user_id is not None:
@@ -3206,7 +3249,7 @@ def list_chandelier_positions():
             "JOIN users u ON u.id = t.user_id "
             "WHERE t.status='open' AND t.type != 'reverse_repo' "
             "AND m.exit_mode='chandelier' AND t.atr_n IS NOT NULL "
-            "AND (u.is_admin=1 OR u.monitor_enabled=1) "
+            f"AND (u.is_admin=1 OR u.monitor_enabled=1) {_NON_WEEKLY}"
             "ORDER BY t.user_id, t.symbol"
         ).fetchall()
         return [dict(r) for r in rows]
@@ -3218,9 +3261,9 @@ def save_chandelier_snapshot(trade_id, asof, levels, *, expected=None):
     """写入计算时读到的那一版持仓；并行修改、平仓或另一轮已写入则重试。"""
     conn = get_conn()
     try:
-        sql = ("UPDATE trades SET ch_asof=?, ch_stop=?, ch_armed=?, ch_close=?, "
+        sql = ("UPDATE trades AS t SET ch_asof=?, ch_stop=?, ch_armed=?, ch_close=?, "
                "ch_reason=?, ch_held=?, ch_expire=?, ch_entry_scale=?, ch_reference_close=?, "
-               "ch_basis_verified=? WHERE id=? AND status='open'")
+               f"ch_basis_verified=? WHERE id=? AND status='open' {_NON_WEEKLY}")
         args = [asof, levels["stop"], int(levels["armed"]), levels["close"],
                 levels["reason"], levels["held"], int(levels["expire"]),
                 levels.get("entry_scale", 1.0), levels.get("reference_close"),
@@ -3230,7 +3273,7 @@ def save_chandelier_snapshot(trade_id, asof, levels, *, expected=None):
                         "ch_asof", "ch_entry_scale", "ch_basis_verified"):
                 sql += f" AND {key} IS ?"
                 args.append(expected.get(key))
-            sql += " AND EXISTS (SELECT 1 FROM models WHERE id=trades.model_id AND exit_mode='chandelier')"
+            sql += " AND EXISTS (SELECT 1 FROM models WHERE id=t.model_id AND exit_mode='chandelier')"
         saved = conn.execute(sql, args).rowcount == 1
         if saved:
             _queue_chandelier_close(conn, trade_id, asof)
@@ -3259,7 +3302,7 @@ def list_positions_missing_risk_prices(user_id=None):
             "WHERE t.status='open' "
             "AND t.type != 'reverse_repo' "
             "AND (u.is_admin=1 OR u.monitor_enabled=1) "
-            "AND t.take_profit IS NULL AND t.breakeven IS NULL AND t.stop_loss IS NULL "
+            f"AND t.take_profit IS NULL AND t.breakeven IS NULL AND t.stop_loss IS NULL {_NON_WEEKLY}"
         )
         args = []
         if user_id is not None:
@@ -3295,7 +3338,7 @@ def list_hold_expire_positions():
             "AND (u.is_admin=1 OR u.monitor_enabled=1) "
             "AND m.hold_days IS NOT NULL AND m.hold_days > 0 "
             "AND (m.exit_mode IS NULL OR m.exit_mode != 'chandelier' "
-            "     OR t.atr_n IS NULL) "
+            f"     OR t.atr_n IS NULL) {_NON_WEEKLY}"
             "ORDER BY t.user_id, t.symbol"
         ).fetchall()
         return [dict(r) for r in rows]
@@ -3321,7 +3364,7 @@ def record_chandelier_alert(pos, trade_date, alert):
             "FROM trades t JOIN models m ON m.id=t.model_id "
             "JOIN users u ON u.id=t.user_id "
             "WHERE t.id=? AND t.user_id=? AND t.status='open' AND m.exit_mode='chandelier' "
-            "AND (u.is_admin=1 OR u.monitor_enabled=1)",
+            f"AND (u.is_admin=1 OR u.monitor_enabled=1) {_NON_WEEKLY}",
             (tid, pos["user_id"]),
         ).fetchone()
         if row is None or any(row[k] != pos[k] for k in row.keys() if k in pos):
@@ -3359,10 +3402,18 @@ def record_chandelier_alert(pos, trade_date, alert):
 
 def insert_monitor_alert(user_id, trade_id, symbol, alert_type, trade_date,
                          price=None, detail=None):
-    """写入一条监控告警。返回 row id。"""
+    """写入一条监控告警。若扫描期间改绑周频，返回 False 并阻止推送。"""
     now = _now_iso()
     conn = get_conn()
     try:
+        if trade_id is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(
+                "SELECT 1 FROM trades t JOIN weekly_accounts w "
+                "ON w.user_id=t.user_id AND w.model_id=t.model_id WHERE t.id=? AND t.user_id=?",
+                (trade_id, user_id),
+            ).fetchone():
+                return False
         cur = conn.execute(
             "INSERT INTO monitor_alerts(user_id, trade_id, symbol, alert_type, "
             "trade_date, fired_at, price, detail) VALUES(?,?,?,?,?,?,?,?)",
@@ -3418,7 +3469,11 @@ def list_monitor_alerts(user_id, limit=20):
     try:
         rows = conn.execute(
             "SELECT id, trade_id, symbol, alert_type, trade_date, fired_at, price, detail "
-            "FROM monitor_alerts WHERE user_id=? "
+            "FROM monitor_alerts a WHERE a.user_id=? "
+            "AND (a.alert_type <> 'risk_missing' OR NOT EXISTS ("
+            "SELECT 1 FROM trades t JOIN weekly_accounts w "
+            "ON w.user_id=t.user_id AND w.model_id=t.model_id "
+            "WHERE t.id=a.trade_id AND t.user_id=a.user_id)) "
             "ORDER BY fired_at DESC, id DESC LIMIT ?",
             (user_id, limit),
         ).fetchall()

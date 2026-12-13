@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>📊 量化管理 — Visual</title>
 <link rel="stylesheet" href="/css/theme.css">
+<link rel="stylesheet" href="/css/weekly.css">
 <style>
 /* ═══════════════ 主视图 (页面专属, 类名与交易页面一致) ═══════════════ */
 #main-view { padding: 20px 24px; max-width: 1200px; margin: 0 auto; }
@@ -87,6 +88,7 @@ td.sym a.sym-link:hover, td.sym a.sym-link:hover .code { text-decoration: underl
 })();
 </script>
 <script src="/js/api.js"></script>
+<script src="/js/weekly.js"></script>
 <script src="/js/dialog.js"></script>
 </head>
 <body>
@@ -118,6 +120,8 @@ td.sym a.sym-link:hover, td.sym a.sym-link:hover .code { text-decoration: underl
       <tbody id="model-tbody"></tbody>
     </table>
   </div>
+
+  <section class="wk" id="weekly-admin" aria-label="周频模型和服务密钥"></section>
 
   <!-- ── 信号忽视记录 ── -->
   <div class="section-title" id="ignores"><span class="bar"></span>信号忽视记录
@@ -292,6 +296,7 @@ async function loadModels() {
   renderAdminModels();
   renderIgnoreModelSelect();
   renderIgnoreFilterModelSelect();
+  window.WeeklyAccounts?.admin(state.models, state.user.username);
 }
 
 function renderAdminModels() {
@@ -671,7 +676,7 @@ VisualTheme.init({ buttonId: 'btn-theme' });
 // 锚点定位 (#models / #ignores)
 function applyHash() {
   const h = location.hash.replace('#', '');
-  if (h === 'models' || h === 'ignores') {
+  if (h === 'models' || h === 'ignores' || h === 'weekly-admin') {
     const el = document.getElementById(h);
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }

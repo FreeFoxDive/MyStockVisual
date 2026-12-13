@@ -13,9 +13,10 @@ log = logging.getLogger("api")
 
 @api_bp.route("/api/models", methods=["GET"])
 def models_list():
-    if not _require_user():
+    user = _require_user()
+    if not user:
         return _error("未登录", 401)
-    return _json(trades.list_models(active_only=False))
+    return _json(trades.list_models(active_only=False, user_id=user["id"]))
 
 
 @api_bp.route("/api/models", methods=["POST"])

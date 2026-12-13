@@ -113,7 +113,7 @@ class StaticAssetsTest(unittest.TestCase):
             self.assertNotIn('src="http', text, page.name)
 
     def test_chart_pages_use_vendored_echarts(self):
-        for page in ("index.html", "trades.html"):
+        for page in ("index.html", "trades.html", "weekly.html"):
             text = (STATIC_DIR / page).read_text(encoding="utf-8")
             self.assertIn(f'src="{VENDOR_URL}"', text, page)
             self.assertNotIn("cdn.jsdelivr.net", text, page)

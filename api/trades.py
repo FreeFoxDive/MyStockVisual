@@ -10,6 +10,7 @@ import threading
 from flask import request
 
 import trades
+import weekly_store
 import kline_source
 import market
 from af_limits import MINUTE_HISTORY_DAYS
@@ -188,6 +189,7 @@ def trades_list():
             result["trade_sessions"] = sessions
         return _json(result, compact=True)
     records, total = trades.list_trades(user["id"], filters, fee_config=fee_config)
+    weekly_store.attach_trade_status(user["id"], records)
     return _json({"trades": records, "total": total})
 
 

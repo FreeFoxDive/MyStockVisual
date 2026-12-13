@@ -1,0 +1,55 @@
+/* Shares the Visual palette and toolbar styles. */
+.wk { font-size: 13px; color: var(--text); font-variant-numeric: tabular-nums; scroll-margin-top: 70px; min-width: 0; }
+.wk [hidden] { display: none !important; }
+.wk button { font-size: 13px; cursor: pointer; white-space: nowrap; }
+.wk button:disabled { cursor: not-allowed; opacity: .55; }
+.wk a { color: var(--btn-active); text-decoration: none; }
+.wk .wk-actions, .wk .wk-nav { display: flex; flex-flow: row wrap; align-items: center; gap: 8px; }
+.wk .wk-nav { border-bottom: 1px solid var(--border); margin: 15px 0 12px; }
+.wk .wk-nav button { padding: 7px 4px; border: none; color: var(--axis-text); background: none; border-bottom: 2px solid transparent; border-radius: 0; }
+.wk .wk-nav button[aria-pressed=true] { color: var(--btn-active); font-weight: 600; border-color: currentColor; }
+.wk .wk-item, .wk .wk-panel { border: 1px solid var(--border); background: var(--bg-card); border-radius: 10px; padding: 15px; min-width: 0; }
+.wk .wk-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.wk .wk-item { text-align: left; white-space: normal; display: block; }
+.wk button.wk-item:is(:hover, [aria-pressed=true]) { border-color: var(--btn-active); background: rgba(var(--btn-active-rgb),.045); }
+.wk .wk-number { font-size: clamp(18px, 2vw, 25px); font-weight: 650; letter-spacing: -.02em; display: block; margin: 12px 0 5px; }
+.wk .wk-line { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; align-items: center; }
+.wk .wk-meter { height: 4px; border-radius: 5px; background: var(--border); margin: 9px 0 8px; overflow: hidden; }
+.wk .wk-meter i { height: 100%; display: block; background: var(--btn-active); }
+.wk .wk-tag { background: rgba(var(--btn-active-rgb), .09); color: var(--btn-active); border-radius: 4px; padding: 2px 6px; font-size: 12px; }
+.wk .wk-panel { margin: 10px 0; overflow-wrap: anywhere; }
+.wk .wk-title { font-weight: 650; font-size: 15px; }
+.wk .wk-note, .wk small { color: var(--axis-text); font-size: 12px; font-weight: normal; line-height: 1.65; }
+.wk p { margin: 8px 0; line-height: 1.6; }
+.wk .wk-warning { border-left: 3px solid var(--warn-color); color: var(--warn-text); padding: 6px 10px; background: color-mix(in srgb, var(--warn-color) 8%, transparent); }
+.wk .wk-error, .wk .wk-up { color: var(--up-text); }
+.wk .wk-down { color: var(--down-text); }
+.wk .wk-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(137px,1fr)); gap: 14px; margin: 14px 0; }
+.wk .wk-stats dt { color: var(--axis-text); font-size: 12px; }
+.wk .wk-stats dd { font-size: 15px; font-weight: 600; margin: 4px 0 0; }
+.wk .wk-scroll { overflow: auto; max-height: 440px; border: 1px solid var(--border); border-radius: 6px; margin: 10px 0 4px; }
+.wk .wk-scroll table { min-width: 0; width: 100%; font-size: 12px; }
+.wk .wk-scroll :is(th,td) { white-space: nowrap; text-align: right; padding: 8px 10px; }
+.wk .wk-scroll :is(th,td):first-child { text-align: left; }
+.wk .wk-scroll th { position: sticky; top: 0; font-weight: 500; color: var(--axis-text); background: var(--bg-panel); }
+.wk .wk-chart { height: 300px; width: 100%; overflow: hidden; margin-top: 8px; }
+.wk .wk-spacer { flex: 1; }
+.wk .wk-tool { margin: 12px 0 0; }
+.wk dialog { position: fixed; margin: auto; width: min(450px, 96vw); max-height: 90dvh; padding: 20px; color: var(--text); background: var(--bg-card); border-radius: 14px; border: 1px solid var(--border); box-shadow: var(--shadow); }
+.wk dialog.wk-wide { width: min(800px, 96vw); }
+.wk dialog::backdrop { background: rgba(10,20,35,.42); }
+.wk .wk-form { display: grid; gap: 12px; margin-top: 16px; }
+.wk label { display: grid; gap: 5px; color: var(--axis-text); font-size: 12px; text-align: left; }
+.wk :is(select,input) { max-width: 100%; min-width: 0; min-height: 34px; font: inherit; color: var(--text); padding: 6px 9px; border-radius: 5px; border: 1px solid var(--input-border); background: var(--input-bg); }
+.wk dialog :is(input,select) { width: 100%; }
+.wk .wk-item label { margin: 11px 0; }
+.wk .wk-key { font-family: ui-monospace, monospace; font-size: 12px; }
+.wk .wk-secret { overflow-wrap: anywhere; }
+@media (max-width: 770px) {
+  .wk .wk-grid { grid-template-columns: 1fr; }
+  .wk .wk-item, .wk .wk-panel { padding: 12px; }
+  .wk .wk-number { font-size: 20px; margin-top: 4px; }
+  .wk .wk-meter { margin: 6px 0; }
+  .wk .wk-stats { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px; }
+  .wk .wk-actions button { min-height: 34px; }
+}

@@ -4,6 +4,14 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>📒 交易记录统计 — Visual</title>
+<script>
+// Preserve bookmarks to the previous embedded account panel.
+function redirectWeeklyBookmark() {
+  if (location.hash === '#weekly') location.replace('/weekly.html');
+}
+redirectWeeklyBookmark();
+window.addEventListener('hashchange', redirectWeeklyBookmark);
+</script>
 <script src="/vendor/echarts-5.5.0.min.js"></script>
 <link rel="stylesheet" href="/css/theme.css">
 <style>
@@ -16,6 +24,7 @@
 #toolbar .user-wrap { position: relative; }
 #toolbar button.user { background: transparent; border-color: transparent; padding: 6px 8px; cursor: pointer; }
 #toolbar button.user:hover { background: var(--btn-hover); }
+#toolbar { flex-wrap: wrap; }
 .user-menu {
   position: absolute; top: calc(100% + 4px); right: 0; min-width: 170px;
   background: var(--bg-card); border: 1px solid var(--border); border-radius: 6px;
@@ -218,6 +227,8 @@ td.neg { color: var(--down-text); font-weight: 600; }
 .risk-mini { font-size: 11px; color: var(--text-secondary); line-height: 1.5; }
 .risk-mini .k { margin-right: 4px; }
 .risk-mini.warn { color: var(--warn-text); }
+.risk-mini a { color: var(--btn-active); text-decoration: none; }
+.risk-mini a:hover { text-decoration: underline; }
 .risk-mini .gap.pos { color: var(--up-text); font-weight: 600; }
 .risk-mini .gap.neg { color: var(--down-text); font-weight: 600; }
 .risk-mini .gap.flat { color: var(--text-secondary); }
@@ -325,7 +336,6 @@ td.neg { color: var(--down-text); font-weight: 600; }
 .section-title { flex-wrap: wrap; }
 
 @media (max-width: 640px) {
-  #toolbar { flex-wrap: wrap; }
   #main-view { padding: 14px 12px; }
 
   .filter-bar > * { flex: 1 1 auto; }
@@ -397,6 +407,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
   <span class="quota-badge" id="quota-badge" style="display:none" title=""></span>
   <button onclick="location.href='/'" title="返回K线主页">← 主页</button>
   <button onclick="location.href='/analysis.html'" title="量化分析: 净值曲线与绩效">📈 量化分析</button>
+  <button id="weekly-entry" onclick="location.href='/weekly.html'" title="周频策略账户">📅 周频账户</button>
   <span class="spacer"></span>
   <div class="user-wrap" id="user-wrap" style="display:none">
     <button class="user" id="toolbar-user" onclick="toggleUserMenu(event)"></button>
@@ -1088,6 +1099,16 @@ async function loadModels() {
   renderFilterModelSelect();
 }
 
+window.addEventListener('storage', async e => {
+  if (e.key !== 'visual-weekly-binding' || !state.user) return;
+  try {
+    await loadModels();
+    await refreshTradePage();
+  } catch (err) {
+    VisualDialog.error('请刷新以更新周频模型绑定', err.message);
+  }
+});
+
 function renderFilterModelSelect() {
   const sel = document.getElementById('f-model');
   if (!sel) return;
@@ -1323,6 +1344,11 @@ function fmtGapPct(level, last) {
 }
 
 function formatRiskPrices(t, curPrice) {
+  if (t?.weekly_strategy) {
+    const text = t.status === 'open' ? t.weekly_status || '待首次收盘检查' : '已平仓';
+    const href = '/weekly.html#' + encodeURIComponent(t.weekly_strategy);
+    return { html: '<a href="' + href + '">周频策略</a><br>' + escHtml(text), warn: false };
+  }
   if (t && t.exit_mode === 'chandelier' && Number(t.atr_n) > 0) {
     const scale = Number(t.ch_entry_scale) || 1;
     const rows = [
@@ -1363,6 +1389,7 @@ function formatRiskPrices(t, curPrice) {
 }
 
 function collectRiskPrices() {
+  if (selectedTradeModel()?.weekly_strategy) return { take_profit: '', stop_loss: '', breakeven: '' };
   const val = id => document.getElementById(id).value.trim();
   return {
     take_profit: val('t-take-profit'),
@@ -1390,7 +1417,7 @@ function legacyModelTrade() {
 
 function isChandelierTrade() {
   const m = selectedTradeModel();
-  return !!(m && m.exit_mode === 'chandelier' && legacyModelTrade()?.type !== 'batch');
+  return !!(m && !m.weekly_strategy && m.exit_mode === 'chandelier' && legacyModelTrade()?.type !== 'batch');
 }
 
 function chandelierGem(symbol) {
@@ -1412,11 +1439,16 @@ function onTradeModelChange() {
 
 function refreshChandelierPreview() {
   const on = isChandelierTrade();
+  const weekly = selectedTradeModel()?.weekly_strategy;
   const classic = document.getElementById('classic-risk');
   const ch = document.getElementById('chandelier-risk');
   const legend = document.getElementById('risk-legend');
-  if (classic) classic.style.display = on ? 'none' : '';
+  if (classic) classic.style.display = on || weekly ? 'none' : '';
   if (ch) ch.style.display = on ? '' : 'none';
+  if (weekly) {
+    legend.textContent = '周频策略 · 只需登记真实成交，收盘脚本计算风控';
+    return;
+  }
   if (legend) {
     legend.textContent = on
       ? (legacyModelTrade() ? '原持仓沿用原风控，填写 N 可启用吊灯' : '吊灯（填 N，初始止损和保本价自动算出）')

@@ -104,6 +104,7 @@ class ToolbarStaticTest(unittest.TestCase):
     def test_entry_labels_shortened(self):
         """顶栏入口文案收短; 全称保留在 title 里, 悬浮仍能看全。"""
         for anchor, short, full in (("monitor-entry", "监控", "监控中心"),
+                                    ("weekly-entry", "周频", "周频策略账户"),
                                     ("trades-entry", "交易", "交易记录")):
             i = self.toolbar.index(f'id="{anchor}"')
             open_tag = self.toolbar[i:self.toolbar.index(">", i)]
@@ -263,6 +264,7 @@ class TabletLayoutTest(unittest.TestCase):
         """图标/文字必须是两个节点: 文字层被 CSS 藏掉后, 无障碍名要落在标签上。"""
         for anchor, ico, txt, full in (("monitor-entry", "🛡", "监控", "监控中心"),
                                        ("screener-entry", "🎯", "选股", "条件选股"),
+                                       ("weekly-entry", "📅", "周频", "周频策略账户"),
                                        ("trades-entry", "📒", "交易", "交易记录统计")):
             i = self.src.index(f'id="{anchor}"')
             open_tag = self.src[i:self.src.index(">", i)]

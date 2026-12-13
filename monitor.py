@@ -903,10 +903,11 @@ def _check_hold_expire(now_dt=None, persist=True, notify=True):
             ):
                 continue
             if persist:
-                trades.insert_monitor_alert(
+                if trades.insert_monitor_alert(
                     pos["user_id"], pos["id"], pos["symbol"], a["alert_type"],
                     today, price=a.get("price"), detail=a["detail"],
-                )
+                ) is False:
+                    continue
             fired.append({
                 "username": pos.get("username") or str(pos["user_id"]),
                 "position": pos,
@@ -991,10 +992,11 @@ def check_risk_missing(now_dt=None, persist=True, notify=True):
             continue
         detail = f"未设置止盈/保本/止损 (买入 {(pos.get('entry_date') or '-')[:10]})"
         if persist:
-            trades.insert_monitor_alert(
+            if trades.insert_monitor_alert(
                 pos["user_id"], pos["id"], pos["symbol"], "risk_missing",
                 today, price=None, detail=detail,
-            )
+            ) is False:
+                continue
         fired.append({
             "username": pos.get("username") or str(pos["user_id"]),
             "position": pos,
@@ -1591,10 +1593,11 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
                 if not trades.record_chandelier_alert(pos, today, a):
                     continue
             elif persist:
-                trades.insert_monitor_alert(
+                if trades.insert_monitor_alert(
                     pos["user_id"], pos["id"], pos["symbol"], a["alert_type"],
                     today, price=a["price"], detail=a["detail"],
-                )
+                ) is False:
+                    continue
             fired.append({
                 "username": pos.get("username") or str(pos["user_id"]),
                 "position": pos,
