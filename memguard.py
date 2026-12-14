@@ -4,7 +4,7 @@
 scripts/host_memwatch.sh 兜底。这里只负责本进程 / 本 cgroup:
 
 - 用量 >= MEMGUARD_WARN_PCT (默认 75): 只把内部 level 标成 warn, 不发外部通知
-- 用量 >= MEMGUARD_CRIT_PCT (默认 90): 钉钉 + ntfy 紧急通知 (30 分钟一条),
+- 用量 >= MEMGUARD_CRIT_PCT (默认 90): 钉钉紧急通知 (30 分钟一条),
   并清缓存 / malloc_trim / 停掉因子构建子进程 / 置 under_pressure
   (live 快照、手动重建、新选股拒绝)
 - 回落到 MEMGUARD_RECOVER_PCT (默认 65) 以下: 清除压力标志; 仅当之前到过
@@ -405,7 +405,7 @@ def check_once(snap=None, now=None, notify_fn=None, relieve_fn=None, root=None):
             notify_fn("内存紧急", _describe(snap, extra))
             actions.append("notify:crit")
     elif pct >= WARN_PCT:
-        # 75% 只记内部状态。外部渠道从 90% 起才推, 避免日常波动刷钉钉/ntfy。
+        # 75% 只记内部状态。90% 起推送钉钉，避免日常波动刷屏。
         actions.append("warn")
         with _lock:
             if not _state["pressure"]:

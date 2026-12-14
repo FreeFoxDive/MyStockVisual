@@ -33,22 +33,9 @@ def _status(**kw):
     return base
 
 
-class _Recorder:
-    def __init__(self):
-        self.calls = []
-
-    def dingtalk(self, title, text):
-        self.calls.append(("dingtalk", title, text))
-        return True
-
-    def ntfy(self, title, text):
-        self.calls.append(("ntfy", title, text))
-        return True
-
-
 class WatchdogTest(unittest.TestCase):
     def setUp(self):
-        self.rec = _Recorder()
+        self.send = self.enterContext(mock.patch("dingtalk.send_markdown", return_value=True))
         watchdog.reset_state()
         for p in (
             mock.patch.object(error_notify, "_q", queue.Queue(maxsize=error_notify.QUEUE_MAX)),
@@ -58,14 +45,6 @@ class WatchdogTest(unittest.TestCase):
             mock.patch.object(error_notify, "_suppressed", 0),
             mock.patch.object(error_notify, "_start_worker", lambda: None),
             mock.patch.dict(os.environ, {"ERROR_NOTIFY_DISABLED": "", "WATCHDOG_EXIT_ON_STALL": ""}),
-        ):
-            p.start()
-            self.addCleanup(p.stop)
-        import dingtalk
-        import ntfy
-        for p in (
-            mock.patch.object(dingtalk, "send_markdown", self.rec.dingtalk),
-            mock.patch.object(ntfy, "send_markdown", self.rec.ntfy),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -125,7 +104,8 @@ class WatchdogTest(unittest.TestCase):
             actions = watchdog.check_once(now=now, in_session=True)
         self.assertIn("stall", actions)
         self.assertGreaterEqual(error_notify.drain_once(), 1)
-        self.assertIn("Stall", self.rec.calls[0][2])
+        self.send.assert_called_once()
+        self.assertIn("Stall", self.send.call_args.args[1])
 
     def test_no_stall_when_in_backoff(self):
         now = 100000.0

@@ -110,13 +110,10 @@ POST /api/screener/run ──► screener_runs(status=queued)
 
 ## notify.py：有序非阻塞通知队列
 
-`myappnotify` 的 `urlopen(timeout=10)` 是同步的，两个通道最坏阻塞 20 秒。原来的
-四处推送（持仓监控/到期提醒/价格预警/趋势线）都在监控循环里同步调用 —— 新加的
-选股与因子通知如果照抄，会把扫描 worker 与构建线程一起拖住。因此：
+Visual 只向钉钉发送外部通知。选股与因子构建把推送交给后台队列，扫描和构建线程无需等待机器人响应。
 
 - 生产者 `notify.notify(title, text, key=..., kind=...)` 只做 `put_nowait`，永不阻塞；
-- 单个守护线程 FIFO 消费 → **严格保序**（进度 → 完成），一条消息内先钉钉后 ntfy、
-  各自 try/except（单通道失败不影响另一通道，也不打乱后续顺序）；
+- 单个守护线程按入队顺序向钉钉发送，先发进度，后发完成通知。发送失败不会打乱后续顺序。
 - `kind="progress"` + `key`：入队时同 key 只留最新一条；出队时入队超过
   `NOTIFY_PROGRESS_TTL_SEC`（默认 300s）的进度消息直接丢弃；事件类消息不丢；
 - 失败原地重试一次（`NOTIFY_RETRY_BACKOFF_SEC`），仍失败只计数 + 经

@@ -14,7 +14,7 @@ venv/Scripts/python.exe -u visual/server.py
 # 浏览器打开 http://localhost:8888
 ```
 
-用项目 venv 启动（系统 Python 缺 `mairui` 等依赖）。自动加载 `visual/.env`，没有则回退项目根 `.env`（`AF_API_KEY` / 钉钉 / ntfy / 管理员口令）。
+用项目 venv 启动（系统 Python 缺 `mairui` 等依赖）。自动加载 `visual/.env`，没有则回退项目根 `.env`（`AF_API_KEY` / 钉钉 / 管理员口令）。
 
 前端行情状态由 Vue 3 + Pinia 的 `static/js/market-store.js` 统一接收；首次请求、SSE 和轮询都必须经该 Store 验收后才更新页面。第三方运行时自托管在 `static/vendor/`，不依赖外部 CDN。
 
@@ -48,8 +48,8 @@ venv/Scripts/python.exe -u visual/server.py
 | 请求频率限制 | 服务端令牌桶 120次/分钟 |
 | 安全 | CSP、同源 Cookie 会话、CSRF 双提交、登录爆破锁定；SQL 参数化；日志密钥脱敏 |
 | 交易记录 | 多账户登录，买卖记录增删改查；录入校验日期/日K振幅/成交量；按周/月/年统计盈亏与胜率（默认周，详见 [docs/trades.md](docs/trades.md)） |
-| 持仓监控 | 参与监控的用户填齐止盈/保本/止损（止盈>保本>止损）后盘中监控，钉钉 + ntfy 推送；关联模型的持仓在推荐周期到期日 10:00/14:00 提醒平仓 |
-| 风控价缺失提醒 | 每个交易日 09:35（`RISK_REMINDER_AT` 可调）检查参与监控用户的持仓中**三者都没填**的记录，每人每笔每日一次：写 `monitor_alerts`（`risk_missing`，监控中心「最近告警」可见）+ 钉钉/ntfy；交易记录列表里这类持仓的风控列直接显示「未设风控」。口径与持仓监控一致（管理员恒开 / `monitor_enabled=1`），逆回购除外 |
+| 持仓监控 | 普通持仓填齐止盈、保本、止损三价，吊灯模型填写 N。盘中告警通过钉钉推送。普通模型设置推荐周期后，到期日 10:00 和 14:00 提醒平仓 |
+| 风控价缺失提醒 | 每个交易日 09:35（`RISK_REMINDER_AT` 可调）检查参与监控用户的持仓中**三者都没填**的记录，每人每笔每日一次：写 `monitor_alerts`（`risk_missing`，监控中心「最近告警」可见）+ 钉钉；交易记录列表里这类持仓的风控列直接显示「未设风控」。口径与持仓监控一致（管理员恒开 / `monitor_enabled=1`），逆回购除外 |
 | 持仓风控线 | 主页当前代码持仓中时，代码/名称旁显示「持仓中」徽章（悬停或点击看买入均价/数量/模型建议持仓交易日，填了风控价时并列出止盈/保本/止损），主图画三条同款虚线 + 名称标签，面板栏「风控线」勾选框一键显隐（跟账号同步）；取「有风控价的最新一笔持仓」（排除已平仓/逆回购）；配色在 `theme.css` 的 `--risk-tp/--risk-be/--risk-sl` 定义亮暗两套 |
 | 代码·名称入口 | 工具栏的代码·名称整体是东财股吧链接（悬停「去股吧」，只在名称下画下划线：点名称跳股吧）；点代码则是复制代码（悬停「点击复制代码」；可 Tab 聚焦 + Enter 复制，已阻止冒泡避免连带跳转）；无股吧地址的标的不挂链接，也不显示可点暗示。股吧地址口径：指数 `zs`+市场前缀、ETF 小写市场前缀、个股裸 6 位；取不到代码（如指数无代码）时摘掉链接，名称不可点 |
 | 贴线标签避让 | 同一列的贴线标签（现价签「现价 10.42」/风控三签/画线的水平线价格签与 🔔 名称签）按「最小位移」纵向错开：现价签优先级最高（钉在自己的线上，每 1.25s 随快照重排一次），让位的是风控签，画线注解给行情签让位；挤不下时该签只留虚线不留字（数值在徽章悬停里）。左右两列各排一次，缩放/切周期/分时/盘中快照都会重算 |
@@ -62,9 +62,9 @@ venv/Scripts/python.exe -u visual/server.py
 | 市场时段 | 唯一口径在 `market_hours.py`：`in_session` 只表示连续竞价（09:30-11:30/13:00-15:00），`is_live` 才是"要不要拉行情"（含 09:15-09:30 集合竞价），`can_connect_stream` 是"能不能建流"（交易日 09:00~15:00）。主图/监控/交易/选股**四页**共用 `js/market-clock.js`：相位靠 SSE 推送、开盘靠服务端给的相对秒数精确唤醒、兜底心跳 ≤10 分钟、标签页隐藏时零探测、回到前台/断网恢复/休眠醒来立即补一次。侧栏基本信息末尾的「下一开盘」行显示 `13:00 余 1:23:45` 这类提示（同日给时刻 + 倒计时，跨日给 `MM-DD HH:MM`；值每秒就地更新，不重绘面板） |
 | 港股/美股 | AlphaFeed 源 日/周/月K + 快照；专用令牌桶 8/min（额度 10/min 的 4/5，env 可调）；v1 不含分时 |
 | 搜索增强 | 覆盖 A股/ETF/指数/港股/美股，结果带类型徽标（指数/ETF/港/美）；排序 股票(含港/美) > ETF > 指数，下拉最多 50 条。查询先按 NFKC + 交易所标记（后缀/前缀）归一成「完整 symbol / 裸代码 / 原串」多个比对键再取最高分，避免完整代码被自己的打分过滤掉 |
-| 价格预警 | 自定义条件（现价/涨跌幅 ≥/≤ 数值，AND 组合），监控循环盘中评估，30 分钟冷却，钉钉/ntfy 推送；工具栏 🔔 管理。`change_pct` 全线统一为百分数（AF 官方小数在 `feed._row_to_quote` 出口 ×100，见 docs/known-issues.md §5） |
-| 趋势线监控 | 选中趋势线/射线/水平线 → 画线菜单「🔔监控」→ 强制命名 + 跌破幅度%（默认 个股 2 / ETF·指数 3）→ 现价跌破线值×(1−pct%) 时盘中推送钉钉/ntfy，每条线每日一次；监控配置随画线保存（含复权口径），拖动即跟随，预警弹窗可总览；日/周/月K 支持。监控中心「去图表」跳回该监控线所在周期（`/?symbol=…&period=1w`） |
-| 条件选股 | `/screener.html`：**40+ 指标**（技术指标 / 量价 / 基本面估值 / 资金与筹码四组，见 [docs/screener.md](docs/screener.md)）任意组合。**AND / OR 两种模式**：OR 时结果带「命中 N 项」并可按满足项数筛选，每行展开逐条件 ✅/❌ 与实测值。**扫的是因子库**（默认手动构建，管理页可改回交易日 18:00 自动；见 [docs/factors.md](docs/factors.md)）→ 秒级、不再逐只拉K；**同一快照版本、同条件不重扫**（cache_key 命中直接复用结果）。任务化 + FIFO 队列：按用户隔离，看不到也停不了别人的（管理员在 `/admin.html` 有队列视图与因子库面板）。条件框扫描中锁定、支持 ✎ 修改；历史最多 3 次（含 0 命中与「已取消（保留部分结果）」）；开始/阶段（默认 50%）/完成各推一次钉钉/ntfy + 站内告警 |
+| 价格预警 | 自定义条件（现价/涨跌幅 ≥/≤ 数值，AND 组合），监控循环盘中评估，30 分钟冷却，钉钉推送；工具栏 🔔 管理。`change_pct` 全线统一为百分数（AF 官方小数在 `feed._row_to_quote` 出口 ×100，见 docs/known-issues.md §5） |
+| 趋势线监控 | 选中趋势线/射线/水平线 → 画线菜单「🔔监控」→ 强制命名 + 跌破幅度%（默认 个股 2 / ETF·指数 3）→ 现价跌破线值×(1−pct%) 时盘中推送钉钉，每条线每日一次；监控配置随画线保存（含复权口径），拖动即跟随，预警弹窗可总览；日/周/月K 支持。监控中心「去图表」跳回该监控线所在周期（`/?symbol=…&period=1w`） |
+| 条件选股 | `/screener.html`：**40+ 指标**（技术指标 / 量价 / 基本面估值 / 资金与筹码四组，见 [docs/screener.md](docs/screener.md)）任意组合。**AND / OR 两种模式**：OR 时结果带「命中 N 项」并可按满足项数筛选，每行展开逐条件 ✅/❌ 与实测值。**扫的是因子库**（默认手动构建，管理页可改回交易日 18:00 自动；见 [docs/factors.md](docs/factors.md)）→ 秒级、不再逐只拉K；**同一快照版本、同条件不重扫**（cache_key 命中直接复用结果）。任务化 + FIFO 队列：按用户隔离，看不到也停不了别人的（管理员在 `/admin.html` 有队列视图与因子库面板）。条件框扫描中锁定、支持 ✎ 修改；历史最多 3 次（含 0 命中与「已取消（保留部分结果）」）；开始/阶段（默认 50%）/完成各推一次钉钉 + 站内告警 |
 | 因子库 | 全市场日K级因子（技术/量价/筹码本地计算 + 基本面/资金/龙虎榜/质押/ETF溢价外部快照）。**默认手动构建**，管理页可切换为交易日 18:00 自动；开始/完成/异常通知管理员，页面可见进度与**最近 5 个交易日**完成情况。快照过时（手动：落后于最近已收盘日；自动：到构建时刻后仍没有当天快照；或是缺收盘后数据的临时快照）时选股前二次确认。失败 30 分钟退避重试最多 3 次，管理员可手动/强制重建（开不了跑会如实回报原因）。存储 `.cache/factors.db` + `snapshot_<交易日>.pkl.gz`，详见 [docs/factors.md](docs/factors.md) |
 | 市场数据抽屉 | 主面板 📊：个股资金流向（东财 push2his→push2delay 自动回退）、龙虎榜、分红送配、公告（akshare/东财源 + 缓存）；麦蕊源：交易所公告（日期倒序）、主力净流入（当前股单票键值视图 + 全市场排名）、股东户数变化（上方近三年折线图，横轴刻度=每期公布的截至日期，纵轴=股东户数；下方明细表常显并列出全部记录，抽屉按图表/表格较宽者自适应）、十大股东、十大流通股东、解禁限售（含解禁市值/占流通股%） |
 
@@ -94,13 +94,15 @@ visual/
 ├── indicators.py      # 指标计算
 ├── chips.py           # 东财筹码分布 (CYQ 算法移植 + 取数/缓存)
 ├── trades.py          # 交易记录后端 (DB / 鉴权 / CRUD / 统计 / 选股任务表)
-├── monitor.py         # 持仓监控循环 (快照序列 + 告警 + 风控价缺失提醒 + 钉钉/ntfy)
+├── monitor.py         # 持仓监控循环 (快照序列 + 告警 + 风控价缺失提醒 + 钉钉)
 ├── factors.py         # 每日因子库 (默认手动; 可切交易日 18:00 自动; 调度/存储/外部快照)
 ├── screener_metrics.py# 选股条件注册表 (指标目录 + 判定, 前后端共用)
 ├── af_limits.py       # AlphaFeed Pro 限额表与取数预算折算
 ├── feed.py            # AlphaFeed REST 行情接入 (令牌桶)
 ├── dingtalk.py        # 钉钉薄包装 (myappnotify)
-├── ntfy.py            # ntfy 薄包装 (myappnotify)
+├── scripts/
+│   ├── host_memwatch.sh          # 宿主机内存和容器事件监控
+│   └── host_memwatch_dingtalk.py # 独立的钉钉签名与发送
 ├── notify.py          # 有序非阻塞业务通知队列 (单线程 FIFO + 进度去重)
 ├── monitor_format.py  # 监控通知的行情精度与 Markdown 文本处理
 ├── error_notify.py    # 脱敏错误告警 (按 source 聚合 + 预算)
@@ -312,19 +314,19 @@ AlphaFeed 日内走势接口 `/v1/klines/intraday`（限额 60/min，与「分�
 
 ### 持仓监控配置
 
-写在 `visual/.env`（独立部署时不必依赖项目根）：
+Visual 的外部通知只发到钉钉，站内告警仍可在监控中心查询。将行情密钥、机器人令牌和签名密钥写入 `visual/.env`。
 
 ```
 AF_API_KEY=...
 DINGDING_WEB_HOOK_TOKEN=...
 DINGDING_BOT_SIGN=...
-NTFY_URL=https://ntfy.example.com
-NTFY_TOPIC=stock
-NTFY_USER=...
-NTFY_PASSWORD=...
 ```
 
-未配置的通道会跳过并打错误日志，不中断监控。
+两项钉钉配置缺一时跳过推送并记录日志，监控继续运行。机器人令牌只填 `access_token` 参数值，签名密钥填写机器人加签设置中的密钥。
+
+持仓卡片按账户、单笔持仓和交易日合并同轮事件。账户按各自最紧急的告警排序，同一账户内优先展示止损和确认退出。同笔持仓的行情只列一次，每页正文最多 4,096 个 UTF-8 字节。
+
+吊灯建仓当日只展示试算价。已有持仓的价格口径待核验时隐藏保护线，保留持有天数和到期提醒。当日有效行情完成校准且快照保存成功后，系统合并补发监控价位。同轮已有这笔持仓的告警时，价位随告警一起发送。历史回放和只读查询不补发。详见[持仓监控规则](docs/trades.md)。
 
 **数据源告警**：麦蕊返回 429 时仍退避并异步发送通知，按源名每天最多一条。可在 `.env` 用 `SOURCE_ALERT_DISABLED=1` 关闭通知。K 线遇到空数据、异常或超时只在本次请求内回退，后续请求仍按配置顺序尝试。
 
@@ -353,13 +355,11 @@ venv/Scripts/python.exe -m unittest discover -s visual/test
 
 `discover` 会跑前端逻辑的 **Node 镜像测试**（`test_daily_tail_js.py`、`test_chart_patch_js.py`、`test_quote_poll_js.py`、`test_gaps_js.py`、`test_chips_js.py`、`test_patterns_js.py`、`test_drawings_js.py`），需本机安装 **Node.js**；无 Node 时这些用例 skip，其余 Python mock 测试仍可通过。
 
-钉钉 / ntfy 真连通（会发一条测试消息，平时不要跑）：
+仅在需要实际发送一条钉钉测试消息时运行以下命令。
 
 ```
 set DINGTALK_LIVE=1
 venv/Scripts/python.exe -u visual/test/test_monitor.py TestDingTalk.test_live_robot_reachable
-set NTFY_LIVE=1
-venv/Scripts/python.exe -u visual/test/test_monitor.py TestNtfy.test_live_reachable
 ```
 
 ## 安全性
@@ -473,17 +473,30 @@ docker builder prune -a -f  # 磁盘告急才用: 连被镜像引用的缓存一
 
 ### 内存告警
 
-进程内 `memguard`（随服务启动）读 cgroup 用量：约 75% 只把内部 level 标成 warn，不推外部渠道；约 90% 才走钉钉/ntfy 发紧急通知，并清缓存、把空闲内存还给系统、停掉因子构建子进程。回到约 65% 以下时，只有此前到过 90% 才发恢复通知。容器被杀掉之后这条链路发不出消息，宿主机上再跑一层：
+进程内的 `memguard` 随服务启动并读取 cgroup 用量。约 75% 时只记录内部警告，约 90% 时发钉钉紧急通知、清缓存、释放空闲内存并停止因子构建子进程。用量降到约 65% 以下时，只有此前到过 90% 才发恢复通知。
+
+容器退出后，由 Linux 宿主机独立报告内存不足、Swap 偏高、OOM 和重启风暴。把 [host_memwatch.sh](scripts/host_memwatch.sh) 与 [host_memwatch_dingtalk.py](scripts/host_memwatch_dingtalk.py) 一起部署到宿主机同一目录。脚本使用 Bash 和系统 `python3` 标准库，无需安装项目 venv 或在容器内执行。常驻监听账户需要有权运行 `docker events`。
+
+两个入口都优先使用环境变量 `DINGDING_WEB_HOOK_TOKEN` 和 `DINGDING_BOT_SIGN`，缺项从脚本目录上一级的 `.env`（默认 `visual/.env`）补齐。也可在 cron 和常驻服务环境中分别设置 `HOST_MEMWATCH_ENV` 指向配置文件的绝对路径。凭据缺失时只记录跳过。请只让运行账户读取配置文件。
 
 ```bash
-# 每分钟看 MemAvailable / swap（cron）
-* * * * * /path/to/visual/scripts/host_memwatch.sh check
-
-# 常驻监听 docker OOM 与 10 分钟内重启超过 3 次
-/path/to/visual/scripts/host_memwatch.sh events
+# crontab 每分钟检查一次可用内存和 Swap
+* * * * * /bin/bash /path/to/visual/scripts/host_memwatch.sh check
 ```
 
-凭据用 `visual/.env` 里已有的 `NTFY_URL` / `NTFY_TOPIC` / `NTFY_USER` / `NTFY_PASSWORD`。阈值可用 `HOST_MEM_AVAILABLE_MB`（默认 120）和 `HOST_SWAP_USED_PCT`（默认 60）覆盖。
+常驻服务可使用以下 systemd 配置片段。
+
+```ini
+[Service]
+ExecStart=/bin/bash /path/to/visual/scripts/host_memwatch.sh events
+Restart=always
+```
+
+**升级时请重启宿主机上运行 `events` 的常驻服务**，使它加载新脚本。仅重建 Visual 容器不会刷新宿主机进程。`check` 在下次 cron 调用时自动使用新版。
+
+- `check` 默认在可用内存低于 120 MB 或 Swap 使用率超过 60% 时分别提醒。阈值由 `HOST_MEM_AVAILABLE_MB` 和 `HOST_SWAP_USED_PCT` 控制。
+- `events` 默认监听 `HOST_WATCH_CONTAINER=stock-visual`。同一次 OOM 产生的 `oom` 和 `die(137)` 在 10 秒内只通知一次。默认在 600 秒内退出超过 3 次时提醒重启风暴，可调整 `HOST_RESTART_WINDOW_SEC` 与 `HOST_RESTART_MAX`。
+- 内存、Swap 和重启风暴分别冷却 `HOST_MEM_COOLDOWN_SEC` 秒，默认 1,800 秒。运行账户需能写入状态目录 `HOST_MEMWATCH_STATE`，默认 `/tmp/host_memwatch`。
 
 改 Dockerfile / .dockerignore 时的注意点：
 

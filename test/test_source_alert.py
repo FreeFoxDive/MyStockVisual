@@ -28,7 +28,7 @@ if str(_VISUAL_DIR) not in sys.path:
 import error_notify  # noqa: E402
 import source_alert  # noqa: E402
 
-# 整套用例不许发出真实的钉钉/ntfy 消息。`unittest discover` 会先 import 完所有测试模块
+# 整套用例不许发出真实的钉钉消息。`unittest discover` 会先 import 完所有测试模块
 # 再执行, 所以在模块级置默认值即可覆盖整轮 (各用例要验证"会发"时自己在 patch 里摘掉它)。
 # 单个文件运行时，触发 429 的用例也会各自打桩。
 os.environ.setdefault("SOURCE_ALERT_DISABLED", "1")

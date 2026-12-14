@@ -2,17 +2,17 @@
 # 宿主机内存与容器 OOM 告警。
 #
 # 容器里的 memguard 看不到其他服务占了多少内存, 容器被杀掉之后也发不出消息。
-# 这一层跑在宿主机上, 走同一套 ntfy (visual/.env 的 NTFY_URL / NTFY_TOPIC /
-# NTFY_USER / NTFY_PASSWORD)。
+# 宿主机用同目录的 host_memwatch_dingtalk.py 和系统 Python 3 标准库发签名钉钉。
+# 默认读取 visual/.env，可用 HOST_MEMWATCH_ENV 指向其他文件。更新脚本后重启 events。
 #
-#   ./scripts/host_memwatch.sh check     # 每分钟一次: MemAvailable / Swap
-#   ./scripts/host_memwatch.sh events    # 常驻: docker events 监听 OOM 与重启风暴
+#   bash scripts/host_memwatch.sh check     # 每分钟一次: MemAvailable / Swap
+#   bash scripts/host_memwatch.sh events    # 常驻: docker events 监听 OOM 与重启风暴
 #
 # cron:
-#   * * * * * /path/to/visual/scripts/host_memwatch.sh check
+#   * * * * * /bin/bash /path/to/visual/scripts/host_memwatch.sh check
 # systemd (timer 调 check; events 用一个简单 service 常驻):
 #   [Service]
-#   ExecStart=/path/to/visual/scripts/host_memwatch.sh events
+#   ExecStart=/bin/bash /path/to/visual/scripts/host_memwatch.sh events
 #   Restart=always
 #
 # 阈值 (可用环境变量覆盖):
@@ -25,7 +25,6 @@
 
 set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ENV_FILE="${HOST_MEMWATCH_ENV:-$SCRIPT_DIR/../.env}"
 STATE_DIR="${HOST_MEMWATCH_STATE:-/tmp/host_memwatch}"
 AVAIL_MB="${HOST_MEM_AVAILABLE_MB:-120}"
 SWAP_PCT="${HOST_SWAP_USED_PCT:-60}"
@@ -36,53 +35,9 @@ RESTART_MAX="${HOST_RESTART_MAX:-3}"
 
 mkdir -p "$STATE_DIR"
 
-load_env() {
-  [[ -f "$ENV_FILE" ]] || return 0
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
-    key="${line%%=*}"
-    val="${line#*=}"
-    val="${val%\"}"
-    val="${val#\"}"
-    val="${val%\'}"
-    val="${val#\'}"
-    case "$key" in
-      NTFY_URL|NTFY_TOPIC|NTFY_USER|NTFY_PASSWORD)
-        if [[ -z "${!key:-}" ]]; then
-          export "$key=$val"
-        fi
-        ;;
-    esac
-  done < "$ENV_FILE"
-}
-
-ntfy_send() {
-  local title="$1" text="$2"
-  load_env
-  if [[ -z "${NTFY_URL:-}" ]]; then
-    echo "host_memwatch: 未配置 NTFY_URL, 跳过推送: $title" >&2
-    return 0
-  fi
-  # 与 ntfy.py 一致: URL 自带 path 时 path 即 topic, 否则拼 NTFY_TOPIC
-  local url="${NTFY_URL%/}"
-  local rest="${url#*://}"
-  if [[ "$rest" != */* ]]; then
-    if [[ -z "${NTFY_TOPIC:-}" ]]; then
-      echo "host_memwatch: NTFY_URL 无 topic 且未配置 NTFY_TOPIC, 跳过推送: $title" >&2
-      return 0
-    fi
-    url="$url/$NTFY_TOPIC"
-  fi
-  if [[ -n "${NTFY_USER:-}" ]]; then
-    curl -fsS --max-time 10 -u "$NTFY_USER:${NTFY_PASSWORD:-}" \
-      -H "Title: $title" -H "Priority: high" \
-      --data-binary "$text" "$url" >/dev/null || true
-  else
-    curl -fsS --max-time 10 \
-      -H "Title: $title" -H "Priority: high" \
-      --data-binary "$text" "$url" >/dev/null || true
-  fi
+dingtalk_send() {
+  # 凭据、签名和通知内容都不经过命令行。单次推送失败不影响后续监控。
+  printf '%s\n%s' "$1" "$2" | python3 -I -S "$SCRIPT_DIR/host_memwatch_dingtalk.py" || true
 }
 
 cooled() {
@@ -122,12 +77,12 @@ cmd_check() {
   fi
   if (( avail_mb < AVAIL_MB )); then
     if cooled "low-mem"; then
-      ntfy_send "宿主机内存不足" "$now MemAvailable ${avail_mb}MB < ${AVAIL_MB}MB (swap 已用 ${pct}%)"
+      dingtalk_send "宿主机内存不足" "$now MemAvailable ${avail_mb}MB < ${AVAIL_MB}MB (swap 已用 ${pct}%)"
     fi
   fi
   if (( pct > SWAP_PCT )); then
     if cooled "swap"; then
-      ntfy_send "宿主机 swap 偏高" "$now swap 已用 ${pct}% > ${SWAP_PCT}% (MemAvailable ${avail_mb}MB)"
+      dingtalk_send "宿主机 swap 偏高" "$now swap 已用 ${pct}% > ${SWAP_PCT}% (MemAvailable ${avail_mb}MB)"
     fi
   fi
 }
@@ -153,7 +108,7 @@ cmd_events() {
     # 一次 OOM 会先后出 oom 与 die(137) 两条事件, 10s 内只推一次
     if [[ "$action" == "oom" || "$exitcode" == "137" ]]; then
       if (( now - last_oom > 10 )); then
-        ntfy_send "stock-visual OOM" "$(date '+%F %T') 容器被杀掉 action=$action exit=${exitcode:-?}"
+        dingtalk_send "$CONTAINER OOM" "$(date '+%F %T') 容器被杀掉 action=$action exit=${exitcode:-?}"
       fi
       last_oom="$now"
     fi
@@ -163,7 +118,7 @@ cmd_events() {
     n="$(note_event "$now")"
     if (( n > RESTART_MAX )); then
       if cooled "restart-storm"; then
-        ntfy_send "stock-visual 重启风暴" "$(date '+%F %T') ${WINDOW}s 内退出 ${n} 次 (阈值 ${RESTART_MAX})"
+        dingtalk_send "$CONTAINER 重启风暴" "$(date '+%F %T') ${WINDOW}s 内退出 ${n} 次 (阈值 ${RESTART_MAX})"
       fi
     fi
   done

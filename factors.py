@@ -15,7 +15,7 @@
 
 调度线程每 5 分钟巡检。``settings.auto_mode`` 缺省为手动 (不自动拉起);
 切到自动后, 交易日到点且当日未成功才构建。失败每 30 分钟重试, 最多 3 次。
-开始/完成/异常都会通知管理员 (站内 + 钉钉/ntfy), 进度 (phase/percent)
+开始/完成/异常都会通知管理员 (站内 + 钉钉), 进度 (phase/percent)
 落 ``builds`` 表供页面查询。
 """
 from __future__ import annotations
@@ -1125,7 +1125,7 @@ def external_meta(day, symbols):
 
 # ── 构建 ──
 def _notify_state(kind, day, extra=""):
-    """开始/完成/异常: 站内通知管理员 + 钉钉/ntfy (先落库再入队)。"""
+    """开始、完成和异常时通知管理员，先写站内记录再将钉钉提醒入队。"""
     titles = {"start": "因子库更新开始", "done": "因子库更新完成", "error": "因子库更新失败"}
     alert_types = {"start": "factors_build_start", "done": "factors_build_done",
                    "error": "factors_build_error"}

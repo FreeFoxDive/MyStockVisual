@@ -1,4 +1,4 @@
-"""有序非阻塞业务通知队列 (钉钉 + ntfy)。
+"""有序非阻塞钉钉业务通知队列。
 
 与 error_notify.py 的分工:
 
@@ -6,13 +6,11 @@
 - notify (本模块): 承载**有序业务通知** (持仓提醒 / 选股进度 / 因子构建), 不聚合,
   严格按入队顺序投递。
 
-为什么需要它: myappnotify 的 ``urlopen(timeout=10)`` 是同步的, 两个通道最坏阻塞
-20 秒。监控循环、选股 worker、因子构建线程都不得被推送拖住 —— 生产者只入队,
-由单个守护线程消费。
+myappnotify 的 ``urlopen(timeout=10)`` 是同步的。监控循环、选股 worker、因子构建
+线程只负责入队，由单个守护线程消费。
 
-保序: 单线程 + FIFO, 同一时刻只有一条消息在发; 一条消息内先钉钉后 ntfy, 各自
-独立 try/except (单通道失败不影响另一通道, 也不打乱后续消息顺序)。失败原地重试
-一次 (NOTIFY_RETRY_BACKOFF_SEC), 仍失败只计数并经 error_notify 暴露, 不无限重试。
+队列按 FIFO 顺序发送。默认格式为 Markdown，监控可指定 ActionCard。
+发送失败按原格式原地重试一次 (NOTIFY_RETRY_BACKOFF_SEC)，仍失败则计数并上报 error_notify。
 
 进度消息 (``kind="progress"`` + ``key``): 入队时移除同 key 的旧进度消息只留最新;
 出队时入队超过 NOTIFY_PROGRESS_TTL_SEC 的进度消息直接丢弃 —— 进度语义单调,
@@ -46,7 +44,7 @@ _q: deque = deque()
 _busy = False
 _sent = 0
 _failed = 0
-_skipped = 0      # 未配置任何通道 → 不算失败 (与 _configured 的注释对齐)
+_skipped = 0      # 未配置钉钉时计入跳过
 _dropped = 0
 _expired = 0
 _worker: threading.Thread | None = None
@@ -57,21 +55,24 @@ def _disabled() -> bool:
     return os.environ.get("NOTIFY_DISABLED", "").strip() in ("1", "true", "yes")
 
 
-def notify(title, text, *, key=None, kind="event", ts=None) -> bool:
+def notify(title, text, *, key=None, kind="event", ts=None, format="markdown") -> bool:
     """零阻塞入队。任何情况下不抛, 生产者永不因推送卡住。
 
     key + kind="progress" 时同 key 只保留最新一条 (进度语义单调, 丢弃旧值不产生乱序)。
     队列满时优先丢弃最旧的进度消息 (没有则丢最旧一条), 新消息总是保留。
-    返回是否入队成功 (未配置/静默/异常都返回 False, 不影响调用方流程)。
+    返回是否入队成功。配置检查在消费端完成，缺少钉钉凭据时计入 skipped。
     """
     if _disabled():
         return False
     global _dropped
     try:
+        if format not in ("markdown", "action_card"):
+            log.warning("不支持的钉钉消息格式")
+            return False
         _start_worker()
         item = {
             "title": str(title), "text": str(text),
-            "key": key, "kind": str(kind or "event"),
+            "key": key, "kind": str(kind or "event"), "format": format,
             "ts": time.time() if ts is None else float(ts),
         }
         with _cv:
@@ -89,8 +90,8 @@ def notify(title, text, *, key=None, kind="event", ts=None) -> bool:
             _q.append(item)
             _cv.notify_all()
         return True
-    except Exception as e:      # 通知绝不反向影响业务线程
-        log.warning("通知入队失败: %s", e)
+    except Exception:      # 通知绝不反向影响业务线程
+        log.warning("通知入队失败")
         return False
 
 
@@ -103,42 +104,26 @@ def stats() -> dict:
 
 # ── 发送 ──
 def _configured() -> bool:
-    """是否至少配置了一个推送通道 (未配置时的 False 不计入失败)。"""
     try:
         import dingtalk
-        dingtalk._load_env()
+        return dingtalk.configured()
     except Exception:
-        pass
-    if os.environ.get("DINGDING_WEB_HOOK_TOKEN") and os.environ.get("DINGDING_BOT_SIGN"):
-        return True
-    try:
-        import ntfy
-        ntfy._load_env()
-        return bool(ntfy._env_ready())
-    except Exception:
+        log.warning("读取钉钉配置失败")
         return False
 
 
-def _send_both(title, text) -> bool:
-    """先钉钉后 ntfy, 各自独立 try/except; 任一成功即算成功。"""
-    ok = False
+def _send(item) -> bool:
     try:
         import dingtalk
-        ok = bool(dingtalk.send_markdown(title, text)) or ok
+        sender = dingtalk.send_action_card if item["format"] == "action_card" else dingtalk.send_markdown
+        return bool(sender(item["title"], item["text"]))
     except Exception:
-        log.warning("钉钉推送异常", exc_info=False)
-    try:
-        import ntfy
-        ok = bool(ntfy.send_markdown(title, text)) or ok
-    except Exception:
-        log.warning("ntfy 推送异常", exc_info=False)
-    return ok
+        log.warning("钉钉推送异常")
+        return False
 
 
 def _report_failure(item):
-    """失败只经 error_notify 暴露 (带窗口聚合); 未配置通道时不报 (不是故障)。"""
-    if not _configured():
-        return
+    """已配置钉钉且发送仍失败时，经 error_notify 聚合上报。"""
     try:
         import error_notify
         error_notify.notify_error("push", "SendFailed", item.get("title") or "-")
@@ -147,29 +132,25 @@ def _report_failure(item):
 
 
 def _deliver(item) -> bool:
-    """发送一条消息 (含一次重试与计数)。返回是否成功。
-
-    未配置任何通道 (钉钉/ntfy 都没配) 时不计入 failed 也不上报 —— 那是"没开推送",
-    不是"推送失败"。
-    """
+    """发送一条消息，按原格式重试并计数。未配置时跳过发送和重试。"""
     global _sent, _failed, _skipped
-    ok = _send_both(item["title"], item["text"])
+    if not _configured():
+        with _cv:
+            _skipped += 1
+        log.info("未配置钉钉，跳过业务通知")
+        return False
+    ok = _send(item)
     if not ok and RETRY_BACKOFF_SEC > 0:
         time.sleep(RETRY_BACKOFF_SEC)
-        ok = _send_both(item["title"], item["text"])
+        ok = _send(item)
     if ok:
         with _cv:
             _sent += 1
         return True
-    configured = _configured()
     with _cv:
-        if configured:
-            _failed += 1
-        else:
-            _skipped += 1
-    if configured:
-        log.warning("推送失败 (钉钉/ntfy 均未成功): %s", item["title"])
-        _report_failure(item)
+        _failed += 1
+    log.warning("钉钉推送失败 (%s)", item["format"])
+    _report_failure(item)
     return False
 
 

@@ -3,16 +3,16 @@
 由 `market` 在麦蕊命中官方 429 限流时调用。闸门按源名记，跨日恢复。
 
 写法定式照 `af_intraday.py`: {key: date} + 锁 + 可 patch 的 `_today()` + `reset()`。
-真正的发送委托给 `error_notify.notify_alert` (异步队列 + 工作线程 + 全局预算 + 双通道),
+真正的发送委托给 `error_notify.notify_alert` (异步队列 + 工作线程 + 全局预算 + 钉钉),
 本模块只决定"该不该发、发什么"。
 
 环境变量:
-  SOURCE_ALERT_DISABLED=1   关掉数据源告警 (默认开; 未配置的通道由 dingtalk/ntfy 各自跳过)
+  SOURCE_ALERT_DISABLED=1   关掉数据源告警 (默认开，未配置钉钉时跳过发送)
 
 **测试侧注意**: 触发 429 退避的用例必须打桩本条路径 (`source_alert.notify`), 否则会真的发出
-钉钉/ntfy 消息 —— `visual/test/test_source_alert.py` 在模块级把 SOURCE_ALERT_DISABLED
+钉钉消息 —— `visual/test/test_source_alert.py` 在模块级把 SOURCE_ALERT_DISABLED
 默认置 1 兜底 (unittest discover 会先 import 完所有测试模块再跑), 单个文件单跑时由各
-测试基类自己打桩。要真验通道连通性, 用 README 里 DINGTALK_LIVE=1 / NTFY_LIVE=1 那套。
+测试基类自己打桩。要真验通道连通性, 用 README 里的 DINGTALK_LIVE=1。
 """
 from __future__ import annotations
 
@@ -74,7 +74,7 @@ def _release(source) -> None:
 
 
 def _text(source, reason, detail, cooldown_sec) -> str:
-    """正文必须自带源名。钉钉/ntfy 的 title 只出现在会话列表预览，群消息正文只有 text。"""
+    """正文必须自带源名。钉钉 Markdown 的 title 只出现在会话列表预览，群消息正文只有 text。"""
     who = _gate_key(source)
     parts = [f"数据源 {who}：{reason}"]
     if cooldown_sec:

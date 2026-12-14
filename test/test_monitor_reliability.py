@@ -28,19 +28,6 @@ class _Stop(Exception):
     """在 sleep 处打断 _loop 的无限循环。"""
 
 
-class _Recorder:
-    def __init__(self):
-        self.calls = []
-
-    def dingtalk(self, title, text):
-        self.calls.append(("dingtalk", title, text))
-        return True
-
-    def ntfy(self, title, text):
-        self.calls.append(("ntfy", title, text))
-        return True
-
-
 class _FakeFeed:
     backend = "fake"
 
@@ -53,7 +40,8 @@ class _FakeFeed:
 
 class MonitorReliabilityTest(unittest.TestCase):
     def setUp(self):
-        self.rec = _Recorder()
+        self.send = self.enterContext(mock.patch("dingtalk.send_markdown", return_value=True))
+        self.card = self.enterContext(mock.patch("dingtalk.send_action_card", return_value=True))
         self._orig_status = dict(monitor._status)
         for p in (
             mock.patch.object(error_notify, "_q", queue.Queue(maxsize=error_notify.QUEUE_MAX)),
@@ -63,14 +51,6 @@ class MonitorReliabilityTest(unittest.TestCase):
             mock.patch.object(error_notify, "_suppressed", 0),
             mock.patch.object(error_notify, "_start_worker", lambda: None),
             mock.patch.dict(os.environ, {"ERROR_NOTIFY_DISABLED": ""}),
-        ):
-            p.start()
-            self.addCleanup(p.stop)
-        import dingtalk
-        import ntfy
-        for p in (
-            mock.patch.object(dingtalk, "send_markdown", self.rec.dingtalk),
-            mock.patch.object(ntfy, "send_markdown", self.rec.ntfy),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -108,7 +88,9 @@ class MonitorReliabilityTest(unittest.TestCase):
         self.assertLess(elapsed, 2.0, "通知不得阻塞循环(应很快走到 sleep 断点)")
         self.assertEqual(monitor.get_status()["last_error"], "boom")
         self.assertEqual(error_notify.drain_once(), 1)
-        self.assertIn("RuntimeError", self.rec.calls[0][2])
+        self.send.assert_called_once()
+        self.assertIn("RuntimeError", self.send.call_args.args[1])
+        self.card.assert_not_called()
 
 
 if __name__ == "__main__":

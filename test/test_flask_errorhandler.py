@@ -26,19 +26,6 @@ import error_notify  # noqa: E402
 import trades  # noqa: E402
 
 
-class _Recorder:
-    def __init__(self):
-        self.calls = []
-
-    def dingtalk(self, title, text):
-        self.calls.append(("dingtalk", title, text))
-        return True
-
-    def ntfy(self, title, text):
-        self.calls.append(("ntfy", title, text))
-        return True
-
-
 class FlaskErrorHandlerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -90,7 +77,7 @@ class FlaskErrorHandlerTest(unittest.TestCase):
         cls._tmpdir.cleanup()
 
     def setUp(self):
-        self.rec = _Recorder()
+        self.send = self.enterContext(mock.patch("dingtalk.send_markdown", return_value=True))
         self.client = self.app.test_client()
         token, _ = trades.create_session(self.uid)
         self.client.set_cookie("session", token)
@@ -106,14 +93,6 @@ class FlaskErrorHandlerTest(unittest.TestCase):
         ):
             p.start()
             self.addCleanup(p.stop)
-        import dingtalk
-        import ntfy
-        for p in (
-            mock.patch.object(dingtalk, "send_markdown", self.rec.dingtalk),
-            mock.patch.object(ntfy, "send_markdown", self.rec.ntfy),
-        ):
-            p.start()
-            self.addCleanup(p.stop)
 
     def test_unhandled_exception_returns_native_html_500_and_notifies(self):
         r = self.client.get("/api/_boom")
@@ -122,7 +101,8 @@ class FlaskErrorHandlerTest(unittest.TestCase):
         self.assertNotIn(b"secret-token-xyz", r.data, "响应体不得泄漏异常原文")
 
         self.assertEqual(error_notify.drain_once(), 1)
-        text = self.rec.calls[0][2]
+        self.send.assert_called_once()
+        text = self.send.call_args.args[1]
         self.assertIn("ZeroDivisionError", text)
         self.assertIn("test_flask_errorhandler.py", text)
 

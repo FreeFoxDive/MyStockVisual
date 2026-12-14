@@ -79,6 +79,75 @@ class IntradayTests(unittest.TestCase):
         self.assertEqual(self.poll(now, last_price=9.10, volume=0), [])
         self.assertEqual(self.poll(now, open=0), [])
 
+    def test_no_confirmation_for_entry_day_pending_exit_or_non_persisted_basis(self):
+        now = datetime(2026, 11, 16, 10)
+        levels = dict(stop=9.25, armed=False, close=9.80, reason="吊灯回撤", held=0,
+                      expire=False, reference_close=10., basis_verified=False)
+        with mock.patch.object(monitor.notify_mod, "notify") as send:
+            for offset in (0, 1, 2):
+                day = now + timedelta(days=offset)
+                stamp = day.replace(tzinfo=monitor._CST).timestamp()
+                self.feed.quotes.return_value = {self.symbol: dict(timestamp=stamp, volume=100,
+                    prev_close=10., last_price=9.95, low=9.90, high=10., open=10.)}
+                if offset == 0:
+                    self.assertTrue(trades.save_chandelier_snapshot(self.pos["id"], "2026-11-16", levels))
+                elif offset == 1:
+                    # 前一日临时换算的保护线不是当日已核验快照，不单独推送。
+                    self.assertTrue(trades.save_chandelier_snapshot(
+                        self.pos["id"], "2026-11-16", dict(levels, basis_verified=True)))
+                else:
+                    self.assertTrue(trades.save_chandelier_snapshot(
+                        self.pos["id"], "2026-11-18", dict(levels, held=2)))
+                    pos, = trades.list_monitored_positions()
+                    self.assertTrue(trades.record_chandelier_alert(pos, "2026-11-17", dict(
+                        alert_type="ch_pending", price=9., detail="封板", pending_reason="初始止损")))
+                    self.feed.quotes.return_value[self.symbol].update(
+                        open=9., low=9., high=9., last_price=9.)
+                self.assertEqual(monitor._poll_once(self.feed, day), [])
+                send.assert_not_called()
+
+    def test_monitor_permission_revoked_during_snapshot_read(self):
+        uid = trades.create_user("guest", "secret123")
+        with mock.patch("market.get_daily_bar", return_value={
+            "date": "2026-11-16", "open": 10, "high": 10, "low": 10, "close": 10, "volume": 1
+        }):
+            trade = trades.create_trade(uid, {
+                "symbol": self.symbol, "name": "平安银行", "status": "open",
+                "entry_date": "2026-11-16", "entry_price": 10, "quantity": 100,
+                "entry_reason": "其他", "model_id": self.pos["model_id"], "atr_n": 0.5,
+            })
+        self.assertTrue(trades.set_user_monitor(uid, True))
+        morning = next(p for p in trades.list_chandelier_positions() if p["id"] == trade["id"])
+        live, = trades.list_monitored_positions(uid)
+        self.assertTrue(trades.set_user_monitor(uid, False))
+        levels = dict(stop=9.25, armed=False, close=9.80, reason="吊灯回撤", held=1,
+                      expire=False, reference_close=10., basis_verified=False)
+        for position in (morning, live):
+            self.assertFalse(trades.save_chandelier_snapshot(
+                trade["id"], "2026-11-17", levels, expected=position))
+        self.assertIsNone(trades.get_trade(uid, trade["id"])["ch_asof"])
+        # 独立交易操作不要求开启账户监控。
+        self.assertTrue(trades.save_chandelier_snapshot(trade["id"], "2026-11-17", levels, expected=trade))
+
+    def test_pending_exit_recorded_while_fetching_quote_cancels_confirmation(self):
+        now = datetime(2026, 11, 17, 10)
+        levels = dict(stop=9.25, armed=False, close=9.80, reason="吊灯回撤", held=1,
+                      expire=False, reference_close=10., basis_verified=False)
+        self.assertTrue(trades.save_chandelier_snapshot(self.pos["id"], "2026-11-17", levels))
+        stale, = trades.list_monitored_positions()
+        self.assertTrue(trades.record_chandelier_alert(stale, "2026-11-17", dict(
+            alert_type="ch_pending", price=9., detail="封板", pending_reason="初始止损")))
+        self.feed.quotes.return_value = {self.symbol: dict(
+            timestamp=now.replace(tzinfo=monitor._CST).timestamp(), volume=100,
+            prev_close=10., last_price=9.95, low=9.90, high=10., open=10.)}
+        with (mock.patch.object(trades, "list_monitored_positions", return_value=[stale]),
+              mock.patch.object(monitor.notify_mod, "notify") as send):
+            self.assertEqual(monitor._poll_once(self.feed, now), [])
+            send.assert_not_called()
+        fresh, = trades.list_monitored_positions()
+        self.assertFalse(fresh["ch_basis_verified"])
+        self.assertEqual(fresh["ch_pending"], "初始止损")
+
     def test_fallback_preserves_exchange_timestamp(self):
         f = feed.RestFeed(lambda: None, fallback_quotes=lambda *a, **k: {
             self.symbol: {"last_price": 9.1, "timestamp": 12345678, "volume": 100},

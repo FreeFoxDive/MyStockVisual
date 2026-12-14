@@ -40,7 +40,7 @@ class BackoffBase(unittest.TestCase):
         self._orig = market._mr_backoff_until
         market._mr_backoff_until = 0.0
         self.addCleanup(lambda: setattr(market, "_mr_backoff_until", self._orig))
-        # 429 退避会推告警: 不打桩就真发钉钉/ntfy (单个文件单跑时这是唯一兜底)。
+        # 429 退避会推告警: 不打桩就真发钉钉 (单个文件单跑时这是唯一兜底)。
         # 要验证"确实通知了"的用例在自己的 with 里再 patch 一层。
         p = mock.patch.object(market.source_alert, "notify", return_value=True)
         p.start()

@@ -36,6 +36,20 @@ def _dates(n):
     return [f"d{i:03d}" for i in range(n)]
 
 
+def _mock_card(test):
+    """用钉钉桩验证实际队列投递，测试结束前等待排空。"""
+    test.enterContext(mock.patch.object(notify, "_configured", return_value=True))
+    test.enterContext(mock.patch.dict("os.environ", {"NOTIFY_DISABLED": ""}))
+    card = test.enterContext(mock.patch("dingtalk.send_action_card", return_value=True))
+    markdown = test.enterContext(mock.patch("dingtalk.send_markdown", return_value=True))
+    notify.flush(5)
+    card.reset_mock()
+    markdown.reset_mock()
+    test.addCleanup(markdown.assert_not_called)
+    test.addCleanup(notify.flush, 5)
+    return card
+
+
 class EvaluateTrendlineBreakTest(unittest.TestCase):
     """monitor.evaluate_trendline_break 纯函数。"""
 
@@ -204,8 +218,7 @@ class LineMonitorEvalTest(unittest.TestCase):
             conn.close()
         # 直接 SQL 删表不经过 trades 的失效钩子, 60s 快照要手动清
         self.mon.invalidate_line_monitors()
-        # 全量套件里其它用例可能往 notify 队列塞过消息; 先排空再断言 call_count
-        notify.flush(5.0)
+        self.card = _mock_card(self)
 
     def test_line_monitors_cached_for_60s(self):
         self._save([_drawing("d1")])
@@ -276,11 +289,6 @@ class LineMonitorEvalTest(unittest.TestCase):
 
     def _save(self, drawings, symbol=None, period="1d"):
         trades.save_chart_drawings(self.uid, symbol or self.SYM, period, drawings)
-
-    def _patch_notify(self):
-        # 推送走 notify 异步队列: 断言前必须 flush (见 notify.py)
-        return (mock.patch("dingtalk.send_markdown"),
-                mock.patch("ntfy.send_markdown"))
 
     def test_load_filters_disabled_and_types(self):
         self._save([_drawing("d1"), _drawing("d2", enabled=False),
@@ -399,10 +407,12 @@ class LineMonitorEvalTest(unittest.TestCase):
                 if fired:
                     self.assertEqual(fired[0]["price"], last)
                     self.assertIn("后复权比较价", fired[0]["detail"])
-                    self.assertIn("日线 · 后复权", fired[0]["highlight"])
+                    lines = fired[0]["card_lines"]
+                    self.assertIn("日线 · 后复权", "\n".join(lines))
                     if direction == "down":
-                        self.assertIn("现价 **9.70** ｜ 后复权比较价 **97.00**", fired[0]["highlight"])
-                        self.assertIn("触发阈值 **98.00**", fired[0]["highlight"])
+                        self.assertIn('现价 <font color="#2563eb">**9.70**</font>', lines)
+                        self.assertIn('后复权比较价 <font color="#2563eb">**97.00**</font>', lines)
+                        self.assertIn('触发阈值 <font color="#16a34a">**98.00**</font>', lines)
             self.mon._bar_dates_cache.clear()
             bars.index = ["2026-09-10", "2026-09-11"]
             self.assertFalse(self.mon._evaluate_trendline_monitors(
@@ -416,29 +426,25 @@ class LineMonitorEvalTest(unittest.TestCase):
         quotes = {self.SYM: _quote(now, 20.4)}
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
-            dt, nt = self._patch_notify()
-            with dt as d, nt as n:
-                fired = self.mon._evaluate_trendline_monitors(mons, quotes, now)
-                notify.flush(5.0)
+            fired = self.mon._evaluate_trendline_monitors(mons, quotes, now)
+            notify.flush(5.0)
             self.assertEqual(len(fired), 1)
             self.assertAlmostEqual(fired[0]["price"], 20.4)
-            d.assert_called_once()
-            n.assert_called_once()
-            self.assertIn("趋势线跌破预警", d.call_args.args[0])
-            for sender in (d, n):
-                text = sender.call_args.args[1]
-                self.assertIn(f"**【趋势线触发】{self.SYM}**", text)
-                self.assertIn("日线 · 前复权 ｜ 向下跌破 2%", text)
-                self.assertIn("现价 **20.40**", text)
-                self.assertIn("线值 20.90 ｜ 触发阈值 **20.482**", text)
-                self.assertNotIn("主升浪支撑", text)  # 用户自定义线名只出现在站内
+            self.card.assert_called_once()
+            title, text = self.card.call_args.args
+            self.assertEqual(title, "趋势线跌破预警 2026-09-14 10:00")
+            self.assertTrue(text.startswith("### 📉 趋势线跌破预警\n2026-09-14 10:00\n"))
+            self.assertIn(f"**#01 · {self.SYM}**", text)
+            self.assertIn('<font color="#16a34a">**趋势线向下跌破**</font>', text)
+            self.assertIn("日线 · 前复权 ｜ 向下跌破 2%", text)
+            self.assertIn('现价 <font color="#2563eb">**20.40**</font>', text)
+            self.assertIn('线值 <font color="#2563eb">**20.90**</font>', text)
+            self.assertIn('触发阈值 <font color="#16a34a">**20.482**</font>', text)
+            self.assertNotIn("主升浪支撑", text)  # 用户自定义线名只出现在站内
             # 当日第二轮不重触
-            with dt as d2, nt as n2:
-                self.assertEqual(
-                    self.mon._evaluate_trendline_monitors(mons, quotes, now), [])
-                notify.flush(5.0)
-            d2.assert_not_called()
-            n2.assert_not_called()
+            self.assertEqual(self.mon._evaluate_trendline_monitors(mons, quotes, now), [])
+            notify.flush(5.0)
+            self.card.assert_called_once()
         # 落库: monitor_alerts + 触发状态
         alerts = trades.list_monitor_alerts(self.uid)
         self.assertEqual(alerts[0]["alert_type"], "trendline_break")
@@ -453,15 +459,11 @@ class LineMonitorEvalTest(unittest.TestCase):
         now = datetime(2026, 9, 14, 10, 0, 0)
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
-            dt, nt = self._patch_notify()
-            with dt as d, nt as n:
-                self.assertEqual(
-                    self.mon._evaluate_trendline_monitors(mons, {}, now), [])
-                self.assertEqual(self.mon._evaluate_trendline_monitors(
-                    mons, {self.SYM: {"last_price": None}}, now), [])
-                notify.flush(5.0)
-        d.assert_not_called()
-        n.assert_not_called()
+            self.assertEqual(self.mon._evaluate_trendline_monitors(mons, {}, now), [])
+            self.assertEqual(self.mon._evaluate_trendline_monitors(
+                mons, {self.SYM: {"last_price": None}}, now), [])
+            notify.flush(5.0)
+        self.card.assert_not_called()
 
     def test_next_day_fires_again(self):
         self._save([_drawing("d1")])
@@ -470,13 +472,13 @@ class LineMonitorEvalTest(unittest.TestCase):
         day2 = datetime(2026, 9, 15, 10, 0, 0)
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
-            dt, nt = self._patch_notify()
-            with dt, nt:
-                self.assertEqual(
-                    len(self.mon._evaluate_trendline_monitors(mons, {self.SYM: _quote(day1, 20.4)}, day1)), 1)
-                self.assertEqual(
-                    len(self.mon._evaluate_trendline_monitors(mons, {self.SYM: _quote(day2, 20.4)}, day2)), 1)
-                notify.flush(5.0)
+            self.assertEqual(
+                len(self.mon._evaluate_trendline_monitors(mons, {self.SYM: _quote(day1, 20.4)}, day1)), 1)
+            self.assertEqual(
+                len(self.mon._evaluate_trendline_monitors(mons, {self.SYM: _quote(day2, 20.4)}, day2)), 1)
+            notify.flush(5.0)
+        self.assertEqual([a.args[0] for a in self.card.call_args_list],
+                         ["趋势线跌破预警 2026-09-14 10:00", "趋势线跌破预警 2026-09-15 10:00"])
 
     def test_no_persist_no_notify(self):
         self._save([_drawing("d1")])
@@ -486,16 +488,13 @@ class LineMonitorEvalTest(unittest.TestCase):
         before = len(trades.list_monitor_alerts(self.uid))
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
-            dt, nt = self._patch_notify()
-            with dt as d, nt as n:
-                fired = self.mon._evaluate_trendline_monitors(
-                    mons, quotes, now, persist=False, notify=False)
-                notify.flush(5.0)
+            fired = self.mon._evaluate_trendline_monitors(
+                mons, quotes, now, persist=False, notify=False)
+            notify.flush(5.0)
         self.assertEqual(len(fired), 1)
         self.assertEqual(len(trades.list_monitor_alerts(self.uid)), before)
         self.assertIsNone(trades.get_trendline_fired(self.uid, "d1"))
-        d.assert_not_called()
-        n.assert_not_called()
+        self.card.assert_not_called()
 
     def test_evaluate_upward_break(self):
         self._save([_drawing(
@@ -506,22 +505,21 @@ class LineMonitorEvalTest(unittest.TestCase):
         now = datetime(2026, 9, 14, 10, 0, 0)
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
-            dt, nt = self._patch_notify()
-            with dt as d0, nt as n0:
-                self.assertEqual(self.mon._evaluate_trendline_monitors(
-                    mons, {self.SYM: _quote(now, 101.9)}, now), [])
-                notify.flush(5.0)
-            d0.assert_not_called()
-            n0.assert_not_called()
-            with dt as d, nt as n:
-                fired = self.mon._evaluate_trendline_monitors(
-                    mons, {self.SYM: _quote(now, 102.0)}, now)
-                notify.flush(5.0)
+            self.assertEqual(self.mon._evaluate_trendline_monitors(
+                mons, {self.SYM: _quote(now, 101.9)}, now), [])
+            notify.flush(5.0)
+            self.card.assert_not_called()
+            fired = self.mon._evaluate_trendline_monitors(
+                mons, {self.SYM: _quote(now, 102.0)}, now)
+            notify.flush(5.0)
             self.assertEqual(len(fired), 1)
             self.assertIn("往上突破", fired[0]["detail"])
-            d.assert_called_once()
-            n.assert_called_once()
-            self.assertIn("趋势线向上突破预警", d.call_args.args[0])
+            self.card.assert_called_once()
+            title, text = self.card.call_args.args
+            self.assertEqual(title, "趋势线向上突破预警 2026-09-14 10:00")
+            self.assertTrue(text.startswith("### 📈 趋势线向上突破预警\n2026-09-14 10:00\n"))
+            self.assertIn('<font color="#dc2626">**水平线往上突破**</font>', text)
+            self.assertNotIn("压力线", text)
         alerts = trades.list_monitor_alerts(self.uid)
         self.assertEqual(alerts[0]["alert_type"], "trendline_break_up")
         self.assertIn("压力线", alerts[0]["detail"])
@@ -539,20 +537,11 @@ class LineMonitorEvalTest(unittest.TestCase):
         quotes = {self.SYM: _quote(now, 97.0), other: _quote(now, 103.0)}
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
-            dt, nt = self._patch_notify()
-            with dt as d, nt as n:
-                # 补丁生效后再排空一次: 避免残留消息在本段 mock 下发出抬高 call_count
-                notify.flush(5.0)
-                d.reset_mock()
-                n.reset_mock()
-                fired = self.mon._evaluate_trendline_monitors(mons, quotes, now)
-                notify.flush(5.0)
+            fired = self.mon._evaluate_trendline_monitors(mons, quotes, now)
+            notify.flush(5.0)
             self.assertEqual(len(fired), 2)
-            titles = [c.args[0] for c in d.call_args_list]
-            # 只按标题计数: 队列残留或 error_notify 也可能打到同一 mock, 不锁死 call_count
-            self.assertEqual(titles.count("趋势线跌破预警"), 1)
-            self.assertEqual(titles.count("趋势线向上突破预警"), 1)
-            n.assert_called()
+            titles = [c.args[0] for c in self.card.call_args_list]
+            self.assertEqual(titles, ["趋势线跌破预警 2026-09-14 10:00", "趋势线向上突破预警 2026-09-14 10:00"])
         types = {a["alert_type"] for a in trades.list_monitor_alerts(self.uid)}
         self.assertEqual(types, {"trendline_break", "trendline_break_up"})
 
@@ -592,6 +581,7 @@ class PollOnceIntegrationTest(unittest.TestCase):
             conn.close()
 
     def test_poll_once_evaluates_line_monitors(self):
+        card = _mock_card(self)
         trades.save_chart_drawings(
             self.uid, self.SYM, "1d",
             [_drawing("dp1", name="上证支撑", dtype="hline", pct=3,
@@ -603,10 +593,8 @@ class PollOnceIntegrationTest(unittest.TestCase):
         feed_obj.quotes.return_value = {self.SYM: _quote(now, 2900.0)}
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
-            with mock.patch("dingtalk.send_markdown") as d, \
-                 mock.patch("ntfy.send_markdown") as n:
-                self.mon._poll_once(feed_obj, now_dt=now)
-                notify.flush(5.0)
+            self.mon._poll_once(feed_obj, now_dt=now)
+            notify.flush(5.0)
         # _poll_once 返回值只含持仓告警 (与价格预警同约定), 趋势线触发看落库与推送
         alerts = trades.list_monitor_alerts(self.uid)
         self.assertEqual(len(alerts), 1)
@@ -617,8 +605,7 @@ class PollOnceIntegrationTest(unittest.TestCase):
         # 监控标的并入了行情拉取 universe (指数也可被监控)
         fetched = feed_obj.quotes.call_args.args[0]
         self.assertIn(self.SYM, fetched)
-        d.assert_called_once()
-        n.assert_called_once()
+        card.assert_called_once()
 
 
 class FeedFallbackTest(unittest.TestCase):

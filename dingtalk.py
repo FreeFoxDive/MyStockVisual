@@ -10,16 +10,17 @@ import logging
 import os
 from pathlib import Path
 
-from myappnotify import send_dingtalk as _send_dingtalk
+import myappnotify
 
 log = logging.getLogger("dingtalk")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+_CREDENTIALS = ("DINGDING_WEB_HOOK_TOKEN", "DINGDING_BOT_SIGN")
 
 
 def _load_env():
     """未设置时从 visual/.env (其次上一级) 补环境变量, 不覆盖已有值。"""
-    if os.environ.get("DINGDING_WEB_HOOK_TOKEN") and os.environ.get("DINGDING_BOT_SIGN"):
+    if all(os.environ.get(key) for key in _CREDENTIALS):
         return
     for env_dir in (SCRIPT_DIR, SCRIPT_DIR.parent):
         env_file = env_dir / ".env"
@@ -33,14 +34,36 @@ def _load_env():
                         continue
                     k, v = line.split("=", 1)
                     k, v = k.strip(), v.strip().strip('"').strip("'")
-                    if k and k not in os.environ:
+                    if k in _CREDENTIALS and k not in os.environ:
                         os.environ[k] = v
         except OSError as e:
             log.warning(f"读取 {env_file} 失败: {e}")
         break
 
 
-def send_markdown(title, text):
-    """推送 markdown 到钉钉群机器人。未配置或失败返回 False, 不抛。"""
+def configured() -> bool:
+    """与 SDK 保持一致，令牌和签名密钥均须非空。"""
     _load_env()
-    return _send_dingtalk(title, text)
+    return all(os.environ.get(key, "").strip() for key in _CREDENTIALS)
+
+
+def _send(sender, title, text) -> bool:
+    try:
+        if not configured():
+            log.info("未配置钉钉，跳过通知")
+            return False
+        return bool(sender(title, text))
+    except Exception:
+        # 异常原文可能含签名 URL。
+        log.warning("钉钉通知发送异常")
+        return False
+
+
+def send_markdown(title, text) -> bool:
+    """发送 Markdown 消息。未配置或发送失败返回 False。"""
+    return _send(myappnotify.send_dingtalk, title, text)
+
+
+def send_action_card(title, text) -> bool:
+    """发送仅含标题与正文的 ActionCard。"""
+    return _send(myappnotify.send_dingtalk_action_card, title, text)

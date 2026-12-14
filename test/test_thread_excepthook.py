@@ -25,22 +25,9 @@ import error_notify  # noqa: E402
 import server  # noqa: E402
 
 
-class _Recorder:
-    def __init__(self):
-        self.calls = []
-
-    def dingtalk(self, title, text):
-        self.calls.append(("dingtalk", title, text))
-        return True
-
-    def ntfy(self, title, text):
-        self.calls.append(("ntfy", title, text))
-        return True
-
-
 class ThreadExcepthookTest(unittest.TestCase):
     def setUp(self):
-        self.rec = _Recorder()
+        self.send = self.enterContext(mock.patch("dingtalk.send_markdown", return_value=True))
         self._orig_hook = threading.excepthook
         self._orig_level = logging.getLogger().level
         logging.getLogger().setLevel(logging.INFO)
@@ -59,14 +46,6 @@ class ThreadExcepthookTest(unittest.TestCase):
         ):
             p.start()
             self.addCleanup(p.stop)
-        import dingtalk
-        import ntfy
-        for p in (
-            mock.patch.object(dingtalk, "send_markdown", self.rec.dingtalk),
-            mock.patch.object(ntfy, "send_markdown", self.rec.ntfy),
-        ):
-            p.start()
-            self.addCleanup(p.stop)
 
     def test_thread_exception_is_logged_and_notified(self):
         server._install_thread_excepthook()
@@ -79,7 +58,8 @@ class ThreadExcepthookTest(unittest.TestCase):
         t.join(timeout=5)
 
         self.assertEqual(error_notify.drain_once(), 1)
-        text = self.rec.calls[0][2]
+        self.send.assert_called_once()
+        text = self.send.call_args.args[1]
         self.assertIn("RuntimeError", text)
         self.assertIn("test_thread_excepthook.py", text)
 

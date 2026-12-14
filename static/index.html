@@ -1329,7 +1329,7 @@ body {
     </div>
   </div>
   <div id="draw-monitor-input">
-    <div style="font-size:11px;color:var(--text-secondary);margin-bottom:4px">🔔 趋势线监控 (每日最多提醒一次, 推送钉钉/ntfy) <span id="dmi-adjust" style="color:#e6a23c"></span></div>
+    <div style="font-size:11px;color:var(--text-secondary);margin-bottom:4px">🔔 趋势线监控（每条线每日最多提醒一次，推送至钉钉） <span id="dmi-adjust" style="color:#e6a23c"></span></div>
     <div style="display:flex;gap:4px;align-items:center">
       <input type="text" id="dmi-name" maxlength="50" placeholder="监控名称 (必填)" style="flex:1;min-width:0">
       <select id="dmi-dir" style="font-size:11px">
@@ -1474,7 +1474,7 @@ body {
       </div>
     </div>
     <div class="modal-footer actions">
-      <span class="dim" style="flex:1">多个条件需同时满足，触发后冷却 30 分钟，推送至钉钉 / ntfy</span>
+      <span class="dim" style="flex:1">多个条件需同时满足，触发后推送至钉钉，冷却 30 分钟</span>
       <button id="alert-add" class="primary" onclick="addAlert()">添加预警</button>
     </div>
   </div>

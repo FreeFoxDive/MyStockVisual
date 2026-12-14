@@ -32,7 +32,7 @@ from collections import deque
 
 log = logging.getLogger("error_notify")
 
-_PREFIXES = ("error_notify", "notify", "dingtalk", "ntfy", "myappnotify")
+_PREFIXES = ("error_notify", "notify", "dingtalk", "myappnotify")
 
 WINDOW_SEC = max(1.0, float(os.environ.get("ERROR_NOTIFY_WINDOW_SEC", "300")))
 BUDGET_PER_MIN = max(1, int(os.environ.get("ERROR_NOTIFY_BUDGET_PER_MIN", "5")))
@@ -99,7 +99,7 @@ def notify_error(source, exc_type=None, location=None):
 def notify_alert(source, title, text):
     """运维事件通知: 标题/正文由调用方给 (如"数据源熔断: alphafeed")。
 
-    与 notify_error 共用队列/工作线程/按 source 去重/全局预算/双通道, 区别只在文案:
+    与 notify_error 共用队列、工作线程、按 source 去重、全局预算和钉钉通道。
     异常摘要由本模块拼, 事件文案由调用方拼 (数据源熔断这类事件不是异常, 摘要格式说
     不清"哪个源、为什么、冷却多久")。零阻塞, 任何情况下不抛。
     """
@@ -108,6 +108,7 @@ def notify_alert(source, title, text):
     global _dropped
     try:
         from logger import redact_message
+        title = redact_message(title)
         text = redact_message(text)
     except Exception:
         pass
@@ -157,20 +158,14 @@ def _summary_text(source, exc_type, location, count) -> str:
     return text
 
 
-def _send_both(title, text) -> None:
-    """两通道各自独立 try/except; 期间关闭日志观察者防递归。"""
+def _send(title, text) -> None:
+    """发送钉钉 Markdown，发送期间不监听本线程的日志，避免递归。"""
     _sending.active = True
     try:
-        try:
-            import dingtalk
-            dingtalk.send_markdown(title, text)
-        except Exception:
-            log.warning("钉钉通知失败", exc_info=False)
-        try:
-            import ntfy
-            ntfy.send_markdown(title, text)
-        except Exception:
-            log.warning("ntfy 通知失败", exc_info=False)
+        import dingtalk
+        dingtalk.send_markdown(title, text)
+    except Exception:
+        log.warning("钉钉通知失败")
     finally:
         _sending.active = False
 
@@ -212,10 +207,9 @@ def _process_batch(items) -> int:
         last = group[-1]
         if last.get("kind") == "alert":
             # 事件通知: 文案调用方给, 不做摘要聚合 (同一 source 窗口内只发第一条)
-            _send_both(last.get("title") or "服务告警", last.get("text") or "")
+            _send(last.get("title") or "服务告警", last.get("text") or "")
         else:
-            _send_both("服务告警", _summary_text(source, last["exc_type"],
-                                                 last["location"], count))
+            _send("服务告警", _summary_text(source, last["exc_type"], last["location"], count))
         sent += 1
     return sent
 

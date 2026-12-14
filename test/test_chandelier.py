@@ -3,6 +3,7 @@
 import os
 import sys
 import tempfile
+import re
 import unittest
 from datetime import datetime
 from unittest import mock
@@ -121,20 +122,44 @@ class LevelTests(unittest.TestCase):
             "stop": 9.25, "armed": False, "close": 9.5,
             "reason": "20日新低", "held": 3, "expire": False,
         }], "2026-11-18 09:05")
-        self.assertIn("盘中最低价 ≤ **9.25** 触发初始止损", text)
-        self.assertIn("保本未启用", text)
-        self.assertIn("收盘价 ＜ **9.50** 确认退出（20日新低）", text)
+        text = re.sub(r"</?font[^>]*>", "", text)
+        self.assertIn("盘中最低价 ≤ **9.25**", text)
+        self.assertIn("初始止损条件", text)
+        self.assertIn("保本保护 **未启用**", text)
+        self.assertIn("收盘线 **9.50**", text)
+        self.assertIn("收盘价 ＜ 收盘线", text)
+        self.assertIn("主导防线 20日新低", text)
         self.assertIn("持仓第 **3 日**", text)
         self.assertNotIn("止盈", text)
         self.assertNotIn("量比", text)
+
+    def test_unverified_morning_keeps_holding_days_and_expiry_without_unconfirmed_prices(self):
+        for held in (3, 15):
+            with self.subTest(held=held):
+                text = chandelier.morning_lines([{
+                    "symbol": "000001.SZ", "name": "平安银行", "held": held, "expire": held == 15,
+                    "batch_price": 10.15, "basis_entry": 10.40, "basis_verified": False,
+                    "stop": 9.65, "armed": False, "close": 9.90, "reason": "20日新低",
+                }], "2026-11-18 09:05")
+                plain = re.sub(r"</?font[^>]*>", "", text).replace("**", "")
+                self.assertIn("价格待核验", plain)
+                self.assertIn("持仓成交均价 10.15", plain)
+                self.assertNotRegex(plain, r"9\.65|9\.90|10\.40|当日监控基准|止损条件|收盘线")
+                if held == 15:
+                    self.assertIn("今日有成交则持满 15 日", plain)
+                    self.assertIn("到期退出待收盘确认", plain)
+                else:
+                    self.assertIn("今日有成交则为持仓第 3 日", plain)
+                    self.assertNotIn("到期", plain)
 
     def test_catchup_on_entry_day_is_only_a_level_update(self):
         text = chandelier.morning_lines([{
             "symbol": "600600.SH", "name": "青岛啤酒", "stop": 57.27, "armed": False,
             "close": 57.27, "reason": "仍是止损", "held": 0, "expire": False,
         }], "2026-12-14 16:56", "吊灯补算")
-        for phrase in ("仅更新监控价位", "青岛啤酒（600600.SH）", "建仓当日不检查止损",
-                       "下一交易日起监控", "初始止损线 **57.27**", "收盘线与止损线相同"):
+        text = re.sub(r"</?font[^>]*>", "", text)
+        for phrase in ("仅更新监控价位", "青岛啤酒（600600.SH）", "建仓当日，尚未启用监控",
+                       "下一交易日起检查止损", "初始止损线（试算） **57.27**", "收盘线与止损线相同"):
             self.assertIn(phrase, text)
         self.assertEqual(text.count("57.27"), 1)
         self.assertNotIn("仍是止损", text)
@@ -145,7 +170,7 @@ class LevelTests(unittest.TestCase):
             "symbol": "000001.SZ", "name": "测试", "stop": 9.20, "close": 9.60,
             "pending": "初始止损线 9.25", "held": 4, "armed": False, "expire": False,
         }], "2026-11-18 09:05")
-        self.assertIn("此前已触发退出，待开板", text)
+        self.assertIn("已触发退出，等待开板", text)
         self.assertIn("初始止损线 9.25", text)
         self.assertNotIn("9.60", text)
 
@@ -161,6 +186,66 @@ class AlertTests(unittest.TestCase):
         }
         base.update(kw)
         return base
+
+    def test_card_distinguishes_intraday_close_and_expiry(self):
+        now = datetime(2026, 11, 18, 14, 49)
+        pos = self._pos(entry_date="2026-11-16", ch_close=9.8, ch_reason="吊灯回撤")
+
+        def text(alerts):
+            alert, = alerts
+            body = monitor._build_message([dict(position=pos, alert=alert)], now)
+            return re.sub(r"</?font[^>]*>|\*\*", "", body)
+
+        def final(close, **extra):
+            bar = dict(date="2026-11-18", open=10, high=10, low=9.6, close=close, volume=100)
+            return text(monitor.evaluate_chandelier_final({**pos, **extra}, bar, had_preview=True))
+
+        self.assertFalse(monitor.evaluate_chandelier_close(pos, 9.8, now))
+        warning = text(monitor.evaluate_chandelier_close(pos, 9.799, now))
+        self.assertIn("尾盘预警，等待收盘确认", warning)
+        self.assertIn("现价 9.799", warning)
+        self.assertIn("＜ 收盘线 9.80", warning)
+        self.assertIn("主导防线 吊灯回撤", warning)
+        self.assertIn("收盘确认退出", final(9.799))
+        clear = final(9.8)
+        self.assertIn("预警解除，未触发退出", clear)
+        self.assertIn("≥ 收盘线 9.80", clear)
+        expiry = final(9.8, ch_held=15, ch_expire=True)
+        self.assertIn("持仓到期，确认退出", expiry)
+        self.assertIn("持仓到期 15 日", expiry)
+        both = final(9.799, ch_held=15, ch_expire=True)
+        self.assertIn("收盘确认退出", both)
+        self.assertIn("＜ 收盘线 9.80", both)
+        self.assertEqual(both.count("持仓到期 15 日"), 1)
+        self.assertNotIn("仍需确认", both)
+        # 早盘补算期间可沿用已核实的旧价格线，不能沿用旧到期标记。
+        prior = dict(pos, ch_asof="2026-11-17", ch_held=15, ch_expire=True)
+        carried = text(monitor.evaluate_chandelier_close(prior, 9.799, now))
+        self.assertIn("＜ 收盘线 9.80", carried)
+        self.assertNotIn("到期", carried)
+        stop = text(monitor.evaluate_alerts(pos, dict(price=9.95, low=9.25), now_dt=now))
+        self.assertIn("盘中最低价 9.25", stop)
+        self.assertIn("≤ 止损线 9.25", stop)
+        self.assertIn("现价 9.95", stop)
+        self.assertIn("已回升，止损信号仍有效", stop)
+
+    def test_card_locked_then_reopened_keeps_previous_trigger(self):
+        now = datetime(2026, 11, 18, 10, 0)
+        pos = self._pos()
+        quote = dict(price=9, open=9, low=9, high=9, volume=1, prev_close=10)
+        limits = dict(limit_down=9)
+        pending, = monitor.evaluate_alerts(pos, quote, limits=limits, now_dt=now)
+        body = monitor._build_message([dict(position=pos, alert=pending)], now)
+        self.assertIn("已触发退出，等待开板", body)
+        self.assertIn("一字跌停价", body)
+        self.assertIn("≤ 初始止损线", body)
+        pos.update(ch_pending=pending["pending_reason"], ch_pending_day="2026-11-18")
+        opened, = monitor.evaluate_alerts(pos, dict(quote, price=9.61, high=9.61),
+                                          limits=limits, now_dt=now)
+        body = monitor._build_message([dict(position=pos, alert=opened)], now)
+        self.assertIn("已开板，原退出信号仍有效", body)
+        self.assertIn("原触发条件 **初始止损线 9.25**", body)
+        self.assertNotIn("止损触发", body)
 
     def test_intraday_stop_only(self):
         now = datetime(2026, 11, 18, 10, 0)
@@ -459,8 +544,8 @@ class TradeSaveTests(unittest.TestCase):
         self.assertEqual(saved["ch_asof"], "2026-11-18")
         self.assertEqual(saved["ch_close"], 9.6)
         self.assertEqual(note.call_count, 1)
-        self.assertEqual(note.call_args[0][0], "吊灯补算 · 价位更新")
-        self.assertIn("本条不判定是否触发止损", note.call_args[0][1])
+        self.assertEqual(note.call_args[0][0], "吊灯补算 · 价位更新 2026-11-18 10:30")
+        self.assertIn("本次不判断止损", note.call_args[0][1])
 
     def test_catch_up_retries_a_failure_after_five_minutes(self):
         mid = trades.create_model("吊灯", "", None, "chandelier")
@@ -499,7 +584,7 @@ class TradeSaveTests(unittest.TestCase):
         with mock.patch.object(monitor.notify_mod, "notify") as send:
             monitor.check_risk_missing(datetime(2026, 11, 18, 9, 5))
         msg = send.call_args.args[1]
-        self.assertIn("【吊灯未启用】", msg)
+        self.assertIn("**吊灯未启用**", msg)
         self.assertIn("填写 N（ATR）启用吊灯监控", msg)
         self.assertNotIn("补全止盈价", msg)
 

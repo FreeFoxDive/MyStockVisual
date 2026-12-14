@@ -22,7 +22,6 @@ if str(_VISUAL_DIR) not in sys.path:
     sys.path.insert(0, str(_VISUAL_DIR))
 
 import dingtalk  # noqa: E402
-import ntfy  # noqa: E402
 import error_notify  # noqa: E402
 
 
@@ -33,7 +32,6 @@ class _Recorder:
         self.calls = []
         self.delay = 0.0
         self.raise_on_dingtalk = False
-        self.raise_on_ntfy = False
 
     def dingtalk(self, title, text):
         if self.delay:
@@ -41,14 +39,6 @@ class _Recorder:
         if self.raise_on_dingtalk:
             raise RuntimeError("dingtalk down")
         self.calls.append(("dingtalk", title, text))
-        return True
-
-    def ntfy(self, title, text):
-        if self.delay:
-            time.sleep(self.delay)
-        if self.raise_on_ntfy:
-            raise RuntimeError("ntfy down")
-        self.calls.append(("ntfy", title, text))
         return True
 
 
@@ -64,7 +54,6 @@ class ErrorNotifyTest(unittest.TestCase):
             mock.patch.object(error_notify, "_suppressed", 0),
             mock.patch.object(error_notify, "_start_worker", lambda: None),
             mock.patch.object(dingtalk, "send_markdown", self.rec.dingtalk),
-            mock.patch.object(ntfy, "send_markdown", self.rec.ntfy),
             mock.patch.dict(os.environ, {"ERROR_NOTIFY_DISABLED": ""}),
         ):
             p.start()
@@ -97,7 +86,7 @@ class ErrorNotifyTest(unittest.TestCase):
         for _ in range(3):
             error_notify.notify_error("app-500", "ZeroDivisionError", "a.py:10")
         self.assertEqual(error_notify.drain_once(), 1)
-        self.assertEqual([c[0] for c in self.rec.calls], ["dingtalk", "ntfy"])
+        self.assertEqual([c[0] for c in self.rec.calls], ["dingtalk"])
         self.assertIn("3 次", self.rec.calls[0][2])
 
         # 窗口内再次上报 → 抑制, 不再发送
@@ -113,14 +102,14 @@ class ErrorNotifyTest(unittest.TestCase):
         error_notify.notify_error("s1", "E", "a:1")
         error_notify.notify_error("s2", "E", "b:2")
         self.assertEqual(error_notify.drain_once(), 2)
-        self.assertEqual(len(self.rec.calls), 4)
+        self.assertEqual(len(self.rec.calls), 2)
 
     def test_global_budget_caps_sends(self):
         with mock.patch.object(error_notify, "BUDGET_PER_MIN", 2):
             for i in range(5):
                 error_notify.notify_error(f"s{i}", "E", "a:1")
                 error_notify.drain_once()
-            self.assertLessEqual(len(self.rec.calls), 2 * 2)
+            self.assertEqual(len(self.rec.calls), 2)
 
     def test_source_normalization_merges_thread_names(self):
         a = error_notify.normalize_source("Thread-7 (_scan_worker)")
@@ -140,9 +129,18 @@ class ErrorNotifyTest(unittest.TestCase):
     # ── 通道隔离 ──
     def test_channel_failure_isolated(self):
         self.rec.raise_on_dingtalk = True
-        error_notify.notify_error("s", "E", "a:1")
-        error_notify.drain_once()
-        self.assertEqual([c[0] for c in self.rec.calls], ["ntfy"])
+        with mock.patch("myappnotify.send_ntfy") as legacy, \
+             mock.patch.object(dingtalk, "send_action_card") as card:
+            error_notify.notify_error("s", "E", "a:1")
+            error_notify.drain_once()
+            self.assertEqual(self.rec.calls, [])
+            self.assertFalse(error_notify._sending.active)
+            self.rec.raise_on_dingtalk = False
+            error_notify.notify_error("next", "E", "b:2")
+            error_notify.drain_once()
+        self.assertEqual([c[0] for c in self.rec.calls], ["dingtalk"])
+        legacy.assert_not_called()
+        card.assert_not_called()
 
     # ── 日志观察者 ──
     def test_observer_uses_deepest_frame_location(self):
@@ -170,7 +168,7 @@ class ErrorNotifyTest(unittest.TestCase):
 
     def test_observer_skips_own_loggers(self):
         h = error_notify._ObserverHandler()
-        for name in ("error_notify", "dingtalk", "ntfy", "myappnotify.ntfy"):
+        for name in ("error_notify", "notify", "dingtalk", "myappnotify.dingtalk"):
             rec = logging.LogRecord(name, logging.ERROR, "p", 1, "m", None, None)
             rec.exc_info = (RuntimeError, RuntimeError("x"), None)
             h.emit(rec)
@@ -218,7 +216,6 @@ class NotifyAlertTest(unittest.TestCase):
             mock.patch.object(error_notify, "_suppressed", 0),
             mock.patch.object(error_notify, "_start_worker", lambda: None),
             mock.patch.object(dingtalk, "send_markdown", self.rec.dingtalk),
-            mock.patch.object(ntfy, "send_markdown", self.rec.ntfy),
             mock.patch.dict(os.environ, {"ERROR_NOTIFY_DISABLED": ""}),
         ):
             p.start()
@@ -228,10 +225,8 @@ class NotifyAlertTest(unittest.TestCase):
         self.assertTrue(error_notify.notify_alert(
             "source:alphafeed", "数据源告警: alphafeed", "连续失败 3 次 → 60s 内跳过该源"))
         self.assertEqual(error_notify.drain_once(), 1)
-        self.assertEqual([c[1] for c in self.rec.calls], ["数据源告警: alphafeed"] * 2,
-                         "两个通道各一条, 标题用调用方给的 (不是固定的「服务告警」)")
-        self.assertEqual([c[2] for c in self.rec.calls],
-                         ["连续失败 3 次 → 60s 内跳过该源"] * 2)
+        self.assertEqual(self.rec.calls, [
+            ("dingtalk", "数据源告警: alphafeed", "连续失败 3 次 → 60s 内跳过该源")])
         self.assertNotIn("近", self.rec.calls[0][2], "事件通知不该套异常摘要格式")
 
     def test_alert_is_zero_blocking_and_redacted(self):
@@ -243,8 +238,9 @@ class NotifyAlertTest(unittest.TestCase):
         error_notify._q.get_nowait()      # 清掉上一条, 免得干扰下面的断言
         # 麦蕊 licence 是 UUID 且就长在 URL 路径里: 这类正文必须被脱敏
         lic = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
-        error_notify.notify_alert("source:x", "t", f"url=https://api.mairuiapi.com/a/b/{lic}")
+        error_notify.notify_alert("source:x", "token=abcdef123456", f"url=https://api.mairuiapi.com/a/b/{lic}")
         error_notify.drain_once()
+        self.assertNotIn("abcdef123456", self.rec.calls[-1][1], "标题必须脱敏")
         self.assertNotIn(lic, self.rec.calls[-1][2], "正文必须脱敏")
 
     def test_alert_respects_disabled_and_budget(self):
@@ -255,7 +251,7 @@ class NotifyAlertTest(unittest.TestCase):
             error_notify.notify_alert("source:a", "t", "1")
             error_notify.notify_alert("source:b", "t", "2")
             self.assertEqual(error_notify.drain_once(), 1, "全局预算仍生效")
-            self.assertEqual(len(self.rec.calls), 2, "只发了一条 × 两个通道")
+            self.assertEqual(len(self.rec.calls), 1, "全局预算内只发一条")
 
     def test_alert_and_error_share_one_window_per_source(self):
         """同一 source 的窗口聚合对两类通知都生效, 文案取**最新一条**的类型。
@@ -276,7 +272,7 @@ class NotifyAlertTest(unittest.TestCase):
                 error_notify.notify_alert("dup", "数据源告警", "事件")
                 want = "数据源告警"        # 最新一条是事件 → 用事件文案
             self.assertEqual(error_notify.drain_once(), 1, "同源窗口内只发一条")
-            self.assertEqual([c[1] for c in self.rec.calls], [want] * 2)
+            self.assertEqual([c[1] for c in self.rec.calls], [want])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""持仓价格监控: 自建价格序列 + 七类告警 + 到期平仓提醒 + 钉钉/ntfy 推送。
+"""持仓价格监控: 自建价格序列 + 七类告警 + 到期平仓提醒 + 钉钉 推送。
 
 双入口:
   start_background(get_af, fallback_quotes)  — visual/server.py 起 daemon 线程
@@ -10,6 +10,7 @@ import argparse
 import json
 import math
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -28,8 +29,8 @@ import feed as feed_mod  # noqa: E402
 import market_hours  # noqa: E402
 import trades  # noqa: E402
 from monitor_format import (  # noqa: E402
-    display_price as _display_price, md_symbol as _md_symbol, md_text as _md_text,
-    notification_pages,
+    display_price as _display_price, md_text as _md_text,
+    AMBER, BLUE, GREEN, PURPLE, RED, card, field, notification_pages, paired, strong,
 )
 
 import logging  # noqa: E402
@@ -491,10 +492,12 @@ def chandelier_locked(metrics, limits=None, symbol=""):
                for k in ("open", "high", "low"))
 
 
-def _notify_monitor(title, markdown, *, has_intro=False):
-    """同一轮监控先排好各页，再依次交给原有的异步双通道队列。"""
+def _notify_monitor(title, markdown, now_dt=None, *, has_intro=False):
+    """同一轮监控先排好各页，再依次交给异步钉钉队列。"""
+    if now_dt:
+        title += f" {now_dt:%Y-%m-%d %H:%M}"
     for subject, page in notification_pages(title, markdown, has_intro=has_intro):
-        notify_mod.notify(subject, page)
+        notify_mod.notify(subject, page, format="action_card")
 
 
 def _monitor_alert(kind, price, summary, *lines, **extra):
@@ -519,7 +522,9 @@ def _evaluate_chandelier_stop(position, metrics, now_dt, limits=None, *, price_l
         if chandelier_locked(metrics, limits, position["symbol"]):
             return []
         return [_monitor_alert("ch_stop", p, "已开板，原退出信号仍有效",
-                          f"原触发条件 **{_md_text(pending)}**", f"{price_label} **{_display_price(p)}**")]
+                          f"原触发条件 **{_md_text(pending)}**", f"{price_label} **{_display_price(p)}**",
+                          card_lines=[field(price_label, _display_price(p), BLUE),
+                                      field("原触发条件", _md_text(pending))])]
     stop, armed, _close, _reason, _expire = _chandelier_today(position, today)
     if not stop or stop <= 0:
         return []
@@ -532,7 +537,10 @@ def _evaluate_chandelier_stop(position, metrics, now_dt, limits=None, *, price_l
     if chandelier_locked(metrics, limits, position["symbol"]):
         return [_monitor_alert("ch_pending", p, f"{name}已触发，待开板",
                           f"一字跌停 **{_display_price(p)}** ≤ 止损线 **{_display_price(stop)}**",
-                          "封板期间等待开板提醒。", pending_reason=reason)]
+                          "封板期间等待开板提醒。", pending_reason=reason,
+                          card_summary="已触发退出，等待开板",
+                          card_lines=[field("一字跌停价", _display_price(p), BLUE),
+                                      field(f"≤ {name}线", _display_price(stop), GREEN)])]
     basis, hit = price_label, p
     if opened and opened <= stop:
         basis, hit = ("跳空开盘价" if opened < stop else "开盘价"), opened
@@ -542,7 +550,12 @@ def _evaluate_chandelier_stop(position, metrics, now_dt, limits=None, *, price_l
     if basis != price_label:
         lines.append(f"{price_label} **{_display_price(p)}**" +
                      (" ｜ 已回升，止损信号仍有效" if p > stop else ""))
-    return [_monitor_alert("ch_stop", p, f"{name}已触发", *lines)]
+    checks = [field(basis, _display_price(hit), BLUE), field("≤ 止损线", _display_price(stop), GREEN)]
+    if basis != price_label:
+        checks.append(field(price_label, _display_price(p), BLUE))
+        if p > stop:
+            checks.append(strong("价格已回升，止损信号仍有效", AMBER))
+    return [_monitor_alert("ch_stop", p, f"{name}已触发", *lines, card_lines=checks)]
 
 
 def chandelier_close_slot(now_dt):
@@ -555,16 +568,30 @@ def chandelier_close_slot(now_dt):
     return None
 
 
-def _chandelier_close_reason(position, price, today):
-    """海龟顺序：收盘严格跌破当日的线优先，其次有量持仓日到期。"""
+def _chandelier_close_hit(position, price, today):
+    """返回主因、命中的收盘线和当日到期标记。跌破收盘线仍优先于到期。"""
     if not chandelier_position(position) or (position.get("entry_date") or "")[:10] >= today:
         return None
     stop, _armed, close, reason, expire = _chandelier_today(position, today)
     if close is not None and stop is not None and close > stop and price < close:
-        return f"低于收盘线 {_display_price(close)}（{reason}）"
+        return f"低于收盘线 {_display_price(close)}（{reason}）", close, expire
     if expire:
-        return f"持有 {position['ch_held']} 日到期"
+        return f"持有 {position['ch_held']} 日到期", None, expire
     return None
+
+
+def _close_checks(position, price, close, *, expire, final=False):
+    """仅在收盘条件已命中时显示依据。收盘线严格小于，硬止损包含等号。"""
+    label = "收盘价" if final else "现价"
+    checks = [field(label, _display_price(price), BLUE)]
+    if close is not None:
+        checks.extend([field("＜ 收盘线", _display_price(close), BLUE),
+                       field("主导防线", _md_text(position.get("ch_reason")) or "收盘线")])
+    if expire:
+        checks.append(field("持仓到期", f"{position['ch_held']} 日", PURPLE))
+        if close is not None and not final:
+            checks.append(strong("收盘价回升仍需确认到期退出", AMBER))
+    return checks
 
 
 def evaluate_chandelier_close(position, price, now_dt):
@@ -572,11 +599,14 @@ def evaluate_chandelier_close(position, price, now_dt):
     slot = chandelier_close_slot(now_dt)
     if not slot or price is None:
         return []
-    reason = _chandelier_close_reason(position, price, now_dt.date().isoformat())
-    if not reason:
+    hit = _chandelier_close_hit(position, price, now_dt.date().isoformat())
+    if not hit:
         return []
+    reason, line, expire = hit
     return [_monitor_alert(slot, price, "尾盘预警，尚未确认退出",
-                      f"现价 **{_display_price(price)}** ｜ **{reason}**", "待最终收盘价确认。")]
+                      f"现价 **{_display_price(price)}** ｜ **{reason}**", "待最终收盘价确认。",
+                      card_summary="尾盘预警，等待收盘确认", close_line_hit=line is not None,
+                      card_lines=_close_checks(position, price, line, expire=expire))]
 
 
 def evaluate_chandelier_final(position, bar, had_preview=False):
@@ -597,21 +627,31 @@ def evaluate_chandelier_final(position, bar, had_preview=False):
         for alert in hard_stop:
             alert["detail"] = f"{day} 日K核对 ｜ {alert['detail']}"
             alert["highlight"] = f"{day} 日K核对  \n" + alert["highlight"]
+            alert["card_lines"].insert(0, f"{day} 日 K 核对")
         return hard_stop
     if position.get("ch_pending"):
         return []
-    reason = _chandelier_close_reason(position, close, day)
-    if reason:
+    hit = _chandelier_close_hit(position, close, day)
+    if hit:
+        reason, line, expire = hit
         basis = f"{day} 收盘价 **{_display_price(close)}**"
+        checks = [f"{day} 日 K 核对", *_close_checks(position, close, line, expire=expire, final=True)]
         if chandelier_locked(metrics, limits, position["symbol"]):
             return [_monitor_alert("ch_pending", close, "收盘确认退出，待开板",
-                              basis, f"**{reason}** ｜ 一字跌停封板", pending_reason=reason)]
-        return [_monitor_alert("ch_close_final", close, "收盘确认退出", basis, f"触发条件 **{reason}**")]
+                              basis, f"**{reason}** ｜ 一字跌停封板", pending_reason=reason,
+                              card_summary="已触发退出，等待开板", card_lines=checks + ["一字跌停封板"])]
+        return [_monitor_alert("ch_close_final", close, "收盘确认退出", basis, f"触发条件 **{reason}**",
+                          card_summary="持仓到期，确认退出" if line is None else "收盘确认退出",
+                          card_lines=checks)]
     if had_preview:
         line = position.get("ch_close")
         comparison = f" ≥ 收盘线 **{_display_price(line)}**" if line is not None else ""
+        checks = [f"{day} 日 K 核对", field("收盘价", _display_price(close), BLUE)]
+        if line is not None:
+            checks.extend([field("≥ 收盘线", _display_price(line), BLUE),
+                           field("主导防线", _md_text(position.get("ch_reason")) or "收盘线")])
         return [_monitor_alert("ch_close_clear", close, "尾盘预警解除，未触发退出",
-                          f"{day} 收盘价 **{_display_price(close)}**{comparison}")]
+                          f"{day} 收盘价 **{_display_price(close)}**{comparison}", card_lines=checks)]
     return []
 
 
@@ -669,7 +709,7 @@ def check_chandelier_final(now_dt=None, fetch_bars=None, notify=True):
                     fired.append({"username": pos["username"], "position": pos, "alert": alert})
     if fired and notify:
         heading = _alert_title(fired, "吊灯收盘核对")
-        _notify_monitor(heading, _build_message(fired, now_dt, heading=heading))
+        _notify_monitor(heading, _build_message(fired, now_dt, heading=heading), now_dt)
     return fired
 
 
@@ -718,7 +758,12 @@ def evaluate_alerts(position, metrics, limits=None, depth=None, now_dt=None):
             # 买量为零时 99 仅用于内部判定，不是实际比值。
             no_bids = pressure == 99 and not any(_book_levels(depth, "bid_volumes", 5))
             lines.append("五档买量为零" if no_bids else f"五档卖买量比 {pressure:.1f}")
-        out.append(_monitor_alert(atype, p, summary, *lines))
+        # 推送共用一次实时行情，每条告警保留独立的条件和距离。站内仍逐条落库。
+        quote = [field("现价", _display_price(p), BLUE),
+                 *paired(field("近 1 分钟涨跌幅", _fmt_pct(metrics.get("v60"))), field("量比", ratio))]
+        if pressure is not None:
+            quote.append("五档买量为零" if no_bids else field("五档卖买量比", f"{pressure:.1f}"))
+        out.append(_monitor_alert(atype, p, summary, *lines, quote_lines=quote, card_lines=fields))
 
     # 1) 止损击穿
     if sl is not None and sl > 0 and p <= sl:
@@ -864,8 +909,12 @@ def evaluate_hold_exit(pos, now_dt=None):
     fields = [f"持仓周期 **{days}** ｜ 起算 {_md_text(anchor) or '—'}"]
     if model:
         fields.append(f"模型 {_md_text(model)}")
+    checks = [field("到期日期", _md_text(end), AMBER), field("推荐持仓", days, PURPLE),
+              field("起算日期", _md_text(anchor) or "—")]
+    if model:
+        checks.append(field("模型", _md_text(model)))
     return [{"alert_type": slot, "price": None, "detail": detail, "summary": "今日到期",
-             "highlight": "  \n".join(fields)}]
+             "highlight": "  \n".join(fields), "card_lines": checks}]
 
 
 _UNSET = object()
@@ -898,10 +947,14 @@ def should_fire(user_id, symbol, alert_type, now_dt=None, last=_UNSET, trade_id=
 
 
 def _alert_title(fired, default="持仓监控"):
-    """同批混有多种性质的告警时，保留中性标题，逐条标明状态。"""
+    """优先标明本轮的止损和退出信号，每笔的具体状态在正文列出。"""
     kinds = {item["alert"]["alert_type"] for item in fired}
     if not kinds:
         return default
+    if "sl_breached" in kinds:
+        return default + " · 止损触发"
+    if kinds <= {"ch_close_1449", "ch_close_1454"}:
+        return default + " · 尾盘预警"
     if kinds <= ACCEL_TYPES | {"ch_close_1449", "ch_close_1454"}:
         return default + " · 盘中预警"
     if kinds == {"ch_close_clear"}:
@@ -914,40 +967,96 @@ def _alert_title(fired, default="持仓监控"):
         labels = {item["alert"].get("summary") for item in fired}
         if len(labels) == 1 and None not in labels:
             return default + " · " + _md_text(labels.pop())
-    if kinds <= (_ALERT_SUMMARY.keys() - ACCEL_TYPES) | {"ch_stop", "ch_pending", "ch_close_final"}:
-        return default + " · 条件触发"
-    return default
+    if kinds & {"ch_stop", "ch_pending", "ch_close_final"}:
+        return default + " · 退出信号"
+    if len(kinds) == 1 and kinds <= _ALERT_SUMMARY.keys():
+        return default + " · " + _ALERT_SUMMARY[next(iter(kinds))]
+    return default + " · 多项提醒"
+
+
+_SIGNAL_ORDER = {
+    "ch_stop": 0, "ch_pending": 0, "sl_breached": 0, "ch_close_final": 0,
+    "tp_reached": 1, "breakeven_hit": 2, "be_broken": 2, "limit_up_sealed": 3,
+}
+_SIGNAL_COLORS = {
+    "ch_stop": GREEN, "ch_close_final": GREEN, "ch_pending": GREEN, "sl_breached": GREEN,
+    "tp_reached": RED, "limit_up_sealed": RED, "ch_close_clear": None,
+}
+
+
+def _position_lines(items):
+    lines = []
+    quote = None
+    for item in items:
+        a = item["alert"]
+        kind = a["alert_type"]
+        color = _SIGNAL_COLORS.get(kind, AMBER)
+        summary = a.get("card_summary") or a.get("summary") or _ALERT_SUMMARY.get(kind, "持仓提示")
+        if lines:
+            lines.append("")
+        lines.append(strong(_md_text(summary), color))
+        if a.get("quote_lines") and quote is None:
+            quote = a["quote_lines"]
+            lines.append(quote[0])
+        lines.extend(a.get("card_lines") or [a.get("highlight") or _md_text(a.get("detail"))])
+        if item.get("confirmed_levels"):
+            import chandelier
+            lines.extend(["", *chandelier.level_lines(
+                item["confirmed_levels"], merged_with=kind, close_line_shown=a.get("close_line_hit", False),
+            )])
+    if quote:
+        lines.extend(["", *quote[1:]])
+    return lines
 
 
 def _build_message(fired, now_dt, *, heading=None, intro=None):
-    """持仓类消息沿用授权用户分组，推送优先使用高亮文案，站内仅存纯文本。"""
-    groups = defaultdict(list)
-    for item in fired:
+    """同一账户、同一持仓、同一核对日合并。没有持仓 ID 时不能凭代码猜测。"""
+    accounts = defaultdict(lambda: defaultdict(list))
+    for index, item in enumerate(fired):
         pos = item["position"]
-        a = item["alert"]
-        user = item.get("username") or ""
+        user = pos.get("username") or item.get("username") or ""
         if not pos.get("username") and user == str(pos.get("user_id")):
-            user = ""  # 未取到用户名时不把数据库 ID 发往群聊。
-        summary = a.get("summary") or _ALERT_SUMMARY.get(a["alert_type"], "持仓提示")
-        detail = a.get("highlight") or _md_text(a.get("detail"))
-        groups[user].append(
-            f"**【{_md_text(summary)}】{_md_symbol(pos)}**  \n{detail}"
-        )
-    parts = [f"## {heading or _alert_title(fired)} {now_dt:%Y-%m-%d %H:%M}"]
-    if intro:
-        parts.append(intro)
-    for user in sorted(groups):
-        if user:
-            parts.append(f"账户 **{_md_text(user)}**")
-        parts.extend(groups[user])
-    return "\n\n".join(parts)
+            user = ""  # 数据库 ID 不发往群聊
+        trade = pos.get("id")
+        key = (trade if trade is not None else ("row", index), pos["symbol"], pos.get("ch_asof"))
+        accounts[user, pos.get("user_id")][key].append(item)
+
+    def priority(item):
+        return _SIGNAL_ORDER.get(item["alert"]["alert_type"], 4)
+
+    def position_priority(items):
+        return min(map(priority, items))
+
+    def account_order(group):
+        (user, uid), positions = group
+        return min(map(position_priority, positions.values())), user, uid or 0
+
+    # 先排账户，再排各自的持仓。账户保持连续，首屏优先给出止损和退出明细。
+    entries = []
+    stops = 0
+    for (user, _), positions in sorted(accounts.items(), key=account_order):
+        for items in sorted(positions.values(), key=position_priority):
+            items.sort(key=priority)
+            entries.append((user, items[0]["position"], _position_lines(items)))
+            if any(a["alert"]["alert_type"] in {"sl_breached", "ch_stop"}
+                   and not a["position"].get("ch_pending") for a in items):
+                stops += 1
+    if not intro:
+        if stops:
+            intro = " ｜ ".join([field("止损触发", f"{stops} 笔", GREEN),
+                                field("其他提醒", f"{len(fired) - stops} 条")])
+        else:
+            intro = " ｜ ".join([field("持仓", f"{len(entries)} 笔"), field("信号", f"{len(fired)} 条")])
+    cleared = fired and all(item["alert"]["alert_type"] == "ch_close_clear" for item in fired)
+    return card(heading or _alert_title(fired), now_dt.strftime("%Y-%m-%d %H:%M"), entries,
+                icon="✅" if cleared else "🚨", intro=intro)
 
 
 def _build_hold_message(fired, now_dt):
     """到期平仓提醒 markdown。"""
     slot = "上午提醒" if now_dt.hour < 12 else "下午提醒"
     return _build_message(fired, now_dt, heading="持仓到期提醒",
-                          intro=f"{slot} ｜ **{len(fired)} 笔**持仓到期，请核对平仓安排。")
+                          intro=f"{slot} ｜ 今日到期 **{len(fired)} 笔**  \n请核对平仓安排。")
 
 
 def _check_hold_expire(now_dt=None, persist=True, notify=True):
@@ -978,7 +1087,7 @@ def _check_hold_expire(now_dt=None, persist=True, notify=True):
             })
     if fired and notify:
         md = _build_hold_message(fired, now_dt)
-        _notify_monitor("持仓到期提醒", md, has_intro=True)
+        _notify_monitor("持仓到期提醒", md, now_dt, has_intro=True)
     return fired
 
 
@@ -1019,7 +1128,7 @@ def _risk_reminder_due(now):
 def _build_risk_missing_message(fired, now_dt):
     """未设风控价提醒 markdown (按用户名分组)。"""
     return _build_message(fired, now_dt, heading="持仓未设风控价",
-                          intro=f"**{len(fired)} 笔**持仓缺少风控设置，请在「交易记录」补充。")
+                          intro=f"缺少风控设置 **{len(fired)} 笔**  \n请在「交易记录」补充。")
 
 
 def check_risk_missing(now_dt=None, persist=True, notify=True):
@@ -1053,10 +1162,11 @@ def check_risk_missing(now_dt=None, persist=True, notify=True):
             "position": pos,
             "alert": {"alert_type": "risk_missing", "detail": detail,
                       "summary": "吊灯未启用" if chandelier else "待补风控价",
+                      "card_lines": [action, field("买入日期", _md_text(entry_day))],
                       "highlight": f"**{action}**  \n买入日期 {_md_text(entry_day)}"},
         })
     if fired and notify:
-        _notify_monitor("持仓未设风控价", _build_risk_missing_message(fired, now_dt), has_intro=True)
+        _notify_monitor("持仓未设风控价", _build_risk_missing_message(fired, now_dt), now_dt, has_intro=True)
     return fired
 
 
@@ -1146,24 +1256,23 @@ def _price_rule_text(rule, *, private=True):
 
 def _price_message(fired, quotes, now_dt, heading):
     # price_alerts 为跨用户查询。群聊仅展示已命中的指标和公开行情，不带备注、阈值、账户。
-    parts = [f"## {heading} {now_dt:%Y-%m-%d %H:%M}"]
+    entries = []
     for item in fired:
         alert = item["alert"]
-        metrics = {cond["metric"] for cond in alert["rule"]}
-        label = "涨跌幅" if "change_pct" in metrics else "价格"
+        label = "涨跌幅" if alert["rule"][0]["metric"] == "change_pct" else "价格"
         if len(alert["rule"]) > 1:
             label = "组合条件"
-        fields = [f"现价 **{_display_price(item['price'])}**"]
-        if "change_pct" in metrics:
-            change = _price_alert_metric(quotes[alert["symbol"]], "change_pct")
-            fields.append(f"涨跌幅 **{change:+.2f}%**")
-        condition = _price_rule_text(alert["rule"], private=False)
-        parts.append(f"**【{label}触发】{_md_symbol(alert)}**  \n{condition}  \n" + " ｜ ".join(fields))
-    return "\n\n".join(parts)
+        change = _price_alert_metric(quotes[alert["symbol"]], "change_pct")
+        fields = paired(field("现价", _display_price(item["price"]), BLUE),
+                        field("涨跌幅", f"{change:+.2f}%" if change is not None else "—"))
+        checks = [_price_rule_text([cond], private=False) for cond in alert["rule"]]
+        lines = [strong(label + "触发", AMBER), *fields, "", checks[0], *("且 " + c for c in checks[1:])]
+        entries.append(("", alert, lines))
+    return card(heading, now_dt.strftime("%Y-%m-%d %H:%M"), entries, icon="📈")
 
 
 def _evaluate_price_alerts(alerts, quotes, now_dt, persist=True, notify=True):
-    """任意条件预警: AND 组合逐条评估, 30 分钟冷却, 钉钉/ntfy 推送。"""
+    """任意条件预警: AND 组合逐条评估, 30 分钟冷却, 钉钉 推送。"""
     fired = []
     for a in alerts:
         q = quotes.get(a["symbol"])
@@ -1202,7 +1311,7 @@ def _evaluate_price_alerts(alerts, quotes, now_dt, persist=True, notify=True):
         fired.append({"alert": a, "price": last})
     if fired and notify:
         heading = "价格预警触发"
-        _notify_monitor(heading, _price_message(fired, quotes, now_dt, heading))
+        _notify_monitor(heading, _price_message(fired, quotes, now_dt, heading), now_dt)
     return fired
 
 
@@ -1467,7 +1576,7 @@ def _hfq_alert_price(symbol, quote, day):
 
 
 def _evaluate_trendline_monitors(monitors, quotes, now_dt, persist=True, notify=True):
-    """趋势线跌破/往上突破: 逐条评估, 每条每日一次, 落库+钉钉/ntfy 推送。"""
+    """趋势线跌破/往上突破: 逐条评估, 每条每日一次, 落库+钉钉 推送。"""
     fired = []
     missing_basis = 0
     bars_cache = {}   # (symbol, period) -> (dates, n) | None
@@ -1520,8 +1629,14 @@ def _evaluate_trendline_monitors(monitors, quotes, now_dt, persist=True, notify=
                 now_dt.isoformat(timespec="seconds"),
             )
         # 画线名称是用户自由填写内容，仅保存在他自己的站内记录。
-        highlight = f"**【{line_type}触发】{_md_text(m['symbol'])}**  \n" + "  \n".join(fields)
-        fired.append({"monitor": m, "price": price, "detail": detail, "highlight": highlight})
+        color = RED if up else GREEN
+        checks = [strong(line_type + verb, color), f"{period} · {adjust} ｜ {verb} {m['pct']:g}%",
+                  "", field("现价", _display_price(price), BLUE)]
+        if key[2] == "hfq":
+            checks.append(field("后复权比较价", _display_price(basis_price), BLUE))
+        checks.extend([field("线值", _display_price(r["value"]), BLUE),
+                       field("触发阈值", _display_price(r["threshold"]), color)])
+        fired.append({"monitor": m, "price": price, "detail": detail, "card_lines": checks})
     _set_status(n_missing_hfq_basis=missing_basis)
     if fired and notify:
         now_str = now_dt.strftime("%Y-%m-%d %H:%M")
@@ -1533,12 +1648,64 @@ def _evaluate_trendline_monitors(monitors, quotes, now_dt, persist=True, notify=
             batch = buckets[key]
             if not batch:
                 continue
-            md = f"## {titles[key]} {now_str}\n\n" + "\n\n".join(f["highlight"] for f in batch)
-            _notify_monitor(titles[key], md)
+            entries = [("", {"symbol": f["monitor"]["symbol"]}, f["card_lines"]) for f in batch]
+            md = card(titles[key], now_str, entries, icon="📈" if key == "up" else "📉")
+            _notify_monitor(titles[key], md, now_dt)
     return fired
 
 
 LINE_TYPE_NAMES = {"trend": "趋势线", "ray": "射线", "hline": "水平线"}
+
+
+def _chandelier_notice_row(position, today, levels=None):
+    """早盘计算结果与盘中已校准快照使用同一份通知字段，不重新取行情。"""
+    if levels is None:
+        levels = {k[3:]: v for k, v in position.items() if k.startswith("ch_")}
+    return {
+        "id": position["id"],
+        "user_id": position.get("user_id"),
+        "username": position.get("username") or "",
+        "symbol": position["symbol"],
+        "name": position.get("name") or "",
+        "stop": levels["stop"],
+        "armed": bool(levels["armed"]),
+        "close": levels["close"],
+        "reason": levels["reason"],
+        "held": levels["held"],
+        "expire": bool(levels["expire"]),
+        "pending": position.get("ch_pending"),
+        "batch_price": position["entry_price"] if position.get("type") == "batch" else None,
+        "basis_entry": levels.get("basis_entry"),
+        "basis_verified": bool(levels.get("basis_verified")),
+        "added_today": position["entry_date"] < today and any(
+            leg["date"] == today and leg["side"] == "buy" for leg in position.get("legs") or []),
+    }
+
+
+def _mark_confirmed_additions(confirmed, positions, today):
+    """只为刚校准的多笔买入批次查询当日加仓，不把成交明细带入每轮行情。"""
+    ids = [p["id"] for p in positions if p.get("batch_basis_key") and p["id"] in confirmed]
+    if not ids:
+        return
+    conn = None
+    try:
+        conn = trades.get_conn()
+        for offset in range(0, len(ids), 500):
+            group = ids[offset:offset + 500]
+            marks = ",".join("?" for _ in group)
+            rows = conn.execute(
+                "SELECT DISTINCT trade_id FROM trade_legs WHERE side='buy' AND date=? "
+                f"AND trade_id IN ({marks})", [today, *group])
+            for row in rows:
+                confirmed[row["trade_id"]]["added_today"] = True
+    except sqlite3.Error:
+        # 告警已落库，附加信息失败不能中断推送。无法区分加仓和除权时不解释均价。
+        log.warning("吊灯批次加仓明细读取失败，本轮仅展示已确认的监控价位")
+        for trade_id in ids:
+            confirmed[trade_id]["batch_price"] = None
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
@@ -1634,6 +1801,7 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
             log.warning(f"depth 失败: {e}")
 
     fired = []
+    confirmed = {}
     today = now_dt.strftime("%Y-%m-%d")
     for pos in positions:
         q = quotes.get(pos["symbol"])
@@ -1644,9 +1812,16 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
             metrics = chandelier_quote_metrics(q, now_dt)
             if metrics is None:
                 continue
+            # 只有成功写入当日未核验→已核验转换的轮询才补发。并发写入失败时
+            # align_chandelier_quote 返回 None，重启后读取的是已核验快照。
+            awaiting = (notify and persist and pos.get("ch_asof") == today
+                        and not pos.get("ch_basis_verified") and not pos.get("ch_pending")
+                        and pos["entry_date"] < today)
             pos = align_chandelier_quote(pos, q, today, persist=persist)
             if not pos:
                 continue
+            if awaiting and pos.get("ch_basis_verified"):
+                confirmed[pos["id"]] = _chandelier_notice_row(pos, today)
         else:
             samples = get_buffer(pos["symbol"])
             metrics = compute_metrics(
@@ -1661,16 +1836,22 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
         )
         if is_chandelier and not alerts and not pos.get("ch_pending"):
             preview = evaluate_chandelier_close(pos, metrics["price"], now_dt)
-            if preview and not _chandelier_stop_already(pos, today):
-                alerts.extend(preview)
+            if preview:
+                if _chandelier_stop_already(pos, today):
+                    confirmed.pop(pos["id"], None)
+                else:
+                    alerts.extend(preview)
         for a in alerts:
             if not should_fire(
                 pos["user_id"], pos["symbol"], a["alert_type"],
                 now_dt=now_dt, trade_id=pos["id"],
             ):
+                # 同仓告警已被其他轮次处理，不能退回到独立价位通知。
+                confirmed.pop(pos["id"], None)
                 continue
             if persist and is_chandelier:
                 if not trades.record_chandelier_alert(pos, today, a):
+                    confirmed.pop(pos["id"], None)
                     continue
             elif persist:
                 if trades.insert_monitor_alert(
@@ -1684,9 +1865,23 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
                 "alert": a,
             })
 
+    if confirmed:
+        _mark_confirmed_additions(confirmed, positions, today)
     if fired and notify:
+        for item in fired:
+            # 同一标的可能有不同用户、多笔仓位，不能按代码合并。
+            levels = confirmed.pop(item["position"]["id"], None)
+            if levels is not None:
+                item["confirmed_levels"] = levels
         heading = _alert_title(fired)
-        _notify_monitor(heading, _build_message(fired, now_dt, heading=heading))
+        _notify_monitor(heading, _build_message(fired, now_dt, heading=heading), now_dt)
+    if confirmed:
+        import chandelier
+
+        heading = "吊灯监控 · 价位已确认"
+        md = chandelier.morning_lines(list(confirmed.values()), now_dt.strftime("%Y-%m-%d %H:%M"),
+                                      heading=heading, confirmed=True)
+        _notify_monitor(heading, md, now_dt, has_intro=True)
     return fired
 
 
@@ -1882,27 +2077,13 @@ def _refresh_chandelier(now_dt, fetch_bars, persist, notify, heading, throttle):
         _ch_retry_at.pop(p["id"], None)
         if persist and not trades.save_chandelier_snapshot(p["id"], today, levels, expected=p):
             continue
-        updated.append({
-            "symbol": p["symbol"],
-            "name": p.get("name") or "",
-            "stop": levels["stop"],
-            "armed": levels["armed"],
-            "close": levels["close"],
-            "reason": levels["reason"],
-            "held": levels["held"],
-            "expire": levels["expire"],
-            "pending": p.get("ch_pending"),
-            "batch_price": p["entry_price"] if p.get("type") == "batch" else None,
-            "basis_entry": levels.get("basis_entry"),
-            "added_today": p["entry_date"] < today and any(
-                leg["date"] == today and leg["side"] == "buy" for leg in p.get("legs") or []),
-        })
+        updated.append(_chandelier_notice_row(p, today, levels))
     if updated and notify:
         heading += " · 价位更新"
         md = chandelier.morning_lines(
             updated, now_dt.strftime("%Y-%m-%d %H:%M"), heading=heading,
         )
-        _notify_monitor(heading, md, has_intro=True)
+        _notify_monitor(heading, md, now_dt, has_intro=True)
     return updated
 
 

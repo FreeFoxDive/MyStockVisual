@@ -3381,6 +3381,13 @@ def save_chandelier_snapshot(trade_id, asof, levels, *, expected=None):
                         "ch_asof", "ch_entry_scale", "ch_basis_verified"):
                 sql += f" AND {key} IS ?"
                 args.append(expected.get(key))
+            # 早盘和盘中监控查询都联表带回用户名。取行情期间若已撤权或改变待开板
+            # 状态，不再写入并通知旧快照。普通交易记录的非监控计算不受此限制。
+            if "username" in expected and "user_id" in expected:
+                sql += (" AND t.user_id=? AND t.ch_pending IS ? AND t.ch_pending_day IS ?"
+                        " AND EXISTS (SELECT 1 FROM users u WHERE u.id=t.user_id"
+                        " AND (u.is_admin=1 OR u.monitor_enabled=1))")
+                args.extend((expected["user_id"], expected.get("ch_pending"), expected.get("ch_pending_day")))
         saved = conn.execute(sql, args).rowcount == 1
         if saved:
             _queue_chandelier_close(conn, trade_id, asof)

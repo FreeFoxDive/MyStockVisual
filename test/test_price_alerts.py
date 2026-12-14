@@ -162,48 +162,50 @@ class MonitorEvalTest(unittest.TestCase):
         return {"id": aid, "user_id": self.uid, "symbol": self.SYM, "name": "贵州茅台",
                 "rule": rule, "note": note, "last_fired_at": last_fired_at}
 
-    def _patch_notify(self):
-        # 推送走 notify 异步队列: 断言前必须 flush (见 notify.py)
-        return (mock.patch("dingtalk.send_markdown"),
-                mock.patch("ntfy.send_markdown"))
+    def setUp(self):
+        self.enterContext(mock.patch.object(notify, "_configured", return_value=True))
+        self.enterContext(mock.patch.dict("os.environ", {"NOTIFY_DISABLED": ""}))
+        self.card = self.enterContext(mock.patch("dingtalk.send_action_card", return_value=True))
+        markdown = self.enterContext(mock.patch("dingtalk.send_markdown", return_value=True))
+        notify.flush(5)
+        self.card.reset_mock()
+        markdown.reset_mock()
+        self.addCleanup(markdown.assert_not_called)
+        self.addCleanup(notify.flush, 5)
 
     def test_and_combination(self):
         rule = [{"metric": "price", "op": ">=", "value": 100},
                 {"metric": "change_pct", "op": "<=", "value": -2}]
         now = datetime(2026, 9, 14, 10, 0, 0)
-        dt, nt = self._patch_notify()
-        with dt as d, nt as n:
-            hit = self.monitor._evaluate_price_alerts(
-                [self._alert(rule)], {self.SYM: _quote(now, 101.0, change_pct=-3.0)}, now)
-            miss = self.monitor._evaluate_price_alerts(
-                [self._alert(rule)], {self.SYM: _quote(now, 101.0, change_pct=-1.0)}, now)
-            notify.flush(5.0)
+        hit = self.monitor._evaluate_price_alerts(
+            [self._alert(rule)], {self.SYM: _quote(now, 101.0, change_pct=-3.0)}, now)
+        miss = self.monitor._evaluate_price_alerts(
+            [self._alert(rule)], {self.SYM: _quote(now, 101.0, change_pct=-1.0)}, now)
+        notify.flush(5.0)
         self.assertEqual(len(hit), 1)
         self.assertEqual(hit[0]["price"], 101.0)
         self.assertEqual(miss, [])
-        d.assert_called_once()
-        n.assert_called_once()
-        title, msg = d.call_args.args
-        self.assertEqual(title, "价格预警触发")
-        self.assertIn("**【组合条件触发】贵州茅台（600519.SH）**", msg)
-        self.assertIn("现价 ≥ 设定值 且 涨跌幅 ≤ 设定值", msg)
-        self.assertIn("现价 **101.00** ｜ 涨跌幅 **-3.00%**", msg)
-        self.assertNotRegex(msg, r"eval_u|100\.00|[🔴🟣🟢🟠🔵]")
+        self.card.assert_called_once()
+        title, msg = self.card.call_args.args
+        self.assertEqual(title, "价格预警触发 2026-09-14 10:00")
+        self.assertTrue(msg.startswith("### 📈 价格预警触发\n2026-09-14 10:00\n"))
+        self.assertIn("**#01 · 贵州茅台（600519.SH）**", msg)
+        self.assertIn('<font color="#ca8a04">**组合条件触发**</font>', msg)
+        self.assertIn("现价 ≥ 设定值  \n\u2060\u3000且 涨跌幅 ≤ 设定值", msg)
+        self.assertIn('现价 <font color="#2563eb">**101.00**</font> ｜ 涨跌幅 **-3.00%**', msg)
+        self.assertNotRegex(msg, r"eval_u|100\.00|-2%|[🔴🟣🟢🟠🔵]")
         self.assertIn("现价 ≥ 100.00 且 涨跌幅 ≤ -2%", trades.list_monitor_alerts(self.uid)[0]["detail"])
 
     def test_missing_quote_skipped(self):
         rule = [{"metric": "price", "op": ">=", "value": 1}]
         now = datetime(2026, 9, 14, 10, 0, 0)
-        dt, nt = self._patch_notify()
-        with dt as d, nt as n:
-            self.assertEqual(self.monitor._evaluate_price_alerts([self._alert(rule)], {}, now), [])
-            self.assertEqual(self.monitor._evaluate_price_alerts(
-                [self._alert(rule)], {self.SYM: {"last_price": None}}, now), [])
-            self.assertEqual(self.monitor._evaluate_price_alerts(
-                [self._alert(rule)], {self.SYM: {"change_pct": 5.0}}, now), [])
-            notify.flush(5.0)
-        d.assert_not_called()
-        n.assert_not_called()
+        self.assertEqual(self.monitor._evaluate_price_alerts([self._alert(rule)], {}, now), [])
+        self.assertEqual(self.monitor._evaluate_price_alerts(
+            [self._alert(rule)], {self.SYM: {"last_price": None}}, now), [])
+        self.assertEqual(self.monitor._evaluate_price_alerts(
+            [self._alert(rule)], {self.SYM: {"change_pct": 5.0}}, now), [])
+        notify.flush(5.0)
+        self.card.assert_not_called()
 
     def test_only_current_trades_consume_alert_cooldown(self):
         now = datetime(2026, 9, 14, 9, 40)
@@ -225,26 +227,24 @@ class MonitorEvalTest(unittest.TestCase):
         rule = [{"metric": "price", "op": ">=", "value": 1}]
         now = datetime(2026, 9, 14, 10, 0, 0)
         quotes = {self.SYM: _quote(now, 10.0)}
-        dt, nt = self._patch_notify()
-        with dt, nt:
-            inside = self._alert(rule, last_fired_at=(now - timedelta(seconds=1799)).isoformat())
-            outside = self._alert(rule, last_fired_at=(now - timedelta(seconds=1801)).isoformat())
-            self.assertEqual(self.monitor._evaluate_price_alerts([inside], quotes, now), [])
-            self.assertEqual(len(self.monitor._evaluate_price_alerts([outside], quotes, now)), 1)
-            notify.flush(5.0)
+        inside = self._alert(rule, last_fired_at=(now - timedelta(seconds=1799)).isoformat())
+        outside = self._alert(rule, last_fired_at=(now - timedelta(seconds=1801)).isoformat())
+        self.assertEqual(self.monitor._evaluate_price_alerts([inside], quotes, now), [])
+        self.assertEqual(len(self.monitor._evaluate_price_alerts([outside], quotes, now)), 1)
+        notify.flush(5.0)
+        self.card.assert_called_once()
 
     def test_persist_marks_fired_and_records_alert(self):
         rule = [{"metric": "price", "op": ">=", "value": 1}]
         now = datetime(2026, 9, 14, 10, 0, 0)
         a = self._alert(rule, note="备注")
-        dt, nt = self._patch_notify()
-        with dt as d, nt as n:
-            fired = self.monitor._evaluate_price_alerts([a], {self.SYM: _quote(now, 12.5)}, now)
-            notify.flush(5.0)
+        fired = self.monitor._evaluate_price_alerts([a], {self.SYM: _quote(now, 12.5)}, now)
+        notify.flush(5.0)
         self.assertEqual(len(fired), 1)
-        for sender in (d, n):
-            self.assertNotIn("备注", sender.call_args.args[1])
-            self.assertIn("现价 **12.50**", sender.call_args.args[1])
+        self.card.assert_called_once()
+        self.assertNotIn("备注", self.card.call_args.args[1])
+        self.assertIn('现价 <font color="#2563eb">**12.50**</font>', self.card.call_args.args[1])
+        self.assertIn("涨跌幅 **—**", self.card.call_args.args[1])
         row = next(r for r in trades.list_price_alerts(self.uid) if r["id"] == a["id"])
         self.assertIsNotNone(row["last_fired_at"], "触发后应记冷却时间")
         alerts = trades.list_monitor_alerts(self.uid)
@@ -258,17 +258,14 @@ class MonitorEvalTest(unittest.TestCase):
         now = datetime(2026, 9, 14, 10, 0, 0)
         a = self._alert(rule)
         before = len(trades.list_monitor_alerts(self.uid))
-        dt, nt = self._patch_notify()
-        with dt as d, nt as n:
-            fired = self.monitor._evaluate_price_alerts(
-                [a], {self.SYM: _quote(now, 12.5)}, now, persist=False, notify=False)
-            notify.flush(5.0)
+        fired = self.monitor._evaluate_price_alerts(
+            [a], {self.SYM: _quote(now, 12.5)}, now, persist=False, notify=False)
+        notify.flush(5.0)
         self.assertEqual(len(fired), 1)
         self.assertEqual(len(trades.list_monitor_alerts(self.uid)), before)
         row = next(r for r in trades.list_price_alerts(self.uid) if r["id"] == a["id"])
         self.assertIsNone(row["last_fired_at"])
-        d.assert_not_called()
-        n.assert_not_called()
+        self.card.assert_not_called()
 
 
 if __name__ == "__main__":

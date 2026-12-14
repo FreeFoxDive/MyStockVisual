@@ -1,14 +1,11 @@
 # -*- coding: utf-8 -*-
-"""持仓监控纯离线单测: 指标 / 六类告警 / 到期平仓 / 节流 / 时段 / 令牌桶 / 钉钉 / ntfy / 整轮覆盖。
+"""持仓监控纯离线单测: 指标 / 六类告警 / 到期平仓 / 节流 / 时段 / 令牌桶 / 钉钉 / 整轮覆盖。
 
 运行:
     python -u visual/test/test_monitor.py
 钉钉真连通 (会往群里发一条测试消息):
     set DINGTALK_LIVE=1
     python -u visual/test/test_monitor.py TestDingTalk.test_live_robot_reachable
-ntfy 真连通:
-    set NTFY_LIVE=1
-    python -u visual/test/test_monitor.py TestNtfy.test_live_reachable
 """
 from __future__ import annotations
 
@@ -17,6 +14,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -35,7 +33,6 @@ import feed as feed_mod  # noqa: E402
 import market_hours  # noqa: E402
 import monitor  # noqa: E402
 import notify  # noqa: E402
-import ntfy  # noqa: E402
 import trades  # noqa: E402
 
 FIXTURE_DIR = Path(_VISUAL_DIR) / "test" / "fixtures"
@@ -57,13 +54,21 @@ def _sync_notify(title, text, **kwargs):
 
 
 @contextmanager
-def _notify_mocks(dingtalk_return=True, ntfy_return=True):
-    """Patch DingTalk + ntfy senders; yield (ding_send, ntfy_send)."""
-    with mock.patch.object(dingtalk, "send_markdown", return_value=dingtalk_return) as ding:
-        with mock.patch.object(ntfy, "send_markdown", return_value=ntfy_return) as nf:
-            with mock.patch.object(notify, "_start_worker", lambda: None), \
-                 mock.patch.object(notify, "notify", _sync_notify):
-                yield ding, nf
+def _notify_mocks(dingtalk_return=True):
+    """用真实队列同步消费，所有监控只应走 ActionCard。"""
+    with mock.patch.object(dingtalk, "send_action_card", return_value=dingtalk_return) as ding, \
+         mock.patch.object(dingtalk, "send_markdown") as markdown, \
+         mock.patch.object(notify, "_configured", return_value=True), \
+         mock.patch.object(notify, "_start_worker", lambda: None), \
+         mock.patch.object(notify, "_report_failure"), \
+         mock.patch.object(notify, "RETRY_BACKOFF_SEC", 0), \
+         mock.patch.object(notify, "notify", _sync_notify):
+        yield ding
+        markdown.assert_not_called()
+
+
+def _plain(body):
+    return re.sub(r"</?font[^>]*>|\*\*", "", body)
 
 
 def _load_fixture(name):
@@ -605,54 +610,6 @@ class TestDingTalk(unittest.TestCase):
         self.assertTrue(ok, "钉钉机器人返回失败，检查 token/sign 或网络")
 
 
-class TestNtfy(unittest.TestCase):
-    def test_skip_when_unconfigured(self):
-        with mock.patch.object(ntfy, "_load_env"):
-            with mock.patch.dict(os.environ, {
-                "NTFY_URL": "",
-                "NTFY_USER": "",
-                "NTFY_PASSWORD": "",
-            }, clear=False):
-                with mock.patch("myappnotify.ntfy.urllib.request.urlopen") as urlopen:
-                    self.assertFalse(ntfy.send_markdown("t", "body"))
-                    urlopen.assert_not_called()
-
-    def test_success_posts_markdown(self):
-        with mock.patch.dict(os.environ, {
-            "NTFY_URL": "https://ntfy.example.com/stock",
-            "NTFY_USER": "alice",
-            "NTFY_PASSWORD": "s3cret",
-        }, clear=False):
-            with mock.patch(
-                "myappnotify.ntfy.urllib.request.urlopen",
-                return_value=_FakeUrlResp('{"id":"1"}', status=200),
-            ) as urlopen:
-                ok = ntfy.send_markdown("持仓监控", "## 正文\n- 一条")
-        self.assertTrue(ok)
-        req = urlopen.call_args[0][0]
-        self.assertEqual(req.full_url, "https://ntfy.example.com/stock")
-        self.assertEqual(req.data.decode("utf-8"), "## 正文\n- 一条")
-        self.assertEqual(req.get_header("Markdown"), "yes")
-
-    @unittest.skipUnless(
-        os.environ.get("NTFY_LIVE") == "1",
-        "set NTFY_LIVE=1 to ping ntfy",
-    )
-    def test_live_reachable(self):
-        ntfy._load_env()
-        if not (
-            os.environ.get("NTFY_URL", "").strip()
-            and os.environ.get("NTFY_USER", "").strip()
-            and os.environ.get("NTFY_PASSWORD", "").strip()
-        ):
-            self.skipTest("visual/.env 未配置 NTFY_URL/NTFY_USER/NTFY_PASSWORD")
-        ok = ntfy.send_markdown(
-            "持仓监控连通性测试",
-            "## visual 单测\nntfy 连通性检查，可忽略。",
-        )
-        self.assertTrue(ok, "ntfy 返回失败，检查 URL/用户名密码或网络")
-
-
 class FakeFeed:
     """监控循环用的假行情: 不碰 AlphaFeed。"""
     backend = "rest"
@@ -697,7 +654,9 @@ class TestMonitorPagination(unittest.TestCase):
     def assert_pages(self, calls, title):
         self.assertGreater(len(calls), 1)
         for i, call in enumerate(calls, 1):
+            self.assertEqual(call.kwargs["format"], "action_card")
             subject, body = call.args
+            self.assertEqual(body.count("<font "), body.count("</font>"))
             suffix = f"（{i}/{len(calls)}）"
             self.assertEqual(subject, title + suffix)
             self.assertTrue(body.splitlines()[0].endswith(suffix))
@@ -715,17 +674,18 @@ class TestMonitorPagination(unittest.TestCase):
              mock.patch.object(notify, "notify") as send:
             result = monitor.check_chandelier_morning(self.now, lambda *_: bars, persist=False)
         self.assertEqual(len(result), 25)
-        self.assert_pages(send.call_args_list, "吊灯早盘 · 价位更新")
+        self.assert_pages(send.call_args_list, "吊灯早盘 · 价位更新 2026-11-18 09:05")
         records = []
         for call in send.call_args_list:
-            header, intro, *entries = call.args[1].split("\n\n")
-            self.assertIn("2026-11-18 09:05", header)
-            self.assertIn("本条不判定是否触发止损", intro)
-            for entry in entries:
-                self.assertIn("持仓成交均价 **10.00**", entry)
-                self.assertIn("≤ **9.25** 触发初始止损", entry)
-                records.append(entry.splitlines()[0].rstrip())
-        self.assertEqual(records, [f"**模拟持仓（{p['symbol']}）**" for p in positions])
+            body = _plain(call.args[1])
+            self.assertIn("2026-11-18 09:05", body)
+            self.assertIn("本次不判断止损", body)
+            for entry in re.split(r"\n\n(?=#\d+ · )", body)[1:]:
+                self.assertIn("持仓成交均价 10.00", entry)
+                self.assertIn("盘中最低价 ≤ 9.25", entry)
+                self.assertIn("初始止损条件", entry)
+                records.append(entry.splitlines()[0])
+        self.assertEqual(records, [f"#{i:02d} · 模拟持仓（{i:06d}.SZ）" for i in range(1, 26)])
 
     def test_multi_account_renewal_and_two_digit_page_numbers(self):
         fired = [dict(username=user, position=dict(symbol=f"{i:06d}.SZ", name=user + "持仓"),
@@ -740,17 +700,44 @@ class TestMonitorPagination(unittest.TestCase):
         self.assert_pages(send.call_args_list, title)
         records = []
         for call in send.call_args_list:
-            _, intro, *entries = call.args[1].split("\n\n")
-            self.assertIn("**350 笔**", intro)
-            self.assertTrue(entries[0].startswith("账户 **"))
-            self.assertFalse(entries[-1].startswith("账户 **"))
-            for entry in entries:
-                if entry.startswith("账户 **"):
-                    account = entry.split("**")[1]
-                else:
-                    self.assertIn(account + "持仓", entry)
-                    records.append(entry)
-        self.assertEqual(records, [s for s in msg.split("\n\n") if s.startswith("**【")])
+            body = call.args[1]
+            self.assertIn("**350 笔**", body)
+            self.assertFalse(body.rstrip().endswith(("账户 · alice", "账户 · bob")))
+            for group in body.split("\n\n---\n\n")[1:]:
+                header, *items = re.split(r"\n\n(?=\*\*#\d+ · )", group)
+                self.assertRegex(header, r"^#### 账户 · (alice|bob)$")
+                self.assertTrue(items)
+                for entry in items:
+                    self.assertIn(header.split()[-1] + "持仓", entry)
+                    self.assertIn("填写 N（ATR）", entry)
+                    records.append(entry.splitlines()[0])
+        self.assertEqual(records, [s for s in msg.splitlines() if s.startswith("**#")])
+
+    def test_stop_account_and_its_stop_position_lead_first_page(self):
+        def signal(user, uid, tid, name, stop=False):
+            pos = dict(username=user, user_id=uid, id=tid, symbol=f"{tid:06d}.SZ",
+                       name=name, stop_loss=9.5, take_profit=11)
+            alert, = monitor.evaluate_alerts(pos, dict(price=9 if stop else 11, v60=.01, vol_ratio=2),
+                                             now_dt=self.now)
+            return dict(position=pos, alert=alert)
+
+        fired = [signal("Alice", 1, i, "止盈持仓") for i in range(1, 21)]
+        fired += [signal("Zed", 2, 21, "同账户止盈"), signal("Zed", 2, 22, "优先止损", stop=True)]
+        body = monitor._build_message(fired, self.now)
+        pages = list(monitor.notification_pages(monitor._alert_title(fired), body))
+        self.assertGreater(len(pages), 1)
+        first = _plain(pages[0][1])
+        self.assertIn("止损触发 1 笔", first)
+        self.assertIn("#01 · 优先止损（000022.SZ）", first)
+        self.assertIn("止损价 9.50", first)
+        self.assertIn("#02 · 同账户止盈（000021.SZ）", first)
+        self.assertLess(first.index("账户 · Zed"), first.index("优先止损"))
+        self.assertLess(body.index("同账户止盈"), body.index("账户 · Alice"))
+        self.assertEqual(body.count("账户 · Zed"), 1)
+        self.assertEqual(sum(page.count("止盈持仓") for _, page in pages), 20)
+        for _, page in pages[1:]:
+            self.assertIn("账户 · Alice", page)
+            self.assertNotIn("账户 · Zed", page)
 
     def test_exact_byte_boundary_and_long_unicode_entry(self):
         header = "## 持仓监控"
@@ -764,9 +751,66 @@ class TestMonitorPagination(unittest.TestCase):
             self.assert_pages(send.call_args_list, title)
             self.assertEqual("".join(c.args[1].split("\n\n", 1)[1] for c in send.call_args_list), entry)
 
+    def test_oversized_position_continues_with_header_and_complete_numbers(self):
+        pos = dict(username="测试", user_id=1, id=1, symbol="512010.SH", name="医药ETF")
+        lines = [f'参考价格 <font color="#2563eb">**1,234.{i:06d} 元**</font>' for i in range(1, 121)]
+        item = dict(position=pos, alert=dict(alert_type="risk_missing", card_lines=lines))
+        msg = monitor._build_message([item], self.now)
+        pages = list(monitor.notification_pages("持仓监控", msg))
+        self.assertGreater(len(pages), 1)
+        found = []
+        for _, body in pages:
+            self.assertLessEqual(len(body.encode()), 4096)
+            self.assertIn("#### 账户 · 测试", body)
+            self.assertIn("**#01 · 医药ETF（512010.SH）**", body)
+            self.assertEqual(body.count("<font "), body.count("</font>"))
+            found.extend(line[2:].rstrip() for line in body.splitlines() if "参考价格" in line)
+        self.assertEqual(found, lines)
+
 
 class TestBuildMessage(unittest.TestCase):
-    def test_group_by_username_sorted(self):
+    def test_group_by_account_and_trade_keep_conditions_and_one_quote(self):
+        now = datetime(2026, 12, 14, 10, 26)
+        pos = dict(id=1, user_id=1, username="甲", symbol="510300.SH", name="沪深300ETF",
+                   stop_loss=0.495, breakeven=0.502)
+        metrics = dict(price=0.493, prev_price=0.51, v60=-0.01, vol_ratio=2.4)
+        book = dict(ask_volumes=[100] * 5, bid_volumes=[50] * 5)
+        events = monitor.evaluate_alerts(pos, metrics, depth=book, now_dt=now)
+        self.assertEqual([e["alert_type"] for e in events], ["sl_breached", "be_broken"])
+        items = [dict(position=pos, alert=a) for a in reversed(events)]
+        # 同账户另一笔、同 ID 不同账户都要独立展示。
+        items.extend([dict(position={**pos, "id": 2}, alert=events[1]),
+                      dict(position={**pos, "user_id": 2, "username": "乙"}, alert=events[0])])
+        body = monitor._build_message(items, now)
+        self.assertEqual(body.count("#### 账户 · "), 2)
+        self.assertEqual(body.count("沪深300ETF（510300.SH）"), 3)
+        self.assertIn('color="#16a34a">**止损触发**', body)
+        self.assertNotRegex(body, "[🔴🟣🟢🟠🔵]")
+        plain = _plain(body)
+        self.assertIn("止损触发 2 笔 ｜ 其他提醒 2 条", plain)
+        group = plain.split("#### 账户 · 甲")[1]
+        first = group.split("沪深300ETF（510300.SH）")[1]
+        self.assertLess(first.index("止损触发"), first.index("跌破保本线"))
+        for field in ("现价 0.493", "止损价 0.495", "保本价 0.502", "量比 2.4",
+                      "近 1 分钟涨跌幅 -1.00%", "五档卖买量比 2.0"):
+            self.assertEqual(first.count(field), 1, first)
+        self.assertIn("\u2060\u3000止损触发", first)
+        self.assertEqual([item["alert"]["alert_type"] for item in items[:2]], ["be_broken", "sl_breached"])
+
+    def test_take_profit_breakeven_and_limit_up_separate_checks(self):
+        now = datetime(2026, 12, 14, 11, 15)
+        pos = dict(id=1, user_id=1, name="标的", symbol="600000.SH", take_profit=1200, breakeven=1199)
+        alerts = monitor.evaluate_alerts(pos, dict(price=1201, prev_price=1198),
+                                         limits={"limit_up": 1201},
+                                         depth=dict(ask_volumes=[0], bid_volumes=[100]), now_dt=now)
+        text = _plain(monitor._build_message([dict(position=pos, alert=a) for a in reversed(alerts)], now))
+        self.assertLess(text.index("止盈触发"), text.index("上穿保本线"))
+        self.assertLess(text.index("上穿保本线"), text.index("涨停封板"))
+        self.assertIn("卖一量为零", text)
+        self.assertEqual(text.count("现价 1,201.00"), 1)
+        self.assertIn("止盈价 1,200.00", text)
+
+    def test_accounts_sort_by_highest_priority_before_username(self):
         md = monitor._build_message(
             [
                 {
@@ -782,11 +826,21 @@ class TestBuildMessage(unittest.TestCase):
             ],
             datetime(2026, 8, 21, 10, 0),
         )
-        self.assertIn("## 持仓监控 · 条件触发 2026-08-21 10:00", md)
-        self.assertLess(md.index("alice"), md.index("bob"))
-        self.assertIn("**【止损触发】平安（000001.SZ）**", md)
-        self.assertIn("**【止盈触发】浦发（600000.SH）**", md)
+        self.assertIn("### 🚨 持仓监控 · 止损触发\n2026-08-21 10:00", md)
+        self.assertLess(md.index("bob"), md.index("alice"))
+        self.assertIn("**#01 · 平安（000001.SZ）**", md)
+        self.assertIn("**#02 · 浦发（600000.SH）**", md)
         self.assertNotRegex(md, r"sl_breached|tp_reached|[🔴🟣🟢🟠🔵]")
+
+    def test_exit_beats_clear_and_equal_priorities_keep_username_order(self):
+        def item(user, kind):
+            return dict(username=user, position=dict(symbol="600600.SH"),
+                        alert=dict(alert_type=kind, detail="核对"))
+
+        fired = [item("alice", "ch_close_clear"), item("zoe", "ch_close_final"),
+                 item("bob", "ch_close_final")]
+        md = monitor._build_message(fired, datetime(2026, 12, 14, 15, 25))
+        self.assertEqual(re.findall(r"#### 账户 · (\w+)", md), ["bob", "zoe", "alice"])
 
     def test_warning_trigger_and_recovery_remain_distinct(self):
         now = datetime(2026, 8, 21, 9, 32)
@@ -799,14 +853,15 @@ class TestBuildMessage(unittest.TestCase):
         self.assertNotIn("**", alert["detail"])
         md = monitor._build_message([item], now)
         self.assertIn("持仓监控 · 盘中预警", md)
-        self.assertIn("现价 **0.497** ｜ 止损价 **0.495**", md)
+        self.assertIn("现价 0.497", _plain(md))
+        self.assertIn("止损价 0.495", _plain(md))
         self.assertIn("距止损 **0.002 元**", md)
-        self.assertIn("近 1 分钟涨跌幅 -2.50%", md)
+        self.assertIn("近 1 分钟涨跌幅 -2.50%", _plain(md))
         self.assertNotIn("止损触发", md)
         stop, = monitor.evaluate_alerts(pos, {**metrics, "price": .495}, now_dt=now)
         both = [item, {**item, "alert": stop}]
-        self.assertEqual(monitor._alert_title(both), "持仓监控")
-        self.assertIn("【止损触发】", monitor._build_message(both, now))
+        self.assertEqual(monitor._alert_title(both), "持仓监控 · 止损触发")
+        self.assertIn("**止损触发**", monitor._build_message(both, now))
         cleared = [{"alert": {"alert_type": "ch_close_clear"}}]
         self.assertEqual(monitor._alert_title(cleared, "吊灯收盘核对"), "吊灯收盘核对 · 预警解除")
 
@@ -885,12 +940,11 @@ class PollPipelineTestCase(unittest.TestCase):
 class TestPollPipeline(PollPipelineTestCase):
     def test_empty_watchlist_skips_feed_and_dingtalk(self):
         feed = FakeFeed()
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             fired = monitor._poll_once(feed, now_dt=self.now)
         self.assertEqual(fired, [])
         self.assertEqual(feed.quotes_calls, [])
         send.assert_not_called()
-        got.assert_not_called()
 
     def test_only_authorized_open_with_risk_prices(self):
         admin = trades.create_user("admin", "secret123", is_admin=True)
@@ -916,20 +970,19 @@ class TestPollPipeline(PollPipelineTestCase):
         uid = trades.create_user("admin", "secret123", is_admin=True)
         t = self._open(uid, "600000.SH", "浦发", take_profit=12.0, breakeven=10.5, stop_loss=9.5)
         feed = FakeFeed(quotes={"600000.SH": self._quote(9.0, self.now_ts)})
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             fired = monitor._poll_once(feed, now_dt=self.now)
         types = [x["alert"]["alert_type"] for x in fired]
         self.assertIn("sl_breached", types)
         send.assert_called_once()
-        got.assert_called_once()
         title, text = send.call_args[0]
-        self.assertEqual(title, "持仓监控 · 条件触发")
+        self.assertEqual(title, f"持仓监控 · 止损触发 {self.now:%Y-%m-%d %H:%M}")
         self.assertIn("admin", text)
         self.assertIn("600000.SH", text)
-        self.assertIn("**【止损触发】浦发（600000.SH）**", text)
-        self.assertIn("现价 **9.00** ｜ 止损价 **9.50**", text)
+        self.assertIn("**#01 · 浦发（600000.SH）**", text)
+        self.assertIn("现价 9.00", _plain(text))
+        self.assertIn("止损价 9.50", _plain(text))
         self.assertNotRegex(text, "sl_breached|已成交|已卖出")
-        self.assertEqual(got.call_args[0], (title, text))
         last = trades.last_monitor_alert(uid, "600000.SH", "sl_breached")
         self.assertIsNotNone(last)
         self.assertEqual(last["trade_date"], "2026-08-21")
@@ -953,12 +1006,11 @@ class TestPollPipeline(PollPipelineTestCase):
         pos = trades.list_monitored_positions()
         self.assertEqual([p["id"] for p in pos], [t["id"]])
         feed = FakeFeed(quotes={"000001.SZ": self._quote(9.0, self.now_ts)})
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             fired = monitor._poll_once(feed, now_dt=self.now)
         types = [x["alert"]["alert_type"] for x in fired]
         self.assertIn("sl_breached", types)
         send.assert_called_once()
-        got.assert_called_once()
         self.assertIn("000001.SZ", send.call_args[0][1])
         rows = trades.list_monitor_alerts(uid)
         self.assertEqual(len(rows), 1)
@@ -974,26 +1026,24 @@ class TestPollPipeline(PollPipelineTestCase):
             ],
         })
         feed = FakeFeed(quotes={"000001.SZ": self._quote(9.0, self.now_ts)})
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             fired = monitor._poll_once(feed, now_dt=self.now)
         self.assertEqual(fired, [])
         self.assertEqual(feed.quotes_calls, [])
         send.assert_not_called()
-        got.assert_not_called()
 
     def test_second_poll_same_day_throttled(self):
         trades.create_user("admin", "secret123", is_admin=True)
         uid = 1
         self._open(uid, "600000.SH", "浦发", take_profit=12.0, breakeven=10.5, stop_loss=9.5)
         feed = FakeFeed(quotes={"600000.SH": self._quote(9.0, self.now_ts)})
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             first = monitor._poll_once(feed, now_dt=self.now)
             feed.quotes_map["600000.SH"] = self._quote(8.8, self.now_ts + 300)
             second = monitor._poll_once(feed, now_dt=self.now + timedelta(minutes=5))
         self.assertTrue(first)
         self.assertEqual(second, [])
         self.assertEqual(send.call_count, 1)
-        self.assertEqual(got.call_count, 1)
 
     def test_two_users_merged_one_push(self):
         a = trades.create_user("alice", "secret123", is_admin=True)
@@ -1005,13 +1055,12 @@ class TestPollPipeline(PollPipelineTestCase):
             "600000.SH": self._quote(9.0, self.now_ts),
             "000001.SZ": self._quote(12.0, self.now_ts),
         })
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             fired = monitor._poll_once(feed, now_dt=self.now)
         kinds = {(x["username"], x["alert"]["alert_type"]) for x in fired}
         self.assertIn(("alice", "sl_breached"), kinds)
         self.assertIn(("bob", "tp_reached"), kinds)
         send.assert_called_once()
-        got.assert_called_once()
         text = send.call_args[0][1]
         self.assertIn("alice", text)
         self.assertIn("bob", text)
@@ -1019,26 +1068,23 @@ class TestPollPipeline(PollPipelineTestCase):
     def test_new_trade_picked_up_next_poll(self):
         uid = trades.create_user("admin", "secret123", is_admin=True)
         feed = FakeFeed()
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             self.assertEqual(monitor._poll_once(feed, now_dt=self.now), [])
             send.assert_not_called()
-            got.assert_not_called()
             self._open(uid, "600000.SH", "浦发", take_profit=12.0, breakeven=10.5, stop_loss=9.5)
             feed.quotes_map["600000.SH"] = self._quote(9.0, self.now_ts)
             fired = monitor._poll_once(feed, now_dt=self.now)
         self.assertIn("sl_breached", [x["alert"]["alert_type"] for x in fired])
         send.assert_called_once()
-        got.assert_called_once()
 
     def test_quotes_rate_limited_no_crash_no_push(self):
         trades.create_user("admin", "secret123", is_admin=True)
         self._open(1, "600000.SH", "浦发", take_profit=12.0, breakeven=10.5, stop_loss=9.5)
         feed = FakeFeed(quotes_exc=feed_mod.RateLimited("429", retry_after_ms=1500))
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             fired = monitor._poll_once(feed, now_dt=self.now)
         self.assertEqual(fired, [])
         send.assert_not_called()
-        got.assert_not_called()
         self.assertIn("429", monitor.get_status().get("last_error") or "")
 
     def test_seed_then_quote_and_near_limit_fetches_depth(self):
@@ -1066,7 +1112,7 @@ class TestPollPipeline(PollPipelineTestCase):
         self.assertNotIn("limit_up_sealed", stale_types)
         book["timestamp"] = self.now_ts * 1000
         feed.depth_calls.clear()
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             fired = monitor._poll_once(feed, now_dt=self.now)
         self.assertEqual(feed.seed_calls, [["603118.SH"]])
         self.assertTrue(feed.depth_calls, "逼近涨停应拉五档")
@@ -1074,44 +1120,41 @@ class TestPollPipeline(PollPipelineTestCase):
         self.assertIn("tp_reached", types)
         self.assertIn("limit_up_sealed", types)
         send.assert_called_once()
-        got.assert_called_once()
 
     def test_dingtalk_false_still_persists_alert(self):
         trades.create_user("admin", "secret123", is_admin=True)
         self._open(1, "600000.SH", "浦发", take_profit=12.0, breakeven=10.5, stop_loss=9.5)
         feed = FakeFeed(quotes={"600000.SH": self._quote(9.0, self.now_ts)})
-        with _notify_mocks(dingtalk_return=False) as (send, got):
+        with _notify_mocks(dingtalk_return=False) as send:
             fired = monitor._poll_once(feed, now_dt=self.now)
         self.assertTrue(fired)
         send.assert_called_once()
-        got.assert_called_once()
         self.assertIsNotNone(trades.last_monitor_alert(1, "600000.SH", "sl_breached"))
 
     def test_hold_expire_am_notifies_without_quotes(self):
         admin = trades.create_user("admin", "secret123", is_admin=True)
         # A 模型 3 日: 8-19 / 8-20 / 8-21 → 到期日即 self.now
         self._open(admin, "000001.SZ", "平安", model_id=1, entry_date="2026-08-19")
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             fired = monitor._check_hold_expire(now_dt=self.now)
         self.assertEqual([x["alert"]["alert_type"] for x in fired], ["hold_exit_am"])
         send.assert_called_once()
-        got.assert_called_once()
         title, text = send.call_args[0]
-        self.assertEqual(title, "持仓到期提醒")
+        self.assertTrue(title.startswith("持仓到期提醒 2026-08-21"))
         self.assertIn("000001.SZ", text)
-        self.assertIn("【今日到期】", text)
-        self.assertIn("持仓周期 **3 个交易日** ｜ 起算 2026-08-19", text)
+        self.assertIn("**今日到期**", text)
+        self.assertIn("推荐持仓 3 个交易日", _plain(text))
+        self.assertIn("起算日期 2026-08-19", _plain(text))
+        self.assertIn("到期日期 2026-08-21", _plain(text))
         self.assertIn("核对平仓安排", text)
-        with _notify_mocks() as (send2, got2):
+        with _notify_mocks() as send2:
             again = monitor._check_hold_expire(now_dt=self.now + timedelta(minutes=10))
         self.assertEqual(again, [])
         send2.assert_not_called()
-        got2.assert_not_called()
-        with _notify_mocks() as (send3, got3):
+        with _notify_mocks() as send3:
             pm = monitor._check_hold_expire(now_dt=datetime(2026, 8, 21, 14, 0))
         self.assertEqual([x["alert"]["alert_type"] for x in pm], ["hold_exit_pm"])
         send3.assert_called_once()
-        got3.assert_called_once()
 
     def test_hold_expire_batch_uses_latest_buy(self):
         """批次按最晚买入日起算: A 模型 3 日, 08-19→08-21 上午应提醒。"""
@@ -1142,14 +1185,13 @@ class TestPollPipeline(PollPipelineTestCase):
                 {"side": "buy", "price": 10.0, "quantity": 500, "date": "2026-08-03"},
             ])),
         })
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             fired = monitor._check_hold_expire(now_dt=self.now)
         self.assertEqual(len(fired), 1)
         self.assertEqual(fired[0]["position"]["symbol"], "000002.SZ")
         self.assertEqual(fired[0]["alert"]["alert_type"], "hold_exit_am")
         self.assertIn("起算 2026-08-19", fired[0]["alert"]["detail"])
         send.assert_called_once()
-        got.assert_called_once()
 
 
 class TestRiskMissing(PollPipelineTestCase):
@@ -1178,16 +1220,16 @@ class TestRiskMissing(PollPipelineTestCase):
     def test_fires_once_per_day_then_again_next_day(self):
         admin = trades.create_user("admin", "secret123", is_admin=True)
         self._open(admin, "300750.SZ", "宁德")
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             first = monitor.check_risk_missing(now_dt=self.now)
             second = monitor.check_risk_missing(now_dt=self.now)
         self.assertEqual(len(first), 1)
         self.assertEqual(second, [], "同一天不重复提醒")
         send.assert_called_once()
-        got.assert_called_once()
         self.assertIn("持仓未设风控价", send.call_args.args[0])
         self.assertIn("300750.SZ", send.call_args.args[1])
-        self.assertIn("**【待补风控价】宁德（300750.SZ）**", send.call_args.args[1])
+        self.assertIn("**待补风控价**", send.call_args.args[1])
+        self.assertIn("**#01 · 宁德（300750.SZ）**", send.call_args.args[1])
         self.assertIn("「交易记录」", send.call_args.args[1])
         alerts = trades.list_monitor_alerts(admin)
         self.assertEqual(alerts[0]["alert_type"], "risk_missing")
@@ -1195,7 +1237,7 @@ class TestRiskMissing(PollPipelineTestCase):
         self.assertIn("未设置止盈/保本/止损", alerts[0]["detail"])
         # 次日再来一条
         tmrw = datetime(2026, 8, 24, 9, 40)
-        with _notify_mocks() as (send2, _g2):
+        with _notify_mocks() as send2:
             again = monitor.check_risk_missing(now_dt=tmrw)
         self.assertEqual(len(again), 1)
         send2.assert_called_once()
@@ -1212,15 +1254,14 @@ class TestRiskMissing(PollPipelineTestCase):
     def test_nothing_to_remind_no_push(self):
         admin = trades.create_user("admin", "secret123", is_admin=True)
         self._open(admin, "600000.SH", "浦发", take_profit=12.0, breakeven=10.5, stop_loss=9.5)
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             self.assertEqual(monitor.check_risk_missing(now_dt=self.now), [])
         send.assert_not_called()
-        got.assert_not_called()
 
     def test_notify_off_still_persists(self):
         admin = trades.create_user("admin", "secret123", is_admin=True)
         self._open(admin, "300750.SZ", "宁德")
-        with _notify_mocks() as (send, _g):
+        with _notify_mocks() as send:
             fired = monitor.check_risk_missing(now_dt=self.now, notify=False)
         self.assertEqual(len(fired), 1)
         send.assert_not_called()
@@ -1590,11 +1631,10 @@ class TestPollTimestampFallback(PollPipelineTestCase):
                    take_profit=12.0, breakeven=10.5, stop_loss=9.5)
         q = {"last_price": 10.0, "volume": 200, "open": 10.0}  # 无 timestamp
         feed = FakeFeed(quotes={"600000.SH": q})
-        with _notify_mocks() as (send, got):
+        with _notify_mocks() as send:
             fired = monitor._poll_once(feed, now_dt=self.now)
         self.assertEqual(fired, [])
         send.assert_not_called()
-        got.assert_not_called()
         self.assertFalse(monitor.get_buffer("600000.SH"))
 
 
