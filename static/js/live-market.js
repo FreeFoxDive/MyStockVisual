@@ -246,7 +246,7 @@
           this._noteAlive(false);
           this.tick();
         };
-        this.connectedAt = Date.now();
+        this.quoteWatchAt = Date.now();
     }
     async poll(kind, symbols, force = false, cacheOnly = false) {
       if (!symbols.length || (kind === 'depth' && !this.depth)) return;
@@ -307,7 +307,10 @@
       // 流门槛比数据门槛宽 (服务端允许 09:00 起建流, 但 09:15 起才有数据),
       // 所以只判流: 不允许流就停机; 允许流但不允许数据就只维持连接不轮询。
       if (!streamOk) { if (this.es) this.suspend(); return; }
-      if (this.es && Date.now() - this.connectedAt > (this.options.staleMs || 15000)
+      // 盘前和午休只保活，不能用报价判定断流。开盘后从头等待首条报价。
+      if (active && !this._lastActive && this.es) this.quoteWatchAt = Date.now();
+      this._lastActive = active;
+      if (active && this.es && Date.now() - this.quoteWatchAt > (this.options.staleMs || 15000)
           && !this.symbols.slice(0, 50).some(s => this.healthy('quote', s))) {
         this.es.close(); this.es = null; this.health.clear(); this.retryAt = 0;
         // 半死流也算一次建连失败: 上游快照持续失败时服务端只发 : tick 注释帧,

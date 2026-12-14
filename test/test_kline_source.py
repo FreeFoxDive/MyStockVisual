@@ -610,6 +610,25 @@ class TestMinuteStalenessGuard(KlineSourceTestBase):
         self.assertTrue(result.index.is_unique)
         self.assertEqual(result["volume"].iloc[-1], 123.0)
 
+    def test_lunch_clips_each_source_before_checking_freshness(self):
+        # 主源裁掉提前柱后空白或过旧，备用源带 UTC 索引和非交易时段柱。
+        def bars(*times):
+            index = pd.DatetimeIndex(times, tz="Asia/Shanghai").tz_convert("UTC")
+            return _norm_df(len(index)).set_axis(index)
+
+        fallback = bars("2026-12-14 11:00", "2026-12-14 11:30", "2026-12-14 12:00")
+        with (
+            mock.patch.object(market.market_hours, "now", return_value=pd.Timestamp("2026-12-14 11:30")),
+            mock.patch.object(market, "_fetch_minute_kline") as primary,
+            mock.patch.object(kline_source.AkshareSource, "fetch", return_value=fallback),
+        ):
+            for history in ((), ("2026-12-10 15:00",)):
+                with self.subTest(history=history):
+                    primary.return_value = bars(*history, "2026-12-14 13:30")
+                    df, source = kline_source.fetch_kline_df("minute", "601288.SH", "30m", 560)
+                    self.assertEqual(source, "akshare")
+                    pd.testing.assert_frame_equal(df, fallback.iloc[:2])
+
     def test_out_of_session_minute_bar_uses_fallback_source(self):
         with (
             _no_kline_env(),

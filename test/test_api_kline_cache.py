@@ -348,6 +348,46 @@ class KlineCacheTest(unittest.TestCase):
                         self.assertEqual(dates, expected.index.strftime("%Y-%m-%d %H:%M").tolist())
             self.assertEqual(fetch.call_count, 2 * len(market.MINUTE_COUNTS))
 
+    def test_lunch_minute_history_stops_at_morning_close_until_reopen(self):
+        import market
+
+        url = ("/api/kline?symbol=601288.SH&period=5m&count=480&format=rows"
+               "&limit=300&warmup=249&history=1")
+        # 批量源在午休时已附上下午第一根未完成柱。
+        first_pm = pd.Timestamp("2026-12-14 13:05")
+        stamps = [
+            stamp
+            for day in pd.bdate_range("2026-11-30", "2026-12-14")
+            for start, end in market.market_hours.trading_sessions(day)
+            for stamp in pd.date_range(start, end, freq="5min", inclusive="right")
+            if stamp <= first_pm
+        ][-480:]
+        frame = _kline_df(len(stamps)).set_axis(pd.DatetimeIndex(stamps))
+        with (
+            tempfile.TemporaryDirectory() as path,
+            mock.patch.object(market, "CACHE_DIR", Path(path)),
+            mock.patch.dict(os.environ, KLINE_SOURCE_MINUTE="alphafeed"),
+            mock.patch.object(market, "_lookup_name", return_value="农业银行"),
+            mock.patch.object(self.api, "_attach_quote"),
+            mock.patch.object(market, "_fetch_minute_kline", return_value=frame) as fetch,
+            mock.patch("market_hours.now", return_value=pd.Timestamp("2026-12-14 12:59:59")) as clock,
+        ):
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 200, response.get_json())
+            body = response.get_json()
+            morning = frame.iloc[:-1]
+            self.assertEqual([row[0] for row in body["rows"]],
+                             morning.tail(300).index.strftime("%Y-%m-%d %H:%M").tolist())
+            self.assertEqual(len(body["warmup_closes"]), len(morning) - 300)
+            self.assertTrue(self.client.get(url).get_json()["meta"]["cached"])
+            self.api.kline_cache_minute.clear()
+            self.assertEqual(self.client.get(url).get_json()["rows"][-1][0], "2026-12-14 11:30")
+            fetch.assert_called_once()
+
+            clock.return_value = pd.Timestamp("2026-12-14 13:00")
+            self.assertEqual(self.client.get(url).get_json()["rows"][-1][0], "2026-12-14 13:05")
+            self.assertEqual(fetch.call_count, 2)
+
     def test_incomplete_minute_tail_is_retried_after_one_minute(self):
         import market
 

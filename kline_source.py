@@ -105,6 +105,19 @@ def _fetch_bounded(src, symbol, period, count, adj, name):
     return box.get("df")
 
 
+def clip_cn_lunch(df, now):
+    """A 股午休时，分时和跨天分钟 K 都只展示截至上午收盘的柱。"""
+    sessions = market_hours.trading_sessions(now)
+    if not sessions:
+        return df
+    morning_close, afternoon_open = sessions[0][1], sessions[1][0]
+    if morning_close <= now < afternoon_open:
+        if df.index.tz is not None:
+            morning_close = morning_close.replace(tzinfo=exchange_zone("cn"))
+        return df.loc[df.index <= morning_close]
+    return df
+
+
 def _try_source(name, symbol, period, count, adj, category, idx, chain):
     """单源尝试: 有界取数 + 新鲜度守卫。失败只影响本次请求。"""
     src = SOURCES[name]
@@ -125,19 +138,24 @@ def _try_source(name, symbol, period, count, adj, category, idx, chain):
         log.warning("数据源 %s 获取 %s %s 异常: %s", name, symbol, period, e)
         why = f"异常 {type(e).__name__}"
         df = None
-    if df is not None and category == "minute":
-        now = market_hours.now()
-        if market_hours.is_auction(now):
+    # 裁剪与新鲜度校验共用响应时刻，避免跨过开盘或复市边界。
+    asof = None
+    if df is not None and category == "minute" and not df.empty:
+        asof = market_hours.now()
+        if market_hours.is_auction(asof):
             # 集合竞价时上游可能已经附上今日首柱（如 5m 标 09:35）。
             # 先取开盘前可展示的历史，再按原规则检查最后一根历史柱。
             index = df.index
             if index.tz is not None:
                 index = index.tz_convert("Asia/Shanghai")
-            df = df.loc[index.date < now.date()]
+            df = df.loc[index.date < asof.date()]
+        else:
+            # 上游可能提前附上下午首柱，不能因此拒绝整段已成交的历史。
+            df = clip_cn_lunch(df, asof)
+    elif df is not None and category == "intraday":
+        asof = df.attrs.pop("_intraday_asof", None)
     if df is not None and df.empty:
         df = None
-    # 取数线程完成后可能刚好复市。按裁剪时的行情时刻复核，避免误拒上午末柱。
-    asof = df.attrs.pop("_intraday_asof", None) if df is not None and category == "intraday" else None
     if df is not None and period.endswith("m") and not _minute_fresh(
             df, symbol=symbol, period=period, intraday=category == "intraday", now=asof):
         log.warning("数据源 %s 分钟K数据过旧 (末根 %s), 视为失败",

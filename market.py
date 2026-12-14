@@ -1155,14 +1155,7 @@ def _prepare_intraday_frame(df, market, now):
     """按响应时刻裁掉午休期间提前出现的下午柱，保留同一时刻供外层校验。"""
     if market != "cn" or df is None or df.empty:
         return df
-    sessions = market_hours.trading_sessions(now)
-    if not sessions:
-        return df
-    morning_close, afternoon_open = sessions[0][1], sessions[1][0]
-    if morning_close <= now < afternoon_open:
-        if df.index.tz is not None:
-            morning_close = pd.Timestamp(morning_close, tz="Asia/Shanghai")
-        df = df.loc[df.index <= morning_close]
+    df = kline_source.clip_cn_lunch(df, now)
     df.attrs["_intraday_asof"] = now
     return df
 

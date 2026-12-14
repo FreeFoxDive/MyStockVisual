@@ -266,6 +266,46 @@ const finish = async (r, data) => {
     pb.dispose();
   }
 
+  // 午休期间只发保活，相位帧可早于复市后的首条报价到达。
+  {
+    requests.length = 0;
+    let active = true;
+    const lunch = new LiveMarket({
+      active: () => active, streamActive: () => true, streamStatus: true,
+      onMarket: frame => { active = frame.quote_live; },
+    });
+    lunch.setSymbols(['A'], true);
+    await finish(probes().at(-1), { sse_allowed: true });
+    for (const r of requests.slice(1)) await finish(r, {});
+    const morning = lunch.es;
+    morning.emit({ A: q(10, 100) });
+    morning.emit({ session_phase: 'break', quote_live: false }, 'market');
+    const before = requests.length;
+    now += 16000; lunch.tick();
+    assert.equal(lunch.es, morning, '午休无新报价时保留原连接');
+    assert.equal(requests.length, before, '午休不重复预检或轮询');
+
+    morning.onerror();
+    now += 4999; lunch.tick();
+    assert.equal(requests.length, before, '真实断线仍需退避');
+    now += 1; lunch.tick();
+    assert.equal(requests.length, before + 1);
+    assert.equal(requests.at(-1).url, '/api/stream/status');
+    await finish(requests.at(-1), { sse_allowed: true });
+    const reopened = lunch.es;
+    reopened.emit({ session_phase: 'break', quote_live: false }, 'market');
+    now += 60 * 60 * 1000; lunch.tick();
+    assert.equal(lunch.es, reopened, '只有相位帧也能保持午休连接');
+    reopened.emit({ session_phase: 'trading', quote_live: true }, 'market');
+    lunch.tick();
+    assert.ok(requests.slice(before + 1).some(r => r.url.includes('/api/quotes')), '复市恢复 HTTP 回退');
+    now += 14999; lunch.tick();
+    assert.equal(lunch.es, reopened, '复市从头等首条报价');
+    now += 2; lunch.tick();
+    assert.equal(lunch.es, null, '复市后仍无报价则恢复陈旧检测');
+    lunch.dispose();
+  }
+
   // ── 半死流不能每 15s 重连一次 ──
   // 上游快照持续失败时服务端只发 ": tick" 注释帧, 客户端等不到有效帧 → 15s 判定
   // 陈旧并重连。这里钉住"每次重连都要退避", 否则加上退避也只是把探测换个地方打。
