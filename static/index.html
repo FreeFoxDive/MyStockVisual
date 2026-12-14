@@ -525,6 +525,7 @@ body {
 }
 /* 只有长成交清单接收滚动手势；指标、画线和短提示继续透传给图表。 */
 .trade-axis-tooltip { pointer-events: none !important; }
+.trade-tip-field { display: inline-block; white-space: nowrap; word-break: normal; }
 .trade-tip-scroll {
   pointer-events: auto;
   max-height: min(36vh, 18em);
@@ -1267,7 +1268,7 @@ body {
   <span class="ind-tip">提示框:</span>
   <label class="ind-tip" title="在提示框中显示 RSI 数值"><input type="checkbox" id="tip-rsi" checked onchange="onConfigChange()">RSI</label>
   <label class="ind-tip" title="在提示框中显示 KDJ 数值"><input type="checkbox" id="tip-kdj" checked onchange="onConfigChange()">KDJ</label>
-  <label class="ind-tip" title="在提示框中显示 ATR 数值"><input type="checkbox" id="tip-atr" checked onchange="onConfigChange()">ATR</label>
+  <label class="ind-tip" title="在主图提示框中显示 ATR(14) 和 ATR(20)"><input type="checkbox" id="tip-atr" checked onchange="onConfigChange()">ATR</label>
   <button type="button" id="btn-ind-sheet-done" onclick="closeIndSheet()">完成</button>
   </div>
 </div>
@@ -2408,11 +2409,15 @@ function riskOn() {
 }
 
 /** 当前 symbol 的持仓 (排除已平仓与逆回购 —— 逆回购 DB status 恒为 open),
- *  按买入日倒序, 同日按 id 倒序 (最新一笔在前)。 */
+ *  按买入日倒序，吊灯批次取当前连续持仓的起点，同日按 id 倒序。 */
 function openPositions(trades) {
+  const entryDate = t => {
+    const batch = t.type === 'batch' && !t.weekly_strategy && t.exit_mode === 'chandelier' && Number(t.atr_n) > 0;
+    return String((batch && t.ch_entry_date) || t.entry_date || '');
+  };
   return (trades || [])
     .filter(t => t && t.status !== 'closed' && t.type !== 'reverse_repo')
-    .sort((a, b) => String(b.entry_date || '').localeCompare(String(a.entry_date || ''))
+    .sort((a, b) => entryDate(b).localeCompare(entryDate(a))
       || (Number(b.id) || 0) - (Number(a.id) || 0));
 }
 
@@ -2434,13 +2439,26 @@ function pickOpenRiskPrices(trades) {
       || (r.exit_mode === 'chandelier' && Number(r.atr_n) > 0)));
   if (!t) { STATE.riskItems = null; return null; }
   if (t.exit_mode === 'chandelier' && Number(t.atr_n) > 0) {
-    const snapshot = t.ch_asof && t.ch_asof <= localDay();
+    const today = localDay();
+    const batch = t.type === 'batch';
+    // 清仓重开从本轮首买日重新算。补算出当日快照也不提前启用止损检查。
+    const opening = ((batch && t.ch_entry_date) || t.entry_date) === today;
+    const snapshot = t.ch_asof && (batch || opening ? t.ch_asof === today : t.ch_asof <= today);
+    // 除权日核验前，快照和账面止损可能都在旧口径。旧接口未返回核验字段时兼容原展示。
+    const pending = t.ch_asof && t.ch_basis_verified !== undefined && !t.ch_basis_verified;
+    // 有底仓时加仓后的试算均价下一交易日才生效。无当日快照，不能回退到试算线。
+    if (!opening && (pending || (batch && !(snapshot && Number(t.ch_stop) > 0)))) {
+      STATE.riskItems = null;
+      return null;
+    }
     const stop = snapshot && t.ch_stop != null ? Number(t.ch_stop) : Number(t.stop_loss);
-    const items = [{ key: 'stop_loss', label: (snapshot && t.ch_armed) ? '保本止损' : '盘中止损', colorKey: 'riskSl' }];
+    const label = opening ? '试算价（建仓当日不检查止损）'
+      : (snapshot && t.ch_armed) ? '保本止损' : '盘中止损';
+    const items = [{ key: 'stop_loss', label, colorKey: 'riskSl' }];
     const out = {};
     if (Number.isFinite(stop) && stop > 0) out.stop_loss = stop;
     const close = snapshot ? Number(t.ch_close) : NaN;
-    const binding = snapshot && (t.ch_reason === '吊灯回撤' || t.ch_reason === '20日新低')
+    const binding = !opening && snapshot && (t.ch_reason === '吊灯回撤' || t.ch_reason === '20日新低')
       && Number.isFinite(close) && close > stop;
     if (binding) {
       out.close_line = close;
@@ -2463,8 +2481,10 @@ function pickOpenRiskPrices(trades) {
 function holdingTip(pos) {
   if (!pos) return '';
   const parts = ['持仓中'];
-  const avg = Number(pos.cost_price != null ? pos.cost_price : pos.entry_price);
-  if (Number.isFinite(avg) && avg > 0) parts.push('买入均价 ' + fmtPrice3(avg));
+  const chandelier = !pos.weekly_strategy && pos.exit_mode === 'chandelier' && Number(pos.atr_n) > 0;
+  const batch = chandelier && pos.type === 'batch';
+  const avg = Number(batch ? pos.entry_price : pos.cost_price ?? pos.entry_price);
+  if (Number.isFinite(avg) && avg > 0) parts.push((batch ? '持仓成交均价 ' : '买入均价 ') + fmtPrice3(avg));
   const qty = Number(pos.quantity);
   if (Number.isFinite(qty) && qty > 0) parts.push(qty + ' 股');
   // hold_days 是模型建议的持仓交易日数 (不是已持有天数); 未关联模型时后端返回 null,
@@ -2475,15 +2495,34 @@ function holdingTip(pos) {
   }
   if (pos.weekly_strategy) {
     parts.push('周频策略 · 收盘后检查');
-  } else if (pos.exit_mode === 'chandelier' && Number(pos.atr_n) > 0) {
+  } else if (chandelier) {
+    const today = localDay();
+    if (((batch && pos.ch_entry_date) || pos.entry_date) === today) {
+      const stop = STATE.risk?.stop_loss;
+      parts.push(stop > 0 ? '试算初始止损 ' + fmtPrice3(stop) : '初始止损待试算');
+      parts.push('建仓当日不检查止损，下一交易日起监控');
+      return parts.join(' · ');
+    }
+    if (pos.ch_asof && pos.ch_basis_verified !== undefined && !pos.ch_basis_verified) {
+      parts.push('价格口径待核验');
+      return parts.join(' · ');
+    }
+    const basis = Number(pos.ch_basis_entry);
+    const current = pos.ch_asof === today && pos.ch_stop > 0;
+    if (batch && current && Number.isFinite(basis) && basis > 0 && basis !== avg) {
+      parts.push('当日监控基准 ' + fmtPrice3(basis));
+    }
     const items = STATE.riskItems || [];
     const risk = STATE.risk || {};
     items.forEach(it => {
       const v = risk[it.key];
       if (v != null) parts.push(it.label + ' ' + fmtPrice3(v));
     });
-    if (pos.ch_asof === localDay() && pos.ch_held != null) parts.push('持有 ' + pos.ch_held + ' 日');
-    if (pos.ch_asof && pos.ch_asof < localDay()) parts.push('沿用 ' + pos.ch_asof);
+    if (pos.ch_asof === today && pos.ch_held != null) parts.push('持有 ' + pos.ch_held + ' 日');
+    if (batch && !current) {
+      parts.push('等待当日监控价');
+    }
+    if (!batch && pos.ch_asof && pos.ch_asof < today) parts.push('沿用 ' + pos.ch_asof);
   } else RISK_ITEMS.forEach(it => {
     const v = Number(pos[it.key]);
     if (pos[it.key] != null && Number.isFinite(v) && v > 0) parts.push(it.label + ' ' + fmtPrice3(v));
@@ -6113,6 +6152,59 @@ async function fetchIntraday(opts) {
   }
 }
 
+// K 线和分时共用悬停柱的读数。字段内不换行，窄屏可在分隔符处折行。
+function barTooltip(bar) {
+  const colors = C();
+  const line = (...fields) => '<div>' + fields.join(' ｜ ') + '</div>';
+  const group = s => s.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  const num = (v, digits, unit = '') => Number.isFinite(v) ? group(v.toFixed(digits)) + unit : '—';
+  const price = v => num(v, 3).replace(/0$/, '');  // 价格保留两至三位，ETF 千分位不丢
+  const volume = v => Number.isFinite(v) ? group(fmtVolume(v)) : '—';
+  const amount = num(bar.amount == null ? null : bar.amount / 1e8, 2, '亿');
+  const field = (name, text, color, sep = '＝') =>
+    `<span class="trade-tip-field">${name}${sep}<b${color ? ` style="color:${color}"` : ''}>${text}</b></span>`;
+  const colored = (name, color) => `<span style="color:${color}">${name}</span>`;
+  const ma = (n, v, color) => field(`MA(${n})`, price(v), color);
+  function ohlc(prev, change = '') {
+    const value = (label, v) => field(label, price(v),
+      v == null ? null : v > prev ? colors.up : v < prev ? colors.down : colors.tipText, ' ');
+    return line(value('开', bar.open), value('高', bar.high))
+      + line(value('低', bar.low), value('收', bar.close) + change);
+  }
+  function volumePanel() {
+    const avg = n => field(`VOL MA(${n})`, volume(bar['vol_ma' + n]), colors['ma' + n]);
+    return line(field('成交量', volume(bar.volume), null, ' '), field('成交额', amount, null, ' '))
+      + line(avg(5), avg(10), avg(20));
+  }
+  function macd(main = false, hist = true) {
+    const fields = [field(main ? 'MACD DIF' : 'DIF', num(bar.macd_dif, 3), colors.macdDif),
+      field('DEA', num(bar.macd_dea, 3), colors.macdDea)];
+    if (hist) fields.push(field('柱', num(bar.macd_hist, 3), bar.macd_hist < 0 ? colors.down : colors.up));
+    return line(...fields);
+  }
+  function oscillator(rsi) {
+    const keys = rsi ? ['rsi6', 'rsi12', 'rsi24'] : ['kdj_k', 'kdj_d', 'kdj_j'];
+    return line(...keys.map((key, i) => {
+      const label = rsi ? 'RSI' + (i + 1) : 'KDJ'[i];
+      const color = colors[rsi ? key : 'kdj' + label];
+      const v = bar[key];
+      const ink = v > (rsi ? 70 : 80) ? colors.overbought : v < (rsi ? 30 : 20) ? colors.oversold : color;
+      return field(colored(label, color), num(v, rsi ? 1 : 2), Number.isFinite(v) ? ink : null);
+    }));
+  }
+  function atr(main = false) {
+    const reading = n => field(colored(`ATR(${n})`, colors.atr), num(bar['atr' + n], 3));
+    return main ? line(reading(14), reading(20)) : line(reading(14));
+  }
+  function premium() {
+    const v = bar.premium;
+    const text = Number.isFinite(v) ? (v >= 0 ? '+' : '') + num(normPct(v), 2, '%') : '—';
+    return line(field('溢价率', text, v >= 0 ? colors.up : colors.down));
+  }
+  return { field, line, num, price, volume, amount, ma, ohlc, volumePanel, macd, atr, premium,
+    rsi: () => oscillator(true), kdj: () => oscillator(false) };
+}
+
 function renderIntraday(data) {
   const chart = STATE.chart;
   // 旧分时缓存可能没有 ETF 类型，等新响应后再为它设置股吧地址。
@@ -6267,47 +6359,25 @@ function renderIntraday(data) {
         const b = intradayBarAt(slot);
         if (!b) return '';
         const ihdr = `<div><b>${b.time}</b>${haltLabel(b)}</div>`;
-        // 悬停在子面板 → 只报该面板数据 (文案/配色与日K 对应分支同口径)。此前一律落到下面的
-        // K 线全套, 于是分时在成交量/指标面板看到的提示框和主图一模一样。
-        // grid 下标: 0=K线, 1=成交量(若开), 其后依次是 subList 里的指标面板 (见上面的建图顺序)。
+        const tip = barTooltip(b);
         const pi = STATE.hoveredGrid - (showVolume ? 2 : 1);
         const panel = pi >= 0 && pi < subList.length ? subList[pi] : null;
-        if (showVolume && STATE.hoveredGrid === 1) {
-          return ihdr
-            + `<div>成交量 ${fmtVolume(b.volume)}</div>`
-            + `<div>VOL MA5 <span style="color:${C().ma5}">${fmtVolume(b.vol_ma5)}</span> MA10 <span style="color:${C().ma10}">${fmtVolume(b.vol_ma10)}</span> MA20 <span style="color:${C().ma20}">${fmtVolume(b.vol_ma20)}</span></div>`
-            + `<div>成交额 ${b.amount!=null?(b.amount/1e8).toFixed(2):'—'}亿</div>`;
-        }
-        if (panel === 'macd') {
-          return ihdr + `<div>DIF <span style="color:${C().macdDif}">${b.macd_dif?.toFixed(3)||'—'}</span> DEA <span style="color:${C().macdDea}">${b.macd_dea?.toFixed(3)||'—'}</span> 柱 <span style="color:${(b.macd_hist||0)>=0?C().up:C().down}">${b.macd_hist?.toFixed(3)||'—'}</span></div>`;
-        }
-        if (panel === 'kdj') {
-          const cV = (v,clr) => v == null ? '—' : `<span style="color:${v>80?C().overbought:v<20?C().oversold:clr};font-weight:700">${v.toFixed(2)}</span>`;
-          return ihdr + `<div><span style="color:${C().kdjK}">K</span> ${cV(b.kdj_k,C().kdjK)} <span style="color:${C().kdjD}">D</span> ${cV(b.kdj_d,C().kdjD)} <span style="color:${C().kdjJ}">J</span> ${cV(b.kdj_j,C().kdjJ)}</div>`;
-        }
-        if (panel === 'rsi') {
-          const cV = (v,clr) => v == null ? '—' : `<span style="color:${v>70?C().overbought:v<30?C().oversold:clr};font-weight:700">${v.toFixed(1)}</span>`;
-          return ihdr + `<div><span style="color:${C().rsi6}">RSI1</span> ${cV(b.rsi6,C().rsi6)} <span style="color:${C().rsi12}">RSI2</span> ${cV(b.rsi12,C().rsi12)} <span style="color:${C().rsi24}">RSI3</span> ${cV(b.rsi24,C().rsi24)}</div>`;
-        }
-        if (panel === 'atr') {
-          return ihdr + `<div>ATR(14) ${b.atr14?.toFixed(3)||'—'}</div>`;
-        }
+        if (showVolume && STATE.hoveredGrid === 1) return ihdr + tip.volumePanel();
+        if (panel === 'macd') return ihdr + tip.macd();
+        if (panel === 'kdj') return ihdr + tip.kdj();
+        if (panel === 'rsi') return ihdr + tip.rsi();
+        if (panel === 'atr') return ihdr + tip.atr();
+
         const prevBar = intradayBarAtOrBefore(slot - 1);
-        const pc = prevBar ? prevBar.close : b.open;
-        const cFn = v => v == null ? '—' : `<span style="color:${v>pc?C().up:v<pc?C().down:C().tipText}">${fmtPrice3(v)}</span>`;
-        // 手机: 开/高 与 低/收 分两行 (一行四字段在窄屏会溢出)
-        let h = ihdr;
-        h += isPhoneUi()
-          ? `<div>开 ${cFn(b.open)} 高 ${cFn(b.high)}</div><div>低 ${cFn(b.low)} 收 ${cFn(b.close)}</div>`
-          : `<div>开 ${cFn(b.open)} 高 ${cFn(b.high)} 低 ${cFn(b.low)} 收 ${cFn(b.close)}</div>`;
-        if (b.avg_price != null) h += `<div>${avgLabel} <span style="color:${C().avgPrice}">${fmtPrice3(b.avg_price)}</span></div>`;
-        h += `<div>量 ${fmtVolume(b.volume)}</div>`;
-        if (showMacd && b.macd_dif != null) h += `<div>MACD DIF ${b.macd_dif.toFixed(3)} DEA ${b.macd_dea.toFixed(3)}</div>`;
-        const cKdjV = (v,clr) => v == null ? '—' : `<span style="color:${v>80?C().overbought:v<20?C().oversold:clr}">${v.toFixed(2)}</span>`;
-        const cRsiV = (v,clr) => v == null ? '—' : `<span style="color:${v>70?C().overbought:v<30?C().oversold:clr}">${v.toFixed(1)}</span>`;
-        if (document.getElementById('tip-kdj').checked && b.kdj_k != null) h += `<div><span style="color:${C().kdjK}">K</span> ${cKdjV(b.kdj_k,C().kdjK)} <span style="color:${C().kdjD}">D</span> ${cKdjV(b.kdj_d,C().kdjD)} <span style="color:${C().kdjJ}">J</span> ${cKdjV(b.kdj_j,C().kdjJ)}</div>`;
-        if (document.getElementById('tip-rsi').checked && b.rsi6 != null) h += `<div><span style="color:${C().rsi6}">RSI1</span> ${cRsiV(b.rsi6,C().rsi6)} <span style="color:${C().rsi12}">RSI2</span> ${cRsiV(b.rsi12,C().rsi12)} <span style="color:${C().rsi24}">RSI3</span> ${cRsiV(b.rsi24,C().rsi24)}</div>`;
-        if (document.getElementById('tip-atr').checked && b.atr14 != null) h += `<div><span style="color:${C().atr}">ATR</span> ${b.atr14.toFixed(3)}</div>`;
+        let h = ihdr + tip.ohlc(prevBar ? prevBar.close : b.open);
+        const stats = [];
+        if (b.avg_price != null) stats.push(tip.field(avgLabel, tip.price(b.avg_price), C().avgPrice, ' '));
+        stats.push(tip.field('量', tip.volume(b.volume), null, ' '));
+        h += tip.line(...stats);
+        if (showMacd) h += tip.macd(true, false);
+        if (document.getElementById('tip-kdj').checked) h += tip.kdj();
+        if (document.getElementById('tip-rsi').checked) h += tip.rsi();
+        if (document.getElementById('tip-atr').checked) h += tip.atr(true);
         return h + tradeTipsHtml(tradeGroups, slot);
       }
     },
@@ -7672,56 +7742,30 @@ function updateChart(reTheme) {
       const hdr = `<div style="font-weight:700;margin-bottom:4px">📅 ${escHtml(k.date)}${haltLabel(k)}</div>`;
       const patternTip = (typeof PatternScanner !== 'undefined' && document.getElementById('chk-patterns').checked)
         ? (cachedPatterns(klines).find(p => p.idx === idx) || null) : null;
-      const cfn = (v) => v == null ? '—' : `<span style="color:${v>pc?C().up:v<pc?C().down:C().tipText};font-weight:700">${pf(v)}</span>`;
+      const tip = barTooltip(k);
 
       // Grid 0: K-line — full detail
       if (g === 0) {
-        let html = hdr;
-        const chgHtml = chgPct != null
-          ? ` <span style="color:${chgPct>=0?C().up:C().down}">${chgPct>=0?'+':''}${chgPct.toFixed(2)}%</span>` : '';
+        const change = chgPct == null ? '' :
+          ` <b style="color:${chgPct >= 0 ? C().up : C().down}">${chgPct >= 0 ? '+' : ''}${tip.num(chgPct, 2, '%')}</b>`;
+        let html = hdr + tip.ohlc(pc, change);
         const effTip = effectiveMaBoll(klines);
         const maLabels = [];
         STATE.maPeriods.forEach((n, i) => {
           if (!isRepeatedAnnualMa(i)) {
-            maLabels.push(`MA${n} <span style="color:${maColors[i] || C().ma5}">${pf(effTip.ma[i][idx])}</span>`);
+            maLabels.push(tip.ma(n, effTip.ma[i][idx], maColors[i] || C().ma5));
           }
         });
-        const annualLabel = effTip.annualMa
-          ? `${ANNUAL_MA_NAME} <span style="color:${C().annualMa}">${pf(effTip.annualMa[idx])}</span>` : '';
-        const volAmt = `量 ${fmtVolume(k.volume)} 额 ${k.amount!=null?(k.amount/1e8).toFixed(2):'—'}亿`;
-        if (phoneTip) {
-          // 手机: 一行两个字段 (一行四个在 390px 上必溢出), 指标 extras 逐项独占一行
-          html += `<div>开 ${cfn(k.open)} 高 ${cfn(k.high)}</div>`;
-          html += `<div>低 ${cfn(k.low)} 收 ${cfn(k.close)}${chgHtml}</div>`;
-          html += `<div>${volAmt}</div>`;
-          html += `<div>${maLabels.join(' ')}</div>`;
-          if (annualLabel) html += `<div>${annualLabel}</div>`;
-        } else {
-          html += `<div>开 ${cfn(k.open)} 高 ${cfn(k.high)} 低 ${cfn(k.low)} 收 ${cfn(k.close)}${chgHtml}</div>`;
-          if (annualLabel) maLabels.push(annualLabel);
-          html += `<div>${maLabels.join(' ')}</div>`;
-          html += `<div>${volAmt}</div>`;
+        if (effTip.annualMa) maLabels.push(tip.ma(ANNUAL_MA_PERIOD, effTip.annualMa[idx], C().annualMa));
+        for (let i = 0; i < maLabels.length; i += 2) {
+          html += tip.line(...maLabels.slice(i, i + 2));
         }
-        if (document.getElementById('chk-macd').checked) {
-          html += `<div>MACD DIF <span style="color:${C().macdDif}">${k.macd_dif?.toFixed(3)||'—'}</span> DEA <span style="color:${C().macdDea}">${k.macd_dea?.toFixed(3)||'—'}</span> 柱 <span style="color:${(k.macd_hist||0)>=0?C().up:C().down}">${k.macd_hist?.toFixed(3)||'—'}</span></div>`;
-        }
-        let extras = [];
-        if (document.getElementById('tip-rsi').checked) {
-          const cV = (v,clr) => v == null ? '—' : `<span style="color:${v>70?C().overbought:v<30?C().oversold:clr}">${v.toFixed(1)}</span>`;
-          extras.push(`<span style="color:${C().rsi6}">RSI1</span> ${cV(k.rsi6,C().rsi6)} <span style="color:${C().rsi12}">RSI2</span> ${cV(k.rsi12,C().rsi12)} <span style="color:${C().rsi24}">RSI3</span> ${cV(k.rsi24,C().rsi24)}`);
-        }
-        if (document.getElementById('tip-kdj').checked) {
-          const cV = (v,clr) => v == null ? '—' : `<span style="color:${v>80?C().overbought:v<20?C().oversold:clr}">${v.toFixed(2)}</span>`;
-          extras.push(`<span style="color:${C().kdjK}">K</span> ${cV(k.kdj_k,C().kdjK)} <span style="color:${C().kdjD}">D</span> ${cV(k.kdj_d,C().kdjD)} <span style="color:${C().kdjJ}">J</span> ${cV(k.kdj_j,C().kdjJ)}`);
-        }
-        if (document.getElementById('tip-atr').checked) {
-          extras.push(`<span style="color:${C().atr}">ATR</span> ${k.atr14?.toFixed(3)||'—'}`);
-        }
-        // 桌面拼一行 (短), 手机每项一行 (RSI1/2/3 拼起来在窄屏必换行, 不如直接分行整齐)
-        if (extras.length > 0) {
-          html += phoneTip ? extras.map(e => `<div>${e}</div>`).join('') : `<div>${extras.join(' | ')}</div>`;
-        }
-        if (k.premium != null) html += `<div>溢价率 <span style="color:${k.premium>=0?C().up:C().down}">${k.premium>=0?'+':''}${normPct(k.premium).toFixed(2)}%</span></div>`;
+        html += tip.line(tip.field('量', tip.volume(k.volume), null, ' '), tip.field('额', tip.amount, null, ' '));
+        if (document.getElementById('chk-macd').checked) html += tip.macd(true);
+        if (document.getElementById('tip-rsi').checked) html += tip.rsi();
+        if (document.getElementById('tip-kdj').checked) html += tip.kdj();
+        if (document.getElementById('tip-atr').checked) html += tip.atr(true);
+        if (k.premium != null) html += tip.premium();
         // 十字线落在未回补缺口灰区内时追加缺口信息（markArea 与 axis tooltip 冲突，走此注入）
         if (typeof GapScanner !== 'undefined' && STATE._gaps && STATE._gaps.length) {
           const hit = GapScanner.findGapAt(STATE._gaps, idx, STATE._pointerPrice);
@@ -7742,47 +7786,30 @@ function updateChart(reTheme) {
       }
 
       // Volume (only if enabled)
-      if (hasVolume && g === 1) {
-        return hdr
-          + `<div>成交量 ${fmtVolume(k.volume)}</div>`
-          + `<div>VOL MA5 <span style="color:${C().ma5}">${fmtVolume(k.vol_ma5)}</span> MA10 <span style="color:${C().ma10}">${fmtVolume(k.vol_ma10)}</span> MA20 <span style="color:${C().ma20}">${fmtVolume(k.vol_ma20)}</span></div>`
-          + `<div>成交额 ${k.amount!=null?(k.amount/1e8).toFixed(2):'—'}亿</div>`;
-      }
+      if (hasVolume && g === 1) return hdr + tip.volumePanel();
 
       // Grid 2+: Indicator panels
-      if (panel === 'macd') {
-        return hdr + `<div>DIF <span style="color:${C().macdDif}">${k.macd_dif?.toFixed(3)||'—'}</span> DEA <span style="color:${C().macdDea}">${k.macd_dea?.toFixed(3)||'—'}</span> 柱 <span style="color:${(k.macd_hist||0)>=0?C().up:C().down}">${k.macd_hist?.toFixed(3)||'—'}</span></div>`;
-      }
-      if (panel === 'kdj') {
-        const cV = (v,clr) => v == null ? '—' : `<span style="color:${v>80?C().overbought:v<20?C().oversold:clr};font-weight:700">${v.toFixed(2)}</span>`;
-        return hdr + `<div><span style="color:${C().kdjK}">K</span> ${cV(k.kdj_k,C().kdjK)} <span style="color:${C().kdjD}">D</span> ${cV(k.kdj_d,C().kdjD)} <span style="color:${C().kdjJ}">J</span> ${cV(k.kdj_j,C().kdjJ)}</div>`;
-      }
-      if (panel === 'rsi') {
-        const cV = (v,clr) => v == null ? '—' : `<span style="color:${v>70?C().overbought:v<30?C().oversold:clr};font-weight:700">${v.toFixed(1)}</span>`;
-        return hdr + `<div><span style="color:${C().rsi6}">RSI1</span> ${cV(k.rsi6,C().rsi6)} <span style="color:${C().rsi12}">RSI2</span> ${cV(k.rsi12,C().rsi12)} <span style="color:${C().rsi24}">RSI3</span> ${cV(k.rsi24,C().rsi24)}</div>`;
-      }
-      if (panel === 'atr') {
-        return hdr + `<div>ATR(14) ${k.atr14?.toFixed(3)||'—'}</div>`;
-      }
+      if (panel === 'macd') return hdr + tip.macd();
+      if (panel === 'kdj') return hdr + tip.kdj();
+      if (panel === 'rsi') return hdr + tip.rsi();
+      if (panel === 'atr') return hdr + tip.atr();
       if (panel === 'wr') {
-        return hdr + `<div>WR(14) ${k.wr14?.toFixed(2)||'—'} <span class="dim">(越小越强势)</span></div>`;
+        return hdr + tip.line(tip.field('WR(14)', tip.num(k.wr14, 2)) + ' <span class="dim">(越小越强势)</span>');
       }
-      if (panel === 'cci') {
-        return hdr + `<div>CCI(14) ${k.cci14?.toFixed(1)||'—'}</div>`;
-      }
+      if (panel === 'cci') return hdr + tip.line(tip.field('CCI(14)', tip.num(k.cci14, 1)));
       if (panel === 'bias') {
-        return hdr + `<div>BIAS6 ${k.bias6?.toFixed(2)||'—'}% BIAS12 ${k.bias12?.toFixed(2)||'—'}% BIAS24 ${k.bias24?.toFixed(2)||'—'}%</div>`;
+        return hdr + tip.line(...[6, 12, 24].map(n =>
+          tip.field(`BIAS(${n})`, tip.num(k['bias' + n], 2, '%'))));
       }
       if (panel === 'dmi') {
-        return hdr + `<div>+DI ${k.dmi_pdi?.toFixed(1)||'—'} -DI ${k.dmi_mdi?.toFixed(1)||'—'} ADX ${k.dmi_adx?.toFixed(1)||'—'}</div>`;
+        return hdr + tip.line(tip.field('+DI', tip.num(k.dmi_pdi, 1)),
+          tip.field('-DI', tip.num(k.dmi_mdi, 1)), tip.field('ADX', tip.num(k.dmi_adx, 1)));
       }
       if (panel === 'obv') {
-        return hdr
-          + `<div><span style="color:${C().obv}">OBV</span> ${fmtVolume(k.obv)} <span style="color:${C().maobv}">MAOBV</span> ${fmtVolume(k.maobv)}</div>`;
+        return hdr + tip.line(tip.field('OBV', tip.volume(k.obv), C().obv),
+          tip.field('MAOBV', tip.volume(k.maobv), C().maobv));
       }
-      if (panel === 'premium') {
-        return hdr + `<div>溢价率 <span style="color:${(k.premium||0)>=0?C().up:C().down}">${k.premium!=null?(k.premium>=0?'+':'')+normPct(k.premium).toFixed(2)+'%':'—'}</span></div>`;
-      }
+      if (panel === 'premium') return hdr + tip.premium();
 
       // fallback
       return hdr + `<div>收 <b>${pf(k.close)}</b></div>`;

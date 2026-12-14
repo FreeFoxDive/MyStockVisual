@@ -363,10 +363,49 @@ class CondTextBehaviorTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端行为测试")
 class ChandelierBadgesTest(unittest.TestCase):
+    def test_unverified_ex_date_row_waits_for_adjusted_prices(self):
+        src = MONITOR_HTML.read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(src, name) for name in (
+            "fmt", "distPct", "pctStr", "symbolCell", "escHtml", "escAttr", "localDay",
+            "chandelierPriceNotice", "condBadges", "renderPositions",
+        )) + r"""
+const assert = require('node:assert/strict');
+const VisualMarketClock = {shanghaiDay: () => '2026-11-18'}, VisualLive = {price: String};
+const tbody = {}, document = {getElementById: () => tbody};
+const STATE = {overview: {alerts: []}, quotes: {'000001.SZ': {last_price: 5.30}}};
+const base = {id: 1, symbol: '000001.SZ', name: '调价样例', type: 'batch', exit_mode: 'chandelier',
+  atr_n: .5, entry_date: '2026-11-16', entry_price: 10, stop_loss: 9.25, breakeven: 10.3,
+  ch_asof: '2026-11-18', ch_basis_entry: 10.2, ch_stop: 9.25, ch_close: 9.8, ch_held: 2};
+function row(change) {
+  renderPositions([{...base, ...change}]);
+  return tbody.innerHTML;
+}
+for (const flag of [false, 0, null]) {
+  for (const type of ['batch', 'simple']) {
+    const pending = row({type, ch_basis_verified:flag});
+    assert.ok(pending.includes('价格口径待核验'));
+    for (const label of ['triggered', 'level-hit', 'badge risk', '9.25', '9.8', '10.3', '监控基准']) {
+      assert.ok(!pending.includes(label), label);
+    }
+  }
+}
+assert.match(row({ch_basis_verified:0, ch_pending:'封板'}), /已触发退出，待开板/);
+const opening = row({ch_basis_verified:0, ch_entry_date:'2026-11-18'});
+assert.match(opening, /建仓当日不检查止损/);
+assert.doesNotMatch(opening, /triggered|level-hit|badge risk/);
+const aligned = {ch_basis_verified:1, ch_basis_entry:5, ch_stop:4.625, ch_close:4.9, ch_breakeven:5.15};
+assert.match(row(aligned), /4\.625/);
+assert.doesNotMatch(row(aligned), /triggered|level-hit|badge risk|待核验/);
+STATE.quotes['000001.SZ'].last_price = 4.62;
+assert.match(row(aligned), /triggered/);
+assert.match(row(aligned), /level-hit/);
+"""
+        subprocess.run(["node", "-e", script], check=True)
+
     def test_stale_protection_survives_shanghai_day_change(self):
         src = MONITOR_HTML.read_text(encoding="utf-8")
         clock = _VISUAL_DIR / "static" / "js" / "market-clock.js"
-        script = _extract_fn(src, "localDay") + _extract_fn(src, "condBadges") + """
+        script = _extract_fn(src, "localDay") + _extract_fn(src, "chandelierPriceNotice") + _extract_fn(src, "condBadges") + """
 require(process.argv[1]);
 process.env.TZ = 'America/New_York';
 Date.now = () => Date.parse('2026-11-18T01:40:00Z');
@@ -375,10 +414,17 @@ assert.equal(localDay(),'2026-11-18');
 const base={exit_mode:'chandelier',atr_n:.5,stop_loss:9.25,ch_stop:10.3,
   ch_armed:1,ch_close:10.6,ch_held:4,ch_expire:1};
 const today=condBadges({...base,ch_asof:'2026-11-18'},10.5);
-assert.ok(today.includes('保本开') && today.includes('持有4日'));
+assert.ok(today.includes('保本已启用') && today.includes('持有4日'));
 const stale=condBadges({...base,ch_asof:'2026-11-17'},10.5);
-assert.ok(stale.includes('保本开') && stale.includes('10.3') && stale.includes('10.6'));
+assert.ok(stale.includes('保本已启用') && stale.includes('10.3') && stale.includes('10.6'));
 assert.ok(!stale.includes('持有4日') && !stale.includes('badge expired'));
+const batch=condBadges({...base,type:'batch',entry_date:'2026-11-16',ch_asof:'2026-11-17'},9);
+assert.ok(batch.includes('吊灯价位待更新') && !batch.includes('badge risk'));
+const entry = condBadges({...base,entry_date:'2026-11-18'},9);
+assert.ok(entry.includes('建仓当日不检查止损') && !entry.includes('badge risk'));
+const same = condBadges({...base,ch_asof:'2026-11-18',ch_armed:0,ch_close:10.3,ch_reason:'仍是止损'},11);
+assert.ok(same.includes('收盘线同止损线') && !same.includes('仍是止损'));
+assert.ok(condBadges({...base,ch_pending:'初始止损'},10.9).includes('已触发退出，待开板'));
 """
         subprocess.run(["node", "-e", script, str(clock)], capture_output=True, check=True)
 
@@ -390,6 +436,7 @@ assert.ok(!stale.includes('持有4日') && !stale.includes('badge expired'));
             + "const VisualMarketClock = { shanghaiDay: () => '2026-11-18' };\n"
             + "function escAttr(s) { return String(s || ''); }\n"
             + _extract_fn(src, "localDay") + "\n"
+            + _extract_fn(src, "chandelierPriceNotice") + "\n"
             + _extract_fn(src, "condBadges") + "\n"
             + f"const p = {{ exit_mode: 'chandelier', atr_n: 0.5, stop_loss: 9.25, ch_asof: '{today}', "
             + "ch_stop: 10.1, ch_armed: 1, ch_close: 10.6, ch_reason: '吊灯回撤', ch_held: 4, ch_expire: 0 };\n"
@@ -397,7 +444,7 @@ assert.ok(!stale.includes('持有4日') && !stale.includes('badge expired'));
         )
         proc = subprocess.run(["node", "-e", script], capture_output=True, check=True)
         html = proc.stdout.decode("utf-8")
-        for token in ("盘中止损", "保本开", "收盘线", "持有4日"):
+        for token in ("盘中止损", "保本已启用", "收盘线", "持有4日"):
             self.assertIn(token, html)
         for gone in ("止盈", "加速", "涨停", "badge on"):
             self.assertNotIn(gone, html)

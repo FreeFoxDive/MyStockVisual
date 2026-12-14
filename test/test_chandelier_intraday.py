@@ -61,7 +61,10 @@ class IntradayTests(unittest.TestCase):
         sellable = entry + timedelta(days=1)
         alert, = self.poll(sellable, low=9.10)
         self.assertEqual(alert["alert_type"], "ch_stop")
-        self.assertIn("最低9.10", alert["detail"])
+        self.assertIn("盘中最低价 9.10", alert["detail"])
+        self.assertIn("止损信号仍有效", alert["detail"])
+        self.assertIn("初始止损已触发", alert["summary"])
+        self.assertIn("**9.10** ≤ 止损线 **9.25**", alert["highlight"])
         self.assertEqual(self.poll(sellable + timedelta(minutes=1), low=9.10), [])
 
     def test_stale_missing_and_halted_quotes_cannot_trigger(self):
@@ -146,6 +149,164 @@ class ChandelierReplayTests(unittest.TestCase):
              mock.patch.object(trades, "get_conn", side_effect=AssertionError("回放读取了实盘数据库")):
             return [a["alert"]["alert_type"] for a in monitor.replay(
                 [spec], persist_fixture=False, position_overrides=overrides)[spec]]
+
+    def batch_fixture(self, day="2026-11-17"):
+        first = "2026-11-16"
+        when = datetime.fromisoformat(f"{day}T10:00").replace(tzinfo=monitor._CST)
+        return {
+            "position": dict(type="batch", exit_mode="chandelier", atr_n=.5, entry_date=first,
+                             entry_price=11, stop_loss=10.25, prev_close=10, legs=[
+                                 dict(side="buy", date=first, price=10, quantity=100),
+                                 dict(side="buy", date="2026-11-17", time="13:00", price=12, quantity=100),
+                             ]),
+            "prior_bars": [dict(date=first, volume=100, high=10, low=9, close=10)],
+            "bars": [dict(ts=when.timestamp(), price=10.8, open=10.7, high=10.8, low=9.8, volume=100)],
+            "final_bar": dict(date=day, open=10.7, high=12, low=9.80, close=11.5, volume=500),
+        }
+
+    def replay_days(self, *fixtures):
+        specs = [f"{f['position'].get('symbol', '000001.SZ')}:{f['final_bar']['date']}" for f in fixtures]
+        with mock.patch.object(monitor, "_load_fixture", side_effect=fixtures), \
+             mock.patch.object(monitor, "_load_env"), mock.patch.dict(os.environ, {"AF_API_KEY": ""}), \
+             mock.patch.object(monitor, "_fetch_chandelier_bars", side_effect=AssertionError("回放拉取了日K")), \
+             mock.patch.object(monitor, "_closed_raw_price", side_effect=AssertionError("回放拉取了昨收")), \
+             mock.patch.object(trades, "get_conn", side_effect=AssertionError("回放读取了实盘数据库")):
+            hits = monitor.replay(specs, persist_fixture=False)
+        return [[hit["alert"] for hit in hits[spec]] for spec in specs]
+
+    def test_batch_intraday_buy_changes_stop_only_on_following_day(self):
+        first, second = self.batch_fixture(), self.batch_fixture("2026-11-18")
+        second["prior_bars"].append(first["final_bar"])
+        # 13:00 加仓后账面均价 11。10:00 的最低 9.80 和正式日 K 均应按底仓 10 核对。
+        before, after = self.replay_days(first, second)
+        self.assertEqual(before, [])
+        self.assertEqual([a["alert_type"] for a in after], ["ch_stop"])
+        self.assertIn("10.25", after[0]["detail"])
+        first["final_bar"]["low"] = 9.2
+        alert, = self.replay_days(first)[0]
+        self.assertIn("9.25", alert["detail"])
+        self.assertIn("日K核对", alert["detail"])
+
+    def test_batch_current_snapshot_without_legs_and_missing_basis(self):
+        fixture = self.batch_fixture()
+        del fixture["prior_bars"]
+        pos = fixture["position"]
+        with self.assertLogs(monitor.log, level="WARNING") as warnings:
+            self.assertEqual(self.replay_days(fixture), [[]])
+        self.assertIn("prior_bars", " ".join(warnings.output))
+        fixture["prior_bars"] = []
+        with self.assertLogs(monitor.log, level="WARNING"):
+            self.assertEqual(self.replay_days(fixture), [[]])
+        pos.update(ch_asof="2026-11-17", ch_stop=9.25, ch_close=9.25, ch_basis_entry=10)
+        self.assertEqual(self.replay_days(fixture), [[]])
+        pos.update(ch_stop=10.30, ch_armed=True)
+        alert, = self.replay_days(fixture)[0]
+        self.assertIn("保本止损", alert["detail"])
+        del pos["legs"]
+        self.assertEqual(self.replay_days(fixture)[0][0]["alert_type"], "ch_stop")
+        pos.update(ch_basis_verified=False)
+        self.assertEqual(self.replay_days(fixture), [[]])
+
+    def test_batch_split_applies_each_fill_scale_before_weighting(self):
+        fixture = self.batch_fixture("2026-11-18")
+        pos = fixture["position"]
+        # 20 元买 100 股，除权后减半，再按 12 元买 50 股。账面 16，监控均价 11，N 折为 0.5。
+        pos.update(atr_n=1, entry_price=16, stop_loss=14.5)
+        pos["legs"][0].update(price=20)
+        pos["legs"][1].update(quantity=50)
+        pos["legs"].append(dict(side="sell", date="2026-11-17", time="10:00", price=11, quantity=50))
+        fixture["prior_bars"] = [
+            dict(date="2026-11-16", volume=100, high=8.1, low=7, close=8, scale=.4),
+            dict(date="2026-11-17", volume=100, high=9.6, low=8, close=9.6, scale=.8),
+        ]
+        fixture["final_bar"]["scale"] = .8
+        alert, = self.replay_days(fixture)[0]
+        self.assertIn("10.25", alert["detail"])
+        self.assertEqual(pos["legs"][0]["price"], 20)
+        fixture["bars"][0]["low"] = fixture["final_bar"]["low"] = 10.3
+        self.assertEqual(self.replay_days(fixture), [[]])
+
+    def test_incomplete_scaled_history_skips_one_symbol_only(self):
+        missing, incomplete, complete = [self.batch_fixture("2026-11-18") for _ in range(3)]
+        for fixture in (missing, incomplete, complete):
+            fixture["prior_bars"][0]["scale"] = 1
+            fixture["final_bar"]["scale"] = 1
+        incomplete["position"]["symbol"] = "000002.SZ"
+        incomplete["prior_bars"].append(dict(date="2026-11-17", high=12, low=9, volume=50))
+        complete["position"]["symbol"] = "000003.SZ"
+        complete["prior_bars"].append(dict(date="2026-11-17", high=12, low=9, volume=50, scale=1))
+        with self.assertLogs(monitor.log, level="WARNING") as warnings:
+            first, second, third = self.replay_days(missing, incomplete, complete)
+        self.assertEqual((first, second), ([], []))
+        self.assertEqual(sum("分批买入缺少日K" in line for line in warnings.output), 2)
+        self.assertIn("10.25", third[0]["detail"])
+
+    def test_batch_pending_survives_changed_cost_but_not_reopening(self):
+        first, second = self.batch_fixture(), self.batch_fixture("2026-11-18")
+        first["position"].update(entry_price=10, legs=first["position"]["legs"][:1])
+        first["bars"][0].update(price=9, high=9, low=9, open=9)
+        first["final_bar"].update(high=9, low=9, open=9, close=9)
+        del second["prior_bars"]
+        first_hits, second_hits = self.replay_days(first, second)
+        self.assertEqual([a["alert_type"] for a in first_hits], ["ch_pending"])
+        self.assertEqual([a["alert_type"] for a in second_hits], ["ch_stop"])
+        self.assertIn("开板", second_hits[0]["detail"])
+        # 原交易已清仓，持仓详情仍会保留历史首买日。新一轮首买日不接续上一轮待开板。
+        second["position"].update(ch_entry_date="2026-11-18", ch_asof="2026-11-18", ch_stop=11.25)
+        del second["position"]["legs"]
+        self.assertEqual(self.replay_days(first, second)[1], [])
+
+    def test_batch_reopened_cycle_and_t_plus_one_use_only_current_fills(self):
+        first, second = self.batch_fixture(), self.batch_fixture("2026-11-18")
+        for fixture in (first, second):
+            pos = fixture["position"]
+            pos["entry_price"] = 12
+            pos["legs"].insert(1, dict(side="sell", date="2026-11-17", time="10:30", price=10, quantity=100))
+            pos.update(ch_pending="旧仓已封板", ch_pending_day="2026-11-16")
+        second["prior_bars"].append(first["final_bar"])
+        before, after = self.replay_days(first, second)
+        self.assertEqual(before, [])
+        self.assertEqual([a["alert_type"] for a in after], ["ch_stop"])
+        self.assertIn("11.25", after[0]["detail"])
+        self.assertNotIn("开板", after[0]["detail"])
+
+    def test_batch_latest_reopening_does_not_hide_earlier_cycle(self):
+        legs = [
+            dict(side="buy", date="2026-11-16", price=10, quantity=100),
+            dict(side="sell", date="2026-11-18", price=11, quantity=100),
+            dict(side="buy", date="2026-11-19", price=12, quantity=100),
+        ]
+        fixtures = [self.batch_fixture(f"2026-11-{d}") for d in (13, 17, 18, 19, 20)]
+        for fixture in fixtures:
+            fixture["position"].update(legs=legs, ch_entry_date="2026-11-19", entry_price=12,
+                                       ch_pending="历史封板", ch_pending_day="2026-11-20")
+            fixture["bars"][0]["low"] = 9.20
+        fixtures[-1]["position"]["ch_pending_day"] = "2026-11-17"
+        fixtures[-1]["prior_bars"].append(dict(date="2026-11-19", high=12, low=10, volume=500))
+        before, first, closed, reopened, second = self.replay_days(*fixtures)
+        self.assertEqual((before, closed, reopened), ([], [], []))
+        for hits, stop in ((first, "9.25"), (second, "11.25")):
+            self.assertEqual([a["alert_type"] for a in hits], ["ch_stop"])
+            self.assertIn(stop, hits[0]["detail"])
+            self.assertNotIn("开板", hits[0]["detail"])
+
+    def test_verified_batch_snapshot_survives_unverified_history_rebuild(self):
+        for intraday in (True, False):
+            with self.subTest(intraday=intraday):
+                fixture = self.batch_fixture()
+                fixture["prior_bars"][0]["scale"] = 1
+                del fixture["position"]["prev_close"]
+                fixture["final_bar"]["low"] = 9.20
+                if intraday:
+                    fixture["bars"][0]["low"] = 9.20
+                # 只有历史复权倍率，缺当天倍率和昨收，重算结果本身不能用于判定。
+                self.assertEqual(self.replay_days(fixture), [[]])
+                fixture["position"].update(ch_asof="2026-11-17", ch_stop=9.25, ch_close=9.25,
+                                           ch_basis_verified=True, ch_basis_entry=10)
+                alert, = self.replay_days(fixture)[0]
+                self.assertEqual(alert["alert_type"], "ch_stop")
+                self.assertIn("9.25", alert["detail"])
+                self.assertEqual("日K核对" in alert["detail"], not intraday)
 
     def test_preview_final_clear_and_no_final_data(self):
         fixture = self.fixture()

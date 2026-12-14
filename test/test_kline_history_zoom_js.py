@@ -28,7 +28,7 @@ for (const name of [
   'runHistoryTask', 'commitOlderHistory', 'rebaseDrawingDraft',
   'toggleFullKlineHistory', 'historyPageWithQuotaRetry',
   'chartWindowKey', 'klineZoomWindow', 'segmentZoomWindow', 'updateChart', 'applyFutureSlots', 'buildFutureZoneMarkArea', 'mergeFutureZone',
-  'buildOhlcPoint', 'isHaltBar', 'buildVolPoint', 'calcGridLayout', 'fmtVolume',
+  'buildOhlcPoint', 'isHaltBar', 'buildVolPoint', 'calcGridLayout', 'fmtVolume', 'barTooltip',
   'requestBarPatchDraw', 'patchLastBarOnChart', 'patchIndicatorLastPoints', 'buildMacdHistPoint',
   'initChart', 'chartModel', 'switchPeriod', 'resetKlineZoom', 'klineDataZoomOptions', 'scheduleChartZoomSync',
   'canLoadSegmentAfter', 'drawCtx', 'drawSupported', 'drawMapper', 'priceYMapper',
@@ -200,7 +200,7 @@ async function probe(period, position, panels = []) {
         const opt = chart.getOption();
         const tooltip = opt.tooltip[0].formatter([{ dataIndex: data.klines.length - 1 }]);
         const k = opt.series.find(s => s.name === 'K').data.at(-1);
-        return { k, tooltipMatches: tooltip.includes('>' + k.toFixed(2) + '</span>') };
+        return { k, tooltipMatches: tooltip.replace(/<[^>]+>/g, '').includes('K＝' + k.toFixed(2)) };
       };
       const duplicate = receive(65);
       STATE.klineData.klines.at(-1).kdj_k = 79;

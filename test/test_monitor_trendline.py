@@ -399,6 +399,10 @@ class LineMonitorEvalTest(unittest.TestCase):
                 if fired:
                     self.assertEqual(fired[0]["price"], last)
                     self.assertIn("后复权比较价", fired[0]["detail"])
+                    self.assertIn("日线 · 后复权", fired[0]["highlight"])
+                    if direction == "down":
+                        self.assertIn("现价 **9.70** ｜ 后复权比较价 **97.00**", fired[0]["highlight"])
+                        self.assertIn("触发阈值 **98.00**", fired[0]["highlight"])
             self.mon._bar_dates_cache.clear()
             bars.index = ["2026-09-10", "2026-09-11"]
             self.assertFalse(self.mon._evaluate_trendline_monitors(
@@ -421,6 +425,13 @@ class LineMonitorEvalTest(unittest.TestCase):
             d.assert_called_once()
             n.assert_called_once()
             self.assertIn("趋势线跌破预警", d.call_args.args[0])
+            for sender in (d, n):
+                text = sender.call_args.args[1]
+                self.assertIn(f"**【趋势线触发】{self.SYM}**", text)
+                self.assertIn("日线 · 前复权 ｜ 向下跌破 2%", text)
+                self.assertIn("现价 **20.40**", text)
+                self.assertIn("线值 20.90 ｜ 触发阈值 **20.482**", text)
+                self.assertNotIn("主升浪支撑", text)  # 用户自定义线名只出现在站内
             # 当日第二轮不重触
             with dt as d2, nt as n2:
                 self.assertEqual(

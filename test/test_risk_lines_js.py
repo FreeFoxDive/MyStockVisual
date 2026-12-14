@@ -1148,6 +1148,161 @@ class MarkLineLayoutRenderTest(unittest.TestCase):
         self.assertEqual(labels, ["保本止损 10.10", "吊灯回撤 10.60"])
 
     @unittest.skipUnless(shutil.which("node"), "需要 node")
+    def test_chandelier_hides_unverified_levels_until_intraday_refresh(self):
+        functions = ("openPositions", "pickOpenPosition", "pickOpenRiskPrices", "holdingTip", "syncPosition",
+                     "refreshChandelierSnapshot", "priceLineLabel", "priceLineItem", "chartRiskScale", "buildRiskLineItems")
+        script = _extract_const(self.src, "RISK_ITEMS") + "\n" + "\n".join(
+            _extract_fn(self.src, name) for name in functions) + """
+const assert = require('node:assert/strict');
+const day = '2026-11-18', prior = '2026-11-17', symbol = '000001.SZ';
+const STATE = {symbol, _marketLoadedSymbol:symbol};
+const localDay = () => day, fmtPrice3 = v => v.toFixed(3), riskOn = () => true, C = () => ({});
+const badge = {style:{}}, toggle = {style:{}}, marketClock = {state:{isTradingDay:true}};
+const document = {hidden:false, getElementById:id => id === 'info-holding' ? badge : toggle};
+const scheduleFitInfoRow = () => {};
+const old = {status:'open', entry_date:prior, exit_mode:'chandelier', atr_n:0.5, entry_price:10,
+  stop_loss:9.25, ch_asof:day, ch_stop:9.25, ch_basis_entry:9.8, ch_close:9.8, ch_reason:'吊灯回撤'};
+const verified = {...old, ch_basis_verified:1, ch_basis_entry:5, ch_stop:4.625, ch_close:4.9};
+const prices = () => buildRiskLineItems().map(line => line.yAxis);
+function show(record) {
+  STATE.trades = [record, {status:'open', entry_date:'2026-11-01', stop_loss:8}];
+  syncPosition();
+}
+for (const type of ['simple', 'batch']) {
+  show({...old, type}); // 旧接口未返回核验字段
+  assert.deepEqual(prices(), [9.25, 9.8]);
+  show({...old, type, ch_asof:null, ch_basis_verified:null});
+  assert.deepEqual(prices(), type === 'simple' ? [9.25] : []);
+  assert.doesNotMatch(badge.title, /价格口径待核验/);
+  for (const ch_basis_verified of [false, 0, null]) {
+    for (const ch_asof of [day, prior]) {
+      show({...old, type, ch_basis_verified, ch_asof});
+      assert.deepEqual(prices(), []);
+      assert.equal(STATE.riskItems, null);
+      assert.equal(toggle.style.display, 'none');
+      assert.match(badge.title, /价格口径待核验/);
+      assert.doesNotMatch(badge.title, /9.250|9.800|监控基准|盘中止损|吊灯回撤|沿用/);
+    }
+    const opening = type === 'batch' ? {ch_entry_date:day} : {entry_date:day};
+    show({...old, type, ch_basis_verified, ...opening});
+    assert.deepEqual(prices(), [9.25]);
+    assert.match(badge.title, /试算.*建仓当日不检查止损/);
+  }
+}
+show({...old, type:'batch', ch_basis_verified:0});
+let reads = 0, now = 1e12;
+Date.now = () => now;
+function loadTrades(s) {
+  assert.equal(s, symbol);
+  reads++;
+  show({...verified, type:'batch'});
+}
+refreshChandelierSnapshot();
+assert.deepEqual(prices(), [4.625, 4.9]);
+assert.equal(toggle.style.display, '');
+assert.match(badge.title, /当日监控基准 5.000.*盘中止损 4.625.*吊灯回撤 4.900/);
+assert.doesNotMatch(badge.title, /待核验|9.250|9.800/);
+now += 60000;
+refreshChandelierSnapshot();
+assert.equal(reads, 1);
+show({...old, exit_mode:'', ch_basis_verified:0});
+assert.deepEqual(prices(), [9.25]); // 普通三价风控独立于吊灯快照
+"""
+        proc = subprocess.run(["node", "-e", script], capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node")
+    def test_batch_chandelier_current_cycle_and_intraday_basis(self):
+        functions = ("openPositions", "pickOpenPosition", "pickOpenRiskPrices", "holdingTip",
+                     "priceLineLabel", "priceLineItem", "chartRiskScale", "buildRiskLineItems")
+        script = _extract_const(self.src, "RISK_ITEMS") + "\n" + "\n".join(
+            _extract_fn(self.src, name) for name in functions) + """
+const assert = require('node:assert/strict');
+const localDay = () => '2026-11-18', fmtPrice3 = v => v.toFixed(3), riskOn = () => true, C = () => ({});
+const STATE = {};
+const older = {id: 2, type: 'simple', status: 'open', entry_date: '2026-11-10', stop_loss: 8};
+const batch = {id: 1, type: 'batch', status: 'open', entry_date: '2026-10-01', ch_entry_date: '2026-11-17',
+  entry_price: 12, cost_price: 15, quantity: 200, exit_mode: 'chandelier', atr_n: 1, stop_loss: 10.5,
+  ch_asof: localDay(), ch_stop: 8.5, ch_basis_entry: 10, ch_held: 1, ch_reason: '吊灯回撤', ch_close: 9};
+function view(trade) {
+  const rows = [older, trade];
+  const position = pickOpenPosition(rows);
+  assert.equal(position.id, 1); // 清仓重开后，当前连续持仓晚于另一笔单笔交易
+  STATE.risk = pickOpenRiskPrices(rows);
+  return {tip: holdingTip(position), labels: buildRiskLineItems().map(line => line.label.formatter)};
+}
+const current = view(batch);
+assert.deepEqual(current.labels, ['盘中止损 8.500', '吊灯回撤 9.000']);
+assert.match(current.tip, /持仓成交均价 12.000.*当日监控基准 10.000/);
+assert.doesNotMatch(current.tip, /15.000|10.500/);
+assert.doesNotMatch(view({...batch, ch_basis_entry: 12}).tip, /当日监控基准/);
+for (const delta of [{ch_asof: null}, {ch_asof: '2026-11-17'}, {ch_asof: '2026-11-19'}, {ch_stop: null}]) {
+  const missing = view({...batch, ...delta});
+  assert.deepEqual(missing.labels, []); // 不能显示试算线、过期快照或另一笔交易的风控线
+  assert.match(missing.tip, /等待当日监控价/);
+  assert.doesNotMatch(missing.tip, /沿用|盘中止损|当日监控基准/);
+}
+const opening = view({...batch, ch_entry_date: localDay(), ch_asof: null});
+assert.deepEqual(opening.labels, ['试算价（建仓当日不检查止损） 10.500']);
+assert.match(opening.tip, /试算初始止损 10.500.*建仓当日不检查止损/);
+assert.doesNotMatch(opening.tip, /当日监控基准|等待当日监控价/);
+assert.equal(pickOpenPosition([older, {...batch, atr_n: null}]).id, 2);
+assert.equal(pickOpenPosition([older, {...batch, weekly_strategy: 'stock'}]).id, 2);
+assert.match(holdingTip({...batch, exit_mode: ''}), /买入均价 15.000/);
+const simple = {...batch, type: 'simple', ch_asof: '2026-11-17'};
+assert.equal(pickOpenRiskPrices([simple]).stop_loss, 8.5);
+assert.match(holdingTip(simple), /沿用 2026-11-17/);
+"""
+        proc = subprocess.run(["node", "-e", script], capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node")
+    def test_chandelier_opening_day_stays_a_preview_after_snapshot(self):
+        functions = ("openPositions", "pickOpenRiskPrices", "holdingTip", "priceLineLabel",
+                     "priceLineItem", "chartRiskScale", "buildRiskLineItems")
+        script = "\n".join(_extract_fn(self.src, name) for name in functions) + """
+const assert = require('node:assert/strict');
+const first = '2026-11-20', next = '2026-11-23';
+let day;
+const STATE = {}, localDay = () => day, fmtPrice3 = v => v.toFixed(3), riskOn = () => true, C = () => ({});
+const opening = {status:'open', exit_mode:'chandelier', atr_n:1, entry_date:first, stop_loss:10.5};
+const snapshot = {ch_asof:first, ch_stop:10.48, ch_held:0, ch_reason:'吊灯回撤', ch_close:11};
+function view(position) {
+  STATE.risk = pickOpenRiskPrices([position]);
+  return {tip:holdingTip(position), labels:buildRiskLineItems().map(line => line.label.formatter)};
+}
+for (const trade of [
+  {...opening, type:'simple'},
+  {...opening, type:'batch'},
+  {...opening, type:'batch', entry_date:'2026-11-02', ch_entry_date:first},
+]) {
+  day = first;
+  for (const [info, price] of [[{}, '10.500'], [snapshot, '10.480']]) {
+    const {tip, labels} = view({...trade, ...info});
+    assert.deepEqual(labels, ['试算价（建仓当日不检查止损） ' + price]);
+    assert.ok(tip.includes('试算初始止损 ' + price));
+    assert.match(tip, /建仓当日不检查止损，下一交易日起监控/);
+    assert.doesNotMatch(tip, /盘中止损|保本止损|吊灯回撤|等待当日监控价/);
+  }
+  day = next;
+  const waiting = view({...trade, ...snapshot});
+  assert.doesNotMatch(waiting.tip, /试算|不检查止损/);
+  if (trade.type === 'batch') {
+    assert.deepEqual(waiting.labels, []);
+    assert.match(waiting.tip, /等待当日监控价/);
+  } else {
+    assert.match(waiting.tip, /盘中止损.*沿用 2026-11-20/);
+  }
+  const current = view({...trade, ...snapshot, ch_asof:next, ch_held:1});
+  assert.deepEqual(current.labels, ['盘中止损 10.480', '吊灯回撤 11.000']);
+  assert.match(current.tip, /盘中止损 10.480.*持有 1 日/);
+  assert.doesNotMatch(current.tip, /试算|不检查止损/);
+}
+"""
+        proc = subprocess.run(["node", "-e", script], capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node")
     def test_hfq_chart_uses_same_day_scale_in_all_periods(self):
         fns = ("chartQuoteDay", "chartRiskScale", "priceLineLabel", "priceLineItem", "buildRiskLineItems",
                "refreshRiskDailyAnchor")

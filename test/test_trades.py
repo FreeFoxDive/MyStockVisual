@@ -1102,11 +1102,192 @@ class TestBatchTrade(TradesTestCase):
         legacy = trades.get_trade(1, 1)
         self.assertIsNone(legacy["entry_time"])
         self.assertIsNone(legacy["exit_time"])
+        self.assertIsNone(legacy["ch_entry_date"])
+        self.assertIsNone(legacy["batch_basis_key"])
 
         uid = trades.create_user("alice", "secret123")
         t = trades.create_trade(uid, self._closed())
         self.assertEqual(t["type"], "simple")
         self.assertEqual(t["pnl"], 300.0)   # 老口径逐位不变
+
+
+class TestBatchChandelier(TradesTestCase):
+    day = "2026-01-08"
+    levels = dict(stop=11.25, armed=False, close=11.9, reason="吊灯回撤", held=3, expire=False)
+
+    def setUp(self):
+        super().setUp()
+        self.uid = self._make_user(is_admin=True)
+        self.model = trades.create_model("批次吊灯", "", 15, "chandelier")
+        self.buy = dict(date="2026-01-05", side="buy", quantity=200, price=10, reason="首买")
+        self.sell = dict(date="2026-01-06", side="sell", quantity=100, price=11)
+        self.add = dict(date="2026-01-07", side="buy", quantity=100, price=14)
+        self.data = dict(type="batch", symbol="000001.SZ", name="样本", model_id=self.model,
+                         legs=[self.add, self.sell, self.buy], atr_n=0.5)
+
+    def test_required_n_and_new_chandelier_model(self):
+        for n in (None, "", True, "N", -1, 0, "nan", "inf", 10):
+            with self.subTest(n=n):
+                row, error = trades.try_create_trade(self.uid, dict(self.data, atr_n=n))
+                self.assertIsNone(row)
+                self.assertIn("初始止损" if n == 10 else "N", error)
+        ordinary = trades.create_trade(self.uid, dict(self.data, model_id=None))
+        self.assertIsNone(ordinary["atr_n"])
+        self._assert_value_error(trades.update_trade, self.uid, ordinary["id"], {"model_id": self.model}, sub="N")
+        updated = trades.update_trade(self.uid, ordinary["id"], {"model_id": self.model, "atr_n": "0.5"})
+        self.assertEqual((updated["atr_n"], updated["stop_loss"]), (0.5, 11.25))
+
+    def test_current_average_partial_reduction_and_close(self):
+        row = trades.create_trade(self.uid, dict(self.data, entry_price=100, take_profit=90, stop_loss=50))
+        tid = row["id"]
+        # 先减掉 100 股，再买 100 股。当前均价为 12，历史全量买入均价为 11.3333。
+        self.assertEqual((row["entry_price"], row["cost_price"], row["quantity"]), (12, 11.3333, 200))
+        self.assertEqual((row["take_profit"], row["stop_loss"], row["breakeven"]), (None, 11.25, 12.3))
+        self.assertEqual(trades.list_hold_expire_positions(), [])
+        self.assertTrue(trades.save_chandelier_snapshot(tid, self.day, self.levels, expected=row))
+        before = trades.due_chandelier_closes(self.day)[0]
+        partial = dict(self.sell, date=self.day, price=15)
+        legs = [partial, self.add, self.sell, dict(self.buy, note="修订理由")]
+        reduced = trades.update_trade(self.uid, tid, {"legs": legs})
+        self.assertEqual((reduced["entry_price"], reduced["quantity"], reduced["ch_asof"]), (12, 100, self.day))
+        self.assertEqual(reduced["ch_close"], 11.9)
+        due = trades.due_chandelier_closes(self.day)[0]
+        self.assertEqual(due["_close_snapshot"], before["_close_snapshot"])
+        self.assertEqual(len(due["legs"]), 4)
+        closed = trades.update_trade(self.uid, tid, {"legs": [partial, *legs]})
+        self.assertEqual((closed["status"], closed["entry_price"], closed["quantity"]), ("closed", 0, 0))
+        self.assertEqual((closed["atr_n"], closed["stop_loss"], closed["breakeven"]), (0.5, 11.25, 12.3))
+        self.assertIsNone(closed["ch_asof"])
+        self.assertFalse(trades.list_monitored_positions())
+        self.assertFalse(trades.list_chandelier_positions())
+        self.assertFalse(trades.due_chandelier_closes(self.day))
+
+    def test_disabling_chandelier_does_not_turn_derived_levels_into_classic_alerts(self):
+        row = trades.create_trade(self.uid, self.data)
+        tid = row["id"]
+        self.assertTrue(trades.save_chandelier_snapshot(tid, self.day, self.levels))
+        pos = trades.list_monitored_positions()[0]
+        self.assertTrue(trades.record_chandelier_alert(
+            pos, self.day, dict(alert_type="ch_pending", pending_reason="止损线", price=10, detail="待开板")))
+        trades.update_model(self.model, "批次吊灯", "改名不影响价位", exit_mode="chandelier")
+        self.assertEqual(trades.list_monitored_positions()[0]["ch_pending"], "止损线")
+        trades.update_model(self.model, "批次吊灯", "", exit_mode="classic")
+        self.assertEqual(trades.list_monitored_positions(), [])
+        self.assertEqual(trades.list_chandelier_positions(), [])
+        self.assertIsNone(trades.list_positions_missing_risk_prices()[0]["stop_loss"])
+        inactive = trades.get_trade(self.uid, tid)
+        for key in ("stop_loss", "breakeven", "ch_pending", "ch_stop", "ch_asof"):
+            self.assertIsNone(inactive[key], key)
+        trades.update_model(self.model, "批次吊灯", "", exit_mode="chandelier")
+        restored = trades.list_chandelier_positions(pending_for=self.day)[0]
+        self.assertEqual((restored["atr_n"], restored["stop_loss"], restored["ch_pending"]),
+                         (0.5, 11.25, None))
+        self.assertIsNone(trades.due_chandelier_closes(self.day)[0]["ch_stop"])
+
+    def test_reopen_preserves_first_buy_but_restarts_t_plus_one(self):
+        sell = dict(self.sell, quantity=200)
+        data = dict(self.data, legs=[self.add, sell, self.buy])
+        row = trades.create_trade(self.uid, data)
+        ordinary = trades.create_trade(self.uid, dict(data, model_id=None))
+        for key in ("pnl", "cost", "cost_price", "fees", "return_pct", "entry_date"):
+            self.assertEqual(row[key], ordinary[key], key)
+        self.assertEqual((row["entry_date"], row["ch_entry_date"]), (self.buy["date"], self.add["date"]))
+        self.assertEqual((row["entry_price"], row["stop_loss"]), (14, 13.25))
+        self.assertFalse(trades.due_chandelier_closes(self.add["date"]))
+        live = trades.list_monitored_positions()[0]
+        self.assertNotIn("legs", live)
+        preview = trades.list_chandelier_positions()[0]
+        self.assertTrue(trades.save_chandelier_snapshot(row["id"], self.day, self.levels, expected=preview))
+        due = trades.due_chandelier_closes(self.day)[0]
+        for pos in (live, preview, due):
+            self.assertEqual((pos["type"], pos["entry_date"], pos["entry_price"]), ("batch", self.add["date"], 14))
+        for pos in (preview, due):
+            self.assertEqual(pos["legs"], [dict(self.add, time=None)])
+        alert = dict(alert_type="ch_stop", price=10, detail="测试")
+        self.assertFalse(trades.record_chandelier_alert(live, self.add["date"], alert))
+        self.assertTrue(trades.record_chandelier_alert(due, self.day, alert))
+
+    def test_same_average_changed_buy_day_and_n_invalidate_pending_work(self):
+        row = trades.create_trade(self.uid, self.data)
+        tid = row["id"]
+        stale = trades.list_chandelier_positions()[0]
+        self.assertTrue(trades.save_chandelier_snapshot(tid, self.day, self.levels))
+        previous_close = trades.due_chandelier_closes(self.day)[0]
+        changed = trades.update_trade(self.uid, tid, {
+            "legs": [dict(self.add, date=self.day), self.sell, self.buy],
+        })
+        self.assertEqual(changed["entry_price"], row["entry_price"])
+        self.assertIsNone(changed["ch_asof"])
+        self.assertFalse(trades.save_chandelier_snapshot(tid, self.day, self.levels, expected=stale))
+        self.assertFalse(trades.record_chandelier_alert(previous_close, self.day, {"alert_type": "ch_stop"}))
+        self.assertTrue(trades.save_chandelier_snapshot(tid, self.day, self.levels, expected=changed))
+        updated = trades.update_trade(self.uid, tid, {"atr_n": 1})
+        self.assertEqual((updated["stop_loss"], updated["breakeven"]), (10.5, 12.6))
+        self.assertIsNone(updated["ch_asof"])
+        due = trades.due_chandelier_closes(self.day)[0]
+        self.assertEqual((due["atr_n"], due["stop_loss"], due["ch_stop"]), (1, 10.5, None))
+
+    def test_legacy_can_convert_either_way_then_opt_in(self):
+        old_model = trades.create_model("原模型", "", 5)
+        prices = dict(take_profit=15, breakeven=12, stop_loss=9)
+        legacy = trades.create_trade(self.uid, dict(self.data, model_id=old_model, **prices))
+        tid = legacy["id"]
+        trades.update_model(old_model, "原模型", "", exit_mode="chandelier")
+        self.assertFalse(trades.list_chandelier_positions())
+        self.assertEqual(trades.list_hold_expire_positions()[0]["id"], tid)
+        unchanged = trades.update_trade(self.uid, tid, {"name": "旧批次"})
+        self.assertEqual(tuple(unchanged[k] for k in prices), tuple(prices.values()))
+        simple = trades.update_trade(self.uid, tid, {"type": "simple"})
+        self.assertIsNone(simple["atr_n"])
+        batch = trades.update_trade(self.uid, tid, {"type": "batch", "legs": self.data["legs"]})
+        self.assertEqual((batch["atr_n"], batch["stop_loss"]), (None, 9))
+        migrated = trades.update_trade(self.uid, tid, {"atr_n": 0.5})
+        self.assertEqual((migrated["take_profit"], migrated["stop_loss"]), (None, 11.25))
+        for n in ("", None):
+            self._assert_value_error(trades.update_trade, self.uid, tid, {"atr_n": n}, sub="N")
+        self.assertTrue(trades.save_chandelier_snapshot(tid, self.day, self.levels))
+        normal = trades.update_trade(self.uid, tid, {"model_id": None})
+        for field in ("atr_n", "ch_entry_date", "ch_asof", "ch_close", "stop_loss", "breakeven"):
+            self.assertIsNone(normal[field], field)
+        self.assertFalse(trades.list_monitored_positions())
+
+    def test_weekly_binding_excludes_batches_and_pending_closes(self):
+        import weekly_store
+        row = trades.create_trade(self.uid, self.data)
+        self.assertTrue(trades.save_chandelier_snapshot(row["id"], self.day, self.levels))
+        weekly_store.configure(self.uid, {"strategy": "stock", "model_id": self.model})
+        self.assertFalse(trades.due_chandelier_closes(self.day))
+        self.assertFalse(trades.list_monitored_positions())
+        self.assertFalse(trades.list_chandelier_positions())
+        self.assertFalse(trades.save_chandelier_snapshot(row["id"], self.day, self.levels))
+        saved = trades.update_trade(self.uid, row["id"], {"atr_n": 0.9})
+        self.assertEqual(saved["weekly_strategy"], "stock")
+        for field in ("atr_n", "ch_entry_date", "ch_asof", "stop_loss", "breakeven"):
+            self.assertIsNone(saved[field])
+
+    def test_monitor_poll_does_not_load_legs_and_rebuilds_load_together(self):
+        for _ in range(3):
+            trades.create_trade(self.uid, self.data)
+        connect = trades.get_conn
+        queries = []
+
+        def traced_conn():
+            conn = connect()
+            conn.set_trace_callback(lambda sql: queries.append(sql) if "FROM trade_legs" in sql else None)
+            return conn
+
+        with mock.patch.object(trades, "get_conn", side_effect=traced_conn):
+            self.assertEqual(len(trades.list_monitored_positions()), 3)
+            self.assertEqual(queries, [])
+            pending = trades.list_chandelier_positions(pending_for=self.day)
+            self.assertEqual([len(p["legs"]) for p in pending], [3, 3, 3])
+            self.assertEqual(len(queries), 1)
+            for pos in pending:
+                self.assertTrue(trades.save_chandelier_snapshot(pos["id"], self.day, self.levels, expected=pos))
+            self.assertFalse(trades.list_chandelier_positions(pending_for=self.day))
+            self.assertEqual(len(queries), 1)
+            self.assertEqual(len(trades.due_chandelier_closes(self.day)), 3)
+            self.assertEqual(len(queries), 2)
 
 
 class TestRiskPricesAndMonitorAuth(TradesTestCase):

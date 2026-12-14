@@ -111,27 +111,40 @@ window.addEventListener('load', async () => {
   function annualLegend(value, color) {
     return legendReadouts().labels.some(label => label.text === `MA250 ${value}` && (!color || label.color === color));
   }
-  function annualTooltip(index, value, color) {
+  function candleTooltip(index) {
     STATE.hoveredGrid = 0;
     const tip = document.createElement('div');
     tip.innerHTML = STATE.chart.getOption().tooltip[0].formatter([{ dataIndex: index }]);
-    return [...tip.querySelectorAll('div')].some(el => el.textContent.includes(`MA250 ${value}`)
-      && (!color || el.querySelector(`span[style="color:${color}"]`)));
+    return tip;
+  }
+  function annualTooltip(index, value, color) {
+    return [...candleTooltip(index).querySelectorAll('.trade-tip-field')].some(el =>
+      el.textContent === `MA(250)＝${value}` && (!color || el.querySelector(`b[style="color:${color}"]`)));
   }
   if (window.top !== window && !window.frameElement.dataset.drill) {
     await waitFor(() => pointDates(STATE.draw.drawings[0]?.points || []) === continuedDates.join()
       && STATE.draw.polyNumbers === false,
       'reload continued drawing and segment setting');
     assert(isPhoneUi() && annualCheck().checked && ma250(), 'phone starts with its own annual MA enabled');
-    assert(annualLegend('10.1') && annualTooltip(0, '10.1'), 'phone shows the seeded annual MA readouts');
+    assert(annualLegend('10.1') && annualTooltip(0, '10.10'), 'phone shows the seeded annual MA readouts');
     assert(window.innerWidth === 390, '390px phone, got ' + window.innerWidth);
     document.getElementById('chk-chip').checked = true;
     STATE.chips = { buckets: [{ price: 10.1, weight: 1 }] };
     for (const bar of STATE.klineData.klines) {
-      Object.assign(bar, { ma5: 10.123, ma10: 10.234, ma20: 10.345 });
+      Object.assign(bar, { ma5: 10.123, ma10: 10.234, ma20: 10.345, atr14: 0.382, atr20: 0.415 });
     }
     STATE._maCache = null;
     updateChart(false);
+    const tip = candleTooltip(0);
+    tip.style.cssText = 'position:absolute;width:160px;white-space:normal;word-break:break-word';
+    document.body.append(tip);
+    const fields = [...tip.querySelectorAll('.trade-tip-field')];
+    assert(tip.textContent.includes('ATR(14)＝0.382 ｜ ATR(20)＝0.415'), 'both ATR windows in the mobile tooltip');
+    assert(fields.every(el => getComputedStyle(el).whiteSpace === 'nowrap'
+      && el.querySelector('b') && el.offsetWidth <= tip.clientWidth), 'mobile wraps only between fields');
+    const atrFields = fields.filter(el => el.textContent.startsWith('ATR('));
+    assert(atrFields[0].offsetTop < atrFields[1].offsetTop, 'narrow tooltip can wrap the ATR pair');
+    tip.remove();
     assert(STATE._chip, 'chips reduce the available legend width');
     const { labels, hoverBoxes } = legendReadouts();
     const ma5 = labels.find(label => label.text === 'MA5 10.123');
@@ -184,7 +197,7 @@ window.addEventListener('load', async () => {
         history_cursor: true, has_more: start > 0, history_end: start ? null : date(0), fields,
         warmup_closes: Array(start ? 249 : 0).fill(p),
         rows: Array.from({ length: count }, (_, i) =>
-          [date(start + i), p, p, p + 0.1, p - 0.1, p * 100, p, p, p, p * 100, atr, atr]) });
+          [date(start + i), p, p, p + 0.1, p - 0.1, p * 100, p, p, p, p * 100, atr, atr + i / 1000]) });
     };
     try {
       switchChart(etf);
@@ -199,13 +212,14 @@ window.addEventListener('load', async () => {
         assert(ma10.lineStyle.width === 1 && ma10.lineStyle.color === C().dailyMa10
           && width === 2 && color === C().annualMa && color !== ma10.lineStyle.color,
         'daily MA10 and MA250 have distinct colors and widths in ' + theme);
-        assert(annualLegend('1', color) && annualTooltip(0, '1', color), 'annual MA readouts match the curve color in ' + theme);
+        assert(annualLegend('1', color) && annualTooltip(0, '1.00', color), 'annual MA readouts match the curve color in ' + theme);
+        assert(candleTooltip(5).textContent.includes('ATR(14)＝0.050 ｜ ATR(20)＝0.055'), 'historical ATRs in ' + theme);
       }
       applyTheme(originalTheme);
       updateChart(true);
       annualCheck().click();
       loadConfig();
-      assert(!annualCheck().checked && !ma250() && !annualTooltip(0, '1'), 'saved desktop setting hides the annual MA');
+      assert(!annualCheck().checked && !ma250() && !annualTooltip(0, '1.00'), 'saved desktop setting hides the annual MA');
       const { annualMa, ...legacyConfig } = buildConfig();
       applyConfig(legacyConfig);
       assert(annualCheck().checked, 'older panel settings default to showing the annual MA');
@@ -213,10 +227,12 @@ window.addEventListener('load', async () => {
       updateChart(false);
 
       const last = STATE.klineData.klines.at(-1);
-      assert(applyServerBars([{ ...last, close: 1.5 }]), 'fixture changes the latest close');
+      assert(applyServerBars([{ ...last, close: 1.5, atr20: 0.444 }]), 'fixture changes the latest close and ATR20');
       requestBarPatchDraw();
       await waitFor(() => ma250().data.at(-1) === 1.002, 'live annual MA point');
       assert(annualLegend('1.002') && annualTooltip(299, '1.002'), 'live annual MA readouts use the patched close');
+      assert(candleTooltip(299).textContent.includes('ATR(20)＝0.444')
+        && candleTooltip(5).textContent.includes('ATR(20)＝0.055'), 'live ATR patch leaves earlier bars unchanged');
       applyServerBars([{ ...last, close: 1 }]);
       requestBarPatchDraw();
       await waitFor(() => ma250().data.at(-1) === 1, 'restore fixture close');

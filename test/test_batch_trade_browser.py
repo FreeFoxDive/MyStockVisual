@@ -19,6 +19,28 @@ BROWSER_TIMEOUT_SECONDS = 45
 
 
 class BatchTradeBrowserTest(unittest.TestCase):
+    def test_chandelier_batch(self):
+        first = {"id": 101, "side": "buy", "date": "2024-03-01", "price": 10, "quantity": 100}
+        batch = {
+            "id": 73, "type": "batch", "status": "open", "symbol": "600000.SH", "name": "离线样本",
+            "entry_date": first["date"], "entry_price": 12, "quantity": 100, "model_id": 1,
+            "exit_mode": "chandelier", "atr_n": 0.5, "stop_loss": 11.25, "breakeven": 12.3,
+            "legs": [first, {**first, "id": 102, "price": 14}, {**first, "id": 103, "price": 17, "side": "sell"}],
+        }
+        records = [batch,
+                   {**batch, "id": 74, "type": "simple", "legs": None, "entry_price": 10,
+                    "stop_loss": 9.25, "breakeven": 10.3},
+                   {**batch, "id": 75, "atr_n": None, "take_profit": 15, "stop_loss": 10, "breakeven": 12}]
+        self.run_page("batch_trade_browser.js", {
+            "auth/me": {"username": "offline"},
+            "models": [{"id": 1, "name": "吊灯", "active": True, "exit_mode": "chandelier"},
+                       {"id": 2, "name": "周频", "active": True, "exit_mode": "chandelier", "weekly_strategy": "stock"}],
+            "trade-reasons": {"entry": [], "exit": []},
+            "trades/stats": {"summary": {}, "series": {}, "open_positions": []},
+            "trades": {"trades": records, "total": len(records)},
+            "search": {"results": [{"name": batch["name"], "symbol": batch["symbol"]}]},
+        }, scenario="chandelier")
+
     def test_long_batch_review_and_save(self):
         legs = [{
             "id": i + 1000, "side": "buy" if i % 2 else "sell", "price": 10 + i / 100,

@@ -12,6 +12,11 @@ max(昨线, 截至昨天最高价−2.8N, 前 20 个有量交易日最低价) �
 """
 from __future__ import annotations
 
+if __package__:
+    from .monitor_format import display_price, md_symbol, md_text
+else:
+    from monitor_format import display_price, md_symbol, md_text
+
 STOP_MULT = 1.5
 GEM_STOP_FACTOR = 1.2
 TRAIL_MULT = 2.8
@@ -23,7 +28,7 @@ HOLD_MAX = 15
 
 REASON_TRAIL = "吊灯回撤"
 REASON_LOW = "20日新低"
-REASON_STOP = "仍是止损"
+REASON_STOP = "初始止损"
 REASON_BE = "保本"
 
 
@@ -152,15 +157,39 @@ def carry_forward(levels, previous) -> dict:
 
 
 def morning_lines(rows, when_text, heading="吊灯早盘") -> str:
-    """一条价位通知。rows 为已算好的持仓，字段见 compute_levels 加上 symbol/name。"""
-    lines = [f"## {heading} {when_text}", ""]
+    """快照只说明当日保护价。是否触发由成交行情或正式日 K 另行核对。"""
+    blocks = [f"### {heading} {when_text}", "**仅更新监控价位**，本条不判定是否触发止损。"]
     for r in rows:
-        arm = "开" if r["armed"] else "关"
-        extra = " 今日有成交则到期，待收盘确认" if r["expire"] else ""
-        lines.append(
-            f"- **{r['symbol']} {r.get('name') or ''}**: "
-            f"盘中止损{r['stop']:.2f} 保本{arm} "
-            f"收盘线{r['close']:.2f}({r['reason']}) "
-            f"持有{r['held']}日{extra}"
-        )
-    return "\n".join(lines)
+        lines = [f"**{md_symbol(r)}**"]
+        if r.get("pending"):
+            lines.extend(["**此前已触发退出，待开板**", f"原触发条件 {md_text(r['pending'])}"])
+        else:
+            if r["held"] == 0:
+                lines.append("**建仓当日不检查止损**，下一交易日起监控。")
+            elif r["expire"]:
+                lines.append(f"**今日有成交则持满 {r['held']} 日**，到期退出待收盘确认。")
+            else:
+                lines.append(f"今日有成交则为持仓第 **{r['held']} 日**")
+            if r.get("batch_price") is not None:
+                average = display_price(r["batch_price"])
+                lines.append(f"持仓成交均价 **{average}**")
+                basis = r.get("basis_entry")
+                if basis is not None and (r.get("added_today") or display_price(basis) != average):
+                    lines.append(f"当日监控基准 **{display_price(basis)}**")
+                if r.get("added_today"):
+                    lines.append("今日加仓，**新均价下一交易日生效**。")
+                elif basis is not None and display_price(basis) != average:
+                    lines.append("已按各笔成交日换算至当日价格。")
+            stop_name = "保本止损" if r["armed"] else "初始止损"
+            arm = "已启用" if r["armed"] else "未启用"
+            stop = display_price(r["stop"])
+            if r["held"] == 0:
+                lines.append(f"{stop_name}线 **{stop}** ｜ 保本{arm}")
+            else:
+                lines.append(f"盘中最低价 ≤ **{stop}** 触发{stop_name} ｜ 保本{arm}")
+            if r["close"] > r["stop"]:
+                lines.append(f"收盘价 ＜ **{display_price(r['close'])}** 确认退出（{md_text(r['reason'])}）")
+            else:
+                lines.append("收盘线与止损线相同，无额外价格条件。")
+        blocks.append("  \n".join(lines))
+    return "\n\n".join(blocks)

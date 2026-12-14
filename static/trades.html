@@ -244,7 +244,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
 #legs-list:empty { display: none; }
 .legs-editor { margin-top: 12px; }
 .legs-editor .legs-toolbar { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
-.legs-toolbar .hint { color: var(--text-secondary); font-size: 12px; align-self: center; }
+.legs-toolbar .hint, #t-ch-basis { color: var(--text-secondary); font-size: 12px; align-self: center; }
 .leg-row { border-bottom: 1px solid var(--border); font-size: 13px; }
 .leg-row:first-child { border-top: 1px solid var(--border); }
 .leg-row[open] { background: var(--bg-panel); }
@@ -651,7 +651,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
       </div>
       <div class="grid" id="chandelier-risk" style="display:none">
         <div>
-          <label>N（ATR） <span style="color:var(--up-text)">*</span></label>
+          <label for="t-atr-n">N（ATR） <span id="t-atr-required" style="color:var(--up-text)">*</span></label>
           <input type="number" id="t-atr-n" min="0" step="0.001" placeholder="买入时的 N" oninput="refreshChandelierPreview()">
         </div>
         <div>
@@ -662,6 +662,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
           <label>保本价</label>
           <input type="text" id="t-ch-be" readonly tabindex="-1">
         </div>
+        <div class="full hint" id="t-ch-basis" hidden></div>
       </div>
     </fieldset>
     <fieldset class="panel" id="repo-panel" style="display:none">
@@ -1257,10 +1258,29 @@ VisualMarketStore.watch(() => VisualMarketStore.store.last, (change) => {
     if (!state.stats) return;
     renderStatCards(state.stats.summary);
     renderTable();
+    refreshChandelierPrices();
     renderHoldChart();
     renderHoldModelTable();
   });
 });
+// 开盘后只重读待核验的交易列表，不重新订阅或请求行情。
+async function refreshChandelierPrices() {
+  const rows = state.trades;
+  if (!rows?.length || document.hidden || state.editingId || !canAutoRefresh()
+      || Date.now() - (state.lastChPriceCheck || 0) < 60000) return;
+  const today = todayISO();
+  if (!rows.some(t => t.status === 'open' && t.exit_mode === 'chandelier' && t.atr_n > 0
+      && (t.ch_entry_date || t.entry_date) < today && t.ch_asof
+      && t.ch_basis_verified !== undefined && !t.ch_basis_verified)) return;
+  const query = listQuery(), seq = state.tradesRequest;
+  state.lastChPriceCheck = Date.now();
+  try {
+    const data = await api('/api/trades' + query, { cache: 'no-store' });
+    if (state.trades !== rows || state.tradesRequest !== seq || state.editingId || listQuery() !== query) return;
+    showTrades(data);
+  } catch { /* 继续显示待核验，待后续行情到来再试。 */ }
+}
+
 async function refreshQuotes(fresh) {
   if (!state.stats) return;
   const symbols = [...(state.stats.open_positions || []).map(p => p.symbol),
@@ -1351,19 +1371,34 @@ function formatRiskPrices(t, curPrice) {
   }
   if (t && t.exit_mode === 'chandelier' && Number(t.atr_n) > 0) {
     const scale = Number(t.ch_entry_scale) || 1;
+    const today = todayISO();
+    const batch = t.type === 'batch' && t.status === 'open';
+    const opening = (t.ch_entry_date || t.entry_date) === today;
+    if (t.status === 'open' && !opening && t.ch_asof && t.ch_basis_verified !== undefined && !t.ch_basis_verified) {
+      return { html: '价格口径待核验', warn: false };
+    }
+    if (batch && (t.ch_entry_date || t.entry_date) < today && t.ch_asof !== today) {
+      return { html: '吊灯价位待更新<br>持仓成交均价 ' + fmtPrice(t.entry_price), warn: false };
+    }
     const rows = [
       ['N', t.atr_n * scale],
-      ['初始止损', t.stop_loss * scale],
-      ['保本价', t.breakeven * scale],
+      ['初始止损', t.ch_initial_stop ?? t.stop_loss * scale],
+      ['保本价', t.ch_breakeven ?? t.breakeven * scale],
     ];
+    if (batch && t.ch_basis_entry != null) rows.unshift(['监控基准', t.ch_basis_entry]);
     const html = rows.map(([label, val]) =>
       `<span class="k">${label}</span>${fmtPrice(val)}`).join('<br>');
-    const today = todayISO();
-    let line = '';
+    if (t.status === 'open' && opening) {
+      return { html: '试算价（建仓当日不检查止损）<br>' + html, warn: riskSetStatus(t) !== 'ok' };
+    }
+    let line = t.type === 'batch' && t.status === 'closed' ? '<br>已平仓' : '';
     if (t.status === 'open' && t.ch_asof && t.ch_asof <= today && t.ch_close > 0) {
+      const stop = t.ch_stop ?? (t.ch_armed ? t.breakeven : t.stop_loss) * scale;
+      const reason = t.ch_close <= stop || t.ch_reason === '仍是止损' ? '与止损线相同' : t.ch_reason;
       line = `<br><span class="k">收盘线</span>${fmtPrice(t.ch_close)}`
-        + (t.ch_reason ? ` ${escHtml(t.ch_reason)}` : '')
+        + (reason ? ` ${escHtml(reason)}` : '')
         + (t.ch_asof < today ? `（沿用 ${escHtml(t.ch_asof)}）` : '');
+      if (t.ch_armed != null) line += Number(t.ch_armed) ? '<br>保本已启用' : '<br>保本未启用';
     }
     return { html: html + line, warn: riskSetStatus(t) !== 'ok' };
   }
@@ -1402,6 +1437,7 @@ const CH_STOP_MULT = 1.5;
 const CH_GEM_FACTOR = 1.2;
 const CH_BE_OFFSET_N = 0.6;
 const CH_BE_FRICTION = 0.004;
+const CH_BATCH_TIMING = '已有底仓时，当日加仓后的均价仅供试算，下一交易日起用于吊灯监控。';
 
 function selectedTradeModel() {
   const id = document.getElementById('t-model').value;
@@ -1417,7 +1453,15 @@ function legacyModelTrade() {
 
 function isChandelierTrade() {
   const m = selectedTradeModel();
-  return !!(m && !m.weekly_strategy && m.exit_mode === 'chandelier' && legacyModelTrade()?.type !== 'batch');
+  return !!(m && !m.weekly_strategy && m.exit_mode === 'chandelier');
+}
+
+function collectTradeRisk() {
+  if (!isChandelierTrade()) return collectRiskPrices();
+  const atr_n = document.getElementById('t-atr-n').value.trim() || null;
+  // 旧批次切换吊灯模型前已设置的三价，未启用 N 时仍可编辑。
+  if (!atr_n && legacyModelTrade()?.type === 'batch') return {atr_n, ...collectRiskPrices()};
+  return {atr_n};
 }
 
 function chandelierGem(symbol) {
@@ -1439,11 +1483,14 @@ function onTradeModelChange() {
 
 function refreshChandelierPreview() {
   const on = isChandelierTrade();
+  const legacy = on && legacyModelTrade();
+  const nInput = document.getElementById('t-atr-n');
+  const legacyPrices = legacy?.type === 'batch' && !nInput.value;
   const weekly = selectedTradeModel()?.weekly_strategy;
   const classic = document.getElementById('classic-risk');
   const ch = document.getElementById('chandelier-risk');
   const legend = document.getElementById('risk-legend');
-  if (classic) classic.style.display = on || weekly ? 'none' : '';
+  if (classic) classic.style.display = (on && !legacyPrices) || weekly ? 'none' : '';
   if (ch) ch.style.display = on ? '' : 'none';
   if (weekly) {
     legend.textContent = '周频策略 · 只需登记真实成交，收盘脚本计算风控';
@@ -1451,16 +1498,24 @@ function refreshChandelierPreview() {
   }
   if (legend) {
     legend.textContent = on
-      ? (legacyModelTrade() ? '原持仓沿用原风控，填写 N 可启用吊灯' : '吊灯（填 N，初始止损和保本价自动算出）')
+      ? (legacy ? 'N 留空沿用原风控，填写 N 启用吊灯' : '吊灯（填 N，初始止损和保本价自动算出）')
       : '风控价格（可选，须三个都填或都空）';
   }
   if (!on) return;
-  const entry = parseFloat(document.getElementById('t-entry-price').value);
-  const n = parseFloat(document.getElementById('t-atr-n').value);
+  document.getElementById('t-atr-required').hidden = !!legacy;
+  const batch = document.querySelector('input[name="t-type"]:checked').value === 'batch';
+  const position = batch ? BatchTradeReview.batchPosition(state.legs) : null;
+  const basis = document.getElementById('t-ch-basis');
+  basis.hidden = !batch;
+  basis.textContent = !position ? '请补全成交明细并核对买卖顺序'
+    : position.quantity ? `持仓成交均价 ${position.entry_price} 元（不含费用，减仓不改变均价）。${CH_BATCH_TIMING}`
+    : `平仓前成交均价 ${position.entry_price} 元（不含费用），已平仓，不触发吊灯监控`;
+  const entry = batch ? position?.entry_price : parseFloat(document.getElementById('t-entry-price').value);
+  const n = Number(nInput.value);
   const sym = state.selectedSymbol && state.selectedSymbol.symbol;
   const stopEl = document.getElementById('t-ch-stop');
   const beEl = document.getElementById('t-ch-be');
-  if (!(entry > 0) || !(n > 0)) {
+  if (!(entry > 0) || !(n > 0) || !Number.isFinite(n)) {
     if (stopEl) stopEl.value = '';
     if (beEl) beEl.value = '';
     return;
@@ -2453,7 +2508,6 @@ function openModal(id) {
   if (t) state.selectedSymbol = { symbol: t.symbol, name: t.name };
 
   onTypeChange();
-  refreshChandelierPreview();
   // 新记录以空批次为基准；从已有单笔切为批次时，核对页也要列出类型变更。
   state.batchBaseline = batchReviewSnapshot(t ? (t.type || 'simple') : 'batch');
   updateBatchReviewButton();
@@ -2501,7 +2555,6 @@ function onTypeChange() {
   document.getElementById('risk-panel').style.display = repo ? 'none' : '';
   document.getElementById('repo-panel').style.display = repo ? '' : 'none';
   document.getElementById('t-model-wrap').style.display = repo ? 'none' : '';
-  if (!repo) refreshChandelierPreview();
   document.querySelector('.autocomplete').style.display = repo ? 'none' : '';
   if (batch) {
     seedLegsFromSimple();
@@ -2510,6 +2563,7 @@ function onTypeChange() {
     onRepoTermsChange();
   } else {
     onStatusChange();
+    refreshChandelierPreview();
   }
   if (converting) updateBatchReviewButton();
 }
@@ -2656,6 +2710,7 @@ function setLegField(idx, field, value) {
   if (['price', 'quantity', 'date', 'time'].includes(field)) {
     const summary = document.querySelector(`#legs-list [data-leg-index="${idx}"] > summary`);
     summary.innerHTML = legSummaryHtml(leg, idx);
+    refreshChandelierPreview();
   }
   if (field === 'quantity') updateLegsSummary();
 }
@@ -2782,6 +2837,7 @@ function renderLegs() {
   list.innerHTML = state.legs.map(legRowHtml).join('');
   list.scrollTop = scrollTop;
   updateLegsSummary();
+  refreshChandelierPreview();
   updateBatchReviewButton();
 }
 
@@ -2853,7 +2909,7 @@ function batchReviewSnapshot(type, legs = state.legs) {
     name: state.selectedSymbol?.name || '',
     model_id: model.value,
     model_label: model.selectedOptions[0]?.textContent || '',
-    ...collectRiskPrices(),
+    ...collectTradeRisk(),
     legs: legs.map((leg, i) => {
       // 删除和新增都会改变数组下标；核对时始终用同一笔草稿的标识匹配。
       const draft = state.legs[i];
@@ -2886,6 +2942,9 @@ function reviewOrSubmitTrade(body) {
   if (!changes.length) {
     document.getElementById('batch-review-btn').disabled = true;
     return;
+  }
+  if (body.type === 'batch' && body.atr_n && BatchTradeReview.batchPosition(body.legs)?.quantity > 0) {
+    changes[0].lines.push(CH_BATCH_TIMING);
   }
   BatchTradeReview.render(changes, document.getElementById('batch-changes'));
   state.batchReviewedBody = body;
@@ -2976,16 +3035,19 @@ async function saveTrade() {
 
   const modelId = document.getElementById('t-model').value;
   const chandelier = isChandelierTrade();
-  const risk = collectRiskPrices();
-  if (chandelier && type === 'batch') { err('吊灯模型只支持单笔交易'); return; }
-  if (!chandelier) {
+  const risk = collectTradeRisk();
+  if ('take_profit' in risk) {
     const riskErr = validateRiskPrices(risk);
     if (riskErr) { err(riskErr); return; }
-  } else {
-    const n = document.getElementById('t-atr-n').value.trim();
-    if (!(Number(n) > 0) && !(n === '' && legacyModelTrade()?.type === 'simple')) { err('请填写 N'); return; }
-    const entryPx = parseFloat(document.getElementById('t-entry-price').value);
-    if (!(entryPx > 0)) { err('请填写买入价'); return; }
+  }
+  if (chandelier) {
+    const n = Number(risk.atr_n);
+    if (!(risk.atr_n === null && legacyModelTrade()) && !(Number.isFinite(n) && n > 0)) {
+      err('请填写大于 0 的 N'); return;
+    }
+    if (type === 'simple' && !(Number(document.getElementById('t-entry-price').value) > 0)) {
+      err('请填写买入价'); return;
+    }
   }
 
   let body;
@@ -3022,7 +3084,7 @@ async function saveTrade() {
       entry_reason: entryReason,
       entry_note: document.getElementById('t-entry-note').value.trim(),
       model_id: modelId ? parseInt(modelId, 10) : null,
-      ...(chandelier ? { atr_n: document.getElementById('t-atr-n').value.trim() || null } : risk),
+      ...risk,
     };
     if (status === 'closed') {
       body.exit_price = parseFloat(document.getElementById('t-exit-price').value);

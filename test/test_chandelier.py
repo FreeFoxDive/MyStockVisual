@@ -37,7 +37,7 @@ class LevelTests(unittest.TestCase):
         )
         self.assertFalse(levels["armed"])
         self.assertEqual(levels["stop"], 9.25)
-        self.assertEqual(levels["reason"], "仍是止损")
+        self.assertEqual(levels["reason"], "初始止损")
         self.assertEqual(levels["held"], 1)
         self.assertFalse(levels["expire"])
 
@@ -121,12 +121,33 @@ class LevelTests(unittest.TestCase):
             "stop": 9.25, "armed": False, "close": 9.5,
             "reason": "20日新低", "held": 3, "expire": False,
         }], "2026-11-18 09:05")
-        self.assertIn("盘中止损9.25", text)
-        self.assertIn("保本关", text)
-        self.assertIn("收盘线9.50(20日新低)", text)
-        self.assertIn("持有3日", text)
+        self.assertIn("盘中最低价 ≤ **9.25** 触发初始止损", text)
+        self.assertIn("保本未启用", text)
+        self.assertIn("收盘价 ＜ **9.50** 确认退出（20日新低）", text)
+        self.assertIn("持仓第 **3 日**", text)
         self.assertNotIn("止盈", text)
         self.assertNotIn("量比", text)
+
+    def test_catchup_on_entry_day_is_only_a_level_update(self):
+        text = chandelier.morning_lines([{
+            "symbol": "600600.SH", "name": "青岛啤酒", "stop": 57.27, "armed": False,
+            "close": 57.27, "reason": "仍是止损", "held": 0, "expire": False,
+        }], "2026-12-14 16:56", "吊灯补算")
+        for phrase in ("仅更新监控价位", "青岛啤酒（600600.SH）", "建仓当日不检查止损",
+                       "下一交易日起监控", "初始止损线 **57.27**", "收盘线与止损线相同"):
+            self.assertIn(phrase, text)
+        self.assertEqual(text.count("57.27"), 1)
+        self.assertNotIn("仍是止损", text)
+        self.assertNotIn("已触发", text)
+
+    def test_pending_exit_has_priority_over_updated_lines(self):
+        text = chandelier.morning_lines([{
+            "symbol": "000001.SZ", "name": "测试", "stop": 9.20, "close": 9.60,
+            "pending": "初始止损线 9.25", "held": 4, "armed": False, "expire": False,
+        }], "2026-11-18 09:05")
+        self.assertIn("此前已触发退出，待开板", text)
+        self.assertIn("初始止损线 9.25", text)
+        self.assertNotIn("9.60", text)
 
 
 class AlertTests(unittest.TestCase):
@@ -182,7 +203,7 @@ class AlertTests(unittest.TestCase):
         due = self._pos(ch_expire=1, ch_held=15, ch_close=9.25, ch_reason="仍是止损")
         exp = monitor.evaluate_chandelier_close(due, 10.5, datetime(2026, 11, 18, 14, 54))
         self.assertEqual(exp[0]["alert_type"], "ch_close_1454")
-        self.assertIn("15日", exp[0]["detail"])
+        self.assertIn("15 日", exp[0]["detail"])
         self.assertIn("待最终收盘价确认", exp[0]["detail"])
 
     def test_classic_position_unchanged(self):
@@ -323,13 +344,18 @@ class TradeSaveTests(unittest.TestCase):
         self.assertIsNone(row["take_profit"])
         self.assertEqual(row["atr_n"], 0.5)
         self.assertEqual(row["exit_mode"], "chandelier")
-        with self.assertRaises(trades.TradeValidationError):
-            trades.create_trade(uid, {
-                "type": "batch", "symbol": "000001.SZ", "name": "平安银行",
+        bars = {day: {"volume": 100, "low": 9, "high": 14} for day in ("2026-11-16", "2026-11-17")}
+        with mock.patch("market.get_daily_bars", return_value=bars):
+            batch = trades.create_trade(uid, {
+                "type": "batch", "symbol": "000002.SZ", "name": "批次样例",
                 "model_id": mid, "atr_n": 0.5,
-                "legs": [{"side": "buy", "price": 10, "quantity": 100,
-                          "date": "2026-11-17", "reason": "其他"}],
+                "legs": [{"side": "buy", "price": 13, "quantity": 200, "date": "2026-11-17"},
+                         {"side": "buy", "price": 10, "quantity": 100, "date": "2026-11-16"}],
             })
+        self.assertEqual(batch["entry_price"], 12.)
+        self.assertEqual(batch["stop_loss"], 11.25)
+        self.assertEqual(batch["breakeven"], 12.3)
+        self.assertIsNone(batch["take_profit"])
 
     def test_morning_writes_snapshot_once(self):
         mid = trades.create_model("吊灯", "", None, "chandelier")
@@ -433,7 +459,8 @@ class TradeSaveTests(unittest.TestCase):
         self.assertEqual(saved["ch_asof"], "2026-11-18")
         self.assertEqual(saved["ch_close"], 9.6)
         self.assertEqual(note.call_count, 1)
-        self.assertEqual(note.call_args[0][0], "吊灯补算")
+        self.assertEqual(note.call_args[0][0], "吊灯补算 · 价位更新")
+        self.assertIn("本条不判定是否触发止损", note.call_args[0][1])
 
     def test_catch_up_retries_a_failure_after_five_minutes(self):
         mid = trades.create_model("吊灯", "", None, "chandelier")
@@ -459,6 +486,22 @@ class TradeSaveTests(unittest.TestCase):
                 monitor.catch_up_chandelier(now, fetch_bars=boom, notify=False)
         self.assertEqual(calls["n"], 2)
         monitor._ch_retry_at.clear()
+
+    def test_legacy_position_without_protection_prompts_for_n(self):
+        mid = trades.create_model("旧模型", "", 15, "")
+        uid = trades.create_user("alice", "secret123", is_admin=True)
+        trades.create_trade(uid, {
+            "symbol": "000001.SZ", "name": "平安银行", "status": "open",
+            "entry_price": 10, "quantity": 100, "entry_date": "2026-11-16",
+            "entry_reason": "其他", "model_id": mid,
+        })
+        trades.update_model(mid, "旧模型", "", 15, "chandelier")
+        with mock.patch.object(monitor.notify_mod, "notify") as send:
+            monitor.check_risk_missing(datetime(2026, 11, 18, 9, 5))
+        msg = send.call_args.args[1]
+        self.assertIn("【吊灯未启用】", msg)
+        self.assertIn("填写 N（ATR）启用吊灯监控", msg)
+        self.assertNotIn("补全止盈价", msg)
 
     def test_model_switched_on_keeps_legacy_hold_expire(self):
         mid = trades.create_model("旧模型", "", 15, "")

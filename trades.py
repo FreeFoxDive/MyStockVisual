@@ -178,14 +178,17 @@ CREATE TABLE IF NOT EXISTS trades (
     stop_loss    REAL,                    -- 建议止损价, 可空
     breakeven    REAL,                    -- 建议保本价, 可空
     atr_n        REAL,                    -- 吊灯 N (ATR), 仅吊灯模型
+    ch_entry_date TEXT,                   -- 批次当前连续持仓首日，entry_date 仍为历史首买日
+    batch_basis_key TEXT,                 -- 多笔买入的吊灯成本口径，防止同均价异日期的快照串用
     ch_asof      TEXT,                    -- 吊灯当日快照日期
     ch_stop      REAL,                    -- 当日盘中止损
     ch_armed     INTEGER,                 -- 保本已开 1/0
     ch_close     REAL,                    -- 当日收盘线
-    ch_reason    TEXT,                    -- 吊灯回撤 / 20日新低 / 仍是止损 / 保本
+    ch_reason    TEXT,                    -- 吊灯回撤 / 20日新低 / 初始止损 / 保本
     ch_held      INTEGER,                 -- 含今日的有量持有天数
     ch_expire    INTEGER,                 -- 今日是第 15 个有量交易日
     ch_entry_scale REAL,                  -- 原成交价换至快照价位口径的倍率
+    ch_basis_entry REAL,                  -- 开盘时持仓均价（逐笔换至快照价格口径）
     ch_reference_close REAL,              -- 上一有量交易日收盘（与快照同一口径）
     ch_basis_verified INTEGER,            -- 当日真实行情已核对快照的价格口径
     ch_pending   TEXT,                    -- 跌停封板时已触发的退出原因，开板提醒后清空
@@ -455,6 +458,8 @@ def init_db(db_path=None):
             ("entry_time", "TEXT"),
             ("exit_time", "TEXT"),
             ("atr_n", "REAL"),
+            ("ch_entry_date", "TEXT"),
+            ("batch_basis_key", "TEXT"),
             ("ch_asof", "TEXT"),
             ("ch_stop", "REAL"),
             ("ch_armed", "INTEGER"),
@@ -463,6 +468,7 @@ def init_db(db_path=None):
             ("ch_held", "INTEGER"),
             ("ch_expire", "INTEGER"),
             ("ch_entry_scale", "REAL"),
+            ("ch_basis_entry", "REAL"),
             ("ch_reference_close", "REAL"),
             ("ch_basis_verified", "INTEGER"),
             ("ch_pending", "TEXT"),
@@ -1318,6 +1324,13 @@ def create_model(name, description, hold_days=None, exit_mode=""):
         conn.close()
 
 
+_RESET_CH_SNAPSHOT = (
+    "UPDATE trades SET ch_asof=NULL, ch_stop=NULL, ch_armed=NULL, "
+    "ch_close=NULL, ch_reason=NULL, ch_held=NULL, ch_expire=NULL, ch_pending=NULL, ch_pending_day=NULL, "
+    "ch_entry_scale=NULL, ch_basis_entry=NULL, ch_reference_close=NULL, ch_basis_verified=NULL "
+)
+
+
 def update_model(model_id, name, description, hold_days=_UNSET, exit_mode=_UNSET):
     """更新模型名称/描述/推荐持仓日/退出方式。模型不存在返回 False；启用中重名抛 ValueError。
 
@@ -1340,6 +1353,13 @@ def update_model(model_id, name, description, hold_days=_UNSET, exit_mode=_UNSET
     args.append(model_id)
     conn = get_conn()
     try:
+        if exit_mode is not _UNSET:
+            # 保留录入的 N，切换退出方式时使旧快照、待开板状态和收盘检查失效。
+            conn.execute(
+                _RESET_CH_SNAPSHOT + "WHERE status='open' AND model_id=? AND atr_n>0 "
+                "AND EXISTS (SELECT 1 FROM models WHERE id=? AND exit_mode != ?)",
+                (model_id, model_id, _parse_exit_mode(exit_mode)),
+            )
         cur = conn.execute(
             f"UPDATE models SET {', '.join(sets)} WHERE id=?",
             args,
@@ -1890,7 +1910,9 @@ def _chandelier_prices(merged, symbol):
         return None, "吊灯模型必须填写 N"
     try:
         n = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return None, "N 无效"
+    if isinstance(raw, bool) or not math.isfinite(n):
         return None, "N 无效"
     if n <= 0:
         return None, "N 必须大于 0"
@@ -1899,7 +1921,7 @@ def _chandelier_prices(merged, symbol):
     except (TypeError, ValueError):
         return None, "买入价无效"
     stop = chandelier.initial_stop(entry, n, symbol)
-    if stop <= 0:
+    if not math.isfinite(stop) or stop <= 0:
         return None, "初始止损必须大于 0"
     return {
         "atr_n": n,
@@ -1946,7 +1968,61 @@ def _parse_risk_prices(merged, enforce=True):
     return result, None
 
 
-def _clean_batch(data, existing=None):
+def _apply_trade_risk(clean, merged, data, existing, *, weekly, entry_price):
+    """单笔与批次共用风控校验。批次的价格只来自成交明细。"""
+    mode = "" if weekly else model_exit_mode(clean["model_id"])
+    clean["exit_mode"] = mode
+    # 模型可在持仓创建后启用吊灯。同模型旧记录（含互转）允许继续沿用原风控，
+    # 一旦填写 N 则迁入吊灯，不允许清空 N 退回旧模式。
+    legacy = (existing and existing.get("model_id") == clean["model_id"]
+              and existing.get("atr_n") is None and merged.get("atr_n") in (None, ""))
+    if mode == "chandelier" and not legacy:
+        prices, err = _chandelier_prices({**merged, "entry_price": entry_price}, clean["symbol"])
+    else:
+        if existing and existing.get("atr_n") is not None:
+            # 离开吊灯后不继承由 N 推算的价格，只接受本次明确填写的普通风控。
+            merged.update({k: data.get(k) for k in _RISK_KEYS})
+        enforce = existing is None or any(k in data for k in _RISK_KEYS)
+        prices, err = _parse_risk_prices(merged, enforce=enforce)
+        clean["atr_n"] = None
+    if not err:
+        clean.update(prices)
+    return err
+
+
+def batch_position(legs, *, ordered=False):
+    """按成交顺序滚动，返回余量、末次持仓均价及该轮明细。监控已排序时传 ordered=True。"""
+    if not ordered:
+        legs = _ordered_batch_legs(legs)
+    held = cycle_start = 0
+    cost_total = avg = 0.0
+    for i, leg in enumerate(legs):
+        qty = leg["quantity"]
+        if leg["side"] == "buy":
+            if not held:
+                cycle_start = i
+            cost_total += leg["price"] * qty
+            held += qty
+            avg = cost_total / held
+        else:
+            if qty > held:
+                raise ValueError("卖出数量超过当前持仓")
+            held -= qty
+            cost_total = avg * held
+    return held, round(avg, 4), legs[cycle_start:]
+
+
+def _batch_basis_key(cycle):
+    """仅多笔买入需要额外校验复权口径。末次买入后的减仓不改变均价。"""
+    last_buy = max(i for i, leg in enumerate(cycle) if leg["side"] == "buy")
+    if not last_buy:
+        return None
+    basis = [(leg["date"], leg["price"], leg["quantity"]) if leg["side"] == "buy"
+             else (-leg["quantity"],) for leg in cycle[:last_buy + 1]]
+    return hashlib.sha256(json.dumps(basis).encode()).hexdigest()
+
+
+def _clean_batch(data, existing=None, *, weekly=False):
     """校验并规范化批次交易 (type='batch')。返回 (clean_dict, error_msg)。
 
     入库顺序为笔数第1…第N (API 数组先反转); 超卖仅用日期时间副本滚动校验;
@@ -1956,7 +2032,7 @@ def _clean_batch(data, existing=None):
     if existing:
         merged.update(existing)
     for k, v in data.items():
-        if v is not None or k == "model_id" or k in _RISK_KEYS:
+        if v is not None or k in ("model_id", "atr_n") or k in _RISK_KEYS:
             merged[k] = v
 
     def s(v):
@@ -1999,7 +2075,7 @@ def _clean_batch(data, existing=None):
             price = float(leg.get("price"))
         except (TypeError, ValueError):
             return None, f"第{leg_no}笔价格无效"
-        if price <= 0:
+        if not math.isfinite(price) or price <= 0:
             return None, f"第{leg_no}笔价格必须大于 0"
         try:
             qty = int(leg.get("quantity"))
@@ -2051,21 +2127,12 @@ def _clean_batch(data, existing=None):
     # 理由展示与入库均按笔数, 不按日期/时间重排 (同日同时也保持笔数).
     # 超卖/持仓滚动仍按实际日期时间校验.
     legs.reverse()
-    held = 0
-    cost_total = 0.0
-    for leg in _ordered_batch_legs(legs):
-        if leg["side"] == "buy":
-            held += leg["quantity"]
-            cost_total += leg["price"] * leg["quantity"]
-        else:
-            if leg["quantity"] > held:
-                return None, "卖出数量超过当前持仓"
-            avg = cost_total / held if held else 0.0
-            held -= leg["quantity"]
-            cost_total = held * avg
+    try:
+        held, avg_cost, cycle = batch_position(legs)
+    except ValueError:
+        return None, "卖出数量超过当前持仓"
 
     status = "closed" if held == 0 else "open"
-    avg_cost = cost_total / held if held else 0.0
     first_buy = next(l for l in legs if l["side"] == "buy")
     sells = [l for l in legs if l["side"] == "sell"]
     # 买入/卖出理由字段均以该侧笔数最前一笔为准
@@ -2080,7 +2147,7 @@ def _clean_batch(data, existing=None):
         "type": "batch",
         "legs": legs,
         "status": status,
-        "entry_price": round(avg_cost, 4),
+        "entry_price": avg_cost if held else 0.0,
         "quantity": held,
         "entry_date": min(leg["date"] for leg in legs if leg["side"] == "buy"),
         "exit_price": None,
@@ -2090,11 +2157,13 @@ def _clean_batch(data, existing=None):
         "exit_reason": first_sell.get("reason") if first_sell else None,
         "exit_note": first_sell.get("note") if first_sell else None,
     }
-    enforce_risk = existing is None or any(k in data for k in _RISK_KEYS)
-    prices, err = _parse_risk_prices(merged, enforce=enforce_risk)
+    # 平仓仍保留平仓前的初始风控价，账面持仓均价和数量照旧归零。
+    err = _apply_trade_risk(clean, merged, data, existing, weekly=weekly, entry_price=avg_cost)
     if err:
         return None, err
-    clean.update(prices)
+    if clean["atr_n"] is not None:
+        clean["ch_entry_date"] = cycle[0]["date"]
+        clean["batch_basis_key"] = _batch_basis_key(cycle)
     return clean, None
 
 
@@ -2118,16 +2187,13 @@ def _clean(data, existing=None, *, user_id=None):
         # 周频 ATR 和止损线由收盘脚本维护，不接收隐藏表单中的三价。
         data = {**data, **dict.fromkeys(_RISK_KEYS), "atr_n": None}
     if ttype == "batch":
-        legacy_batch = existing and existing.get("type") == "batch" and existing.get("model_id") == mid_i
-        if not weekly and mid_i is not None and model_exit_mode(mid_i) == "chandelier" and not legacy_batch:
-            return None, "吊灯模型只支持单笔交易"
-        return _clean_batch(data, existing)
+        return _clean_batch(data, existing, weekly=weekly)
 
     merged = {}
     if existing:
         merged.update(existing)
     for k, v in data.items():
-        if v is not None or k in ("model_id", "entry_time", "exit_time") or k in _RISK_KEYS:
+        if v is not None or k in ("model_id", "entry_time", "exit_time", "atr_n") or k in _RISK_KEYS:
             merged[k] = v
 
     def s(v):
@@ -2201,28 +2267,9 @@ def _clean(data, existing=None, *, user_id=None):
         "model_id": model_id,
     }
 
-    exit_mode = "" if weekly else model_exit_mode(model_id)
-    clean["exit_mode"] = exit_mode
-    # 模型可在持仓创建之后启用吊灯。原仓仍按原风控，可照常登记卖出，
-    # 也可通过填写 N 迁入吊灯；新建仓与主动换入吊灯模型仍须填写 N。
-    legacy = (existing and existing.get("type") == "simple" and
-              existing.get("model_id") == model_id and existing.get("atr_n") is None and
-              merged.get("atr_n") in (None, ""))
-    if exit_mode == "chandelier" and not legacy:
-        prices, err = _chandelier_prices(merged, symbol)
-        if err:
-            return None, err
-        clean.update(prices)
-    else:
-        if existing and existing.get("atr_n") is not None and exit_mode != "chandelier":
-            # 原止损/保本是由 N 派生的。切回普通模式时以本次填写的风控三价为准。
-            merged.update({k: data.get(k) for k in _RISK_KEYS})
-        enforce_risk = existing is None or any(k in data for k in _RISK_KEYS)
-        prices, err = _parse_risk_prices(merged, enforce=enforce_risk)
-        if err:
-            return None, err
-        clean.update(prices)
-        clean["atr_n"] = None
+    err = _apply_trade_risk(clean, merged, data, existing, weekly=weekly, entry_price=entry_price)
+    if err:
+        return None, err
 
     if status == "closed":
         try:
@@ -2541,14 +2588,45 @@ def _row_to_dict(row, fee_config=None):
     return d
 
 
+def _chandelier_entry_date(row):
+    return row.get("ch_entry_date") or row.get("entry_date")
+
+
 def _chandelier_snapshot_stale(existing, clean):
-    """买入价、N、模型、代码或买入日变了，当日吊灯快照作废。"""
+    """按当前持仓的起点和成本口径判断。只减仓或改备注时沿用已核验快照。"""
     if not existing:
         return False
-    for key in ("entry_price", "atr_n", "model_id", "symbol", "entry_date"):
+    for key in ("atr_n", "model_id", "symbol", "status"):
         if existing.get(key) != clean.get(key):
             return True
-    return False
+    entry = _chandelier_entry_date(existing)
+    if entry != _chandelier_entry_date(clean):
+        return True
+    if all(existing.get(k) == clean.get(k) for k in ("entry_price", "batch_basis_key")):
+        return False
+    # 当日加仓不改变已生效的盘中线和收盘核对，保留已触发的待开板状态。
+    asof = existing.get("ch_asof")
+    if asof and entry < asof and clean.get("type") == "batch" and clean.get("atr_n"):
+        def opening_basis(row):
+            if row["type"] != "batch":
+                return (row["entry_price"], None)
+            legs = [leg for leg in row["legs"] if leg["date"] < asof]
+            held, avg, cycle = batch_position(legs)
+            return (avg, _batch_basis_key(cycle)) if held else None
+        return opening_basis(existing) != opening_basis(clean)
+    return True
+
+
+def _batch_snapshot_prices(row):
+    """前端展示快照日的有效线，不能整批套用首买日的换算倍率。"""
+    if (row.get("type") != "batch" or not row.get("ch_basis_entry")
+            or not row.get("atr_n") or not row.get("symbol")):
+        return
+    import chandelier
+    entry = row["ch_basis_entry"]
+    n = row["atr_n"] * (row.get("ch_entry_scale") or 1)
+    row["ch_initial_stop"] = chandelier.initial_stop(entry, n, row["symbol"])
+    row["ch_breakeven"] = chandelier.breakeven_price(entry, n)
 
 
 def _attach_hold_days(records, user_id):
@@ -2578,6 +2656,10 @@ def _attach_hold_days(records, user_id):
             continue
         d["hold_days"] = hold_map.get(mid) if mid else None
         d["exit_mode"] = mode_map.get(mid, "") if mid else ""
+        if d.get("atr_n") and d["exit_mode"] != "chandelier" and d.get("status") == "open":
+            # 停用吊灯后原派生价仍保存在库中，不能用作普通风控价。
+            d.update(dict.fromkeys(_RISK_KEYS))
+        _batch_snapshot_prices(d)
     return records
 
 
@@ -2596,9 +2678,9 @@ def get_trade(user_id, tid):
 
 _CHART_TRADE_FIELDS = (
     "id", "type", "status", "entry_date", "exit_date", "entry_price", "exit_price", "quantity",
-    "entry_time", "exit_time",
+    "entry_time", "exit_time", "ch_entry_date",
     "model_id", "atr_n", "take_profit", "breakeven", "stop_loss", "ch_asof", "ch_stop",
-    "ch_armed", "ch_close", "ch_reason", "ch_held", "ch_entry_scale", "ch_basis_verified",
+    "ch_armed", "ch_close", "ch_reason", "ch_held", "ch_entry_scale", "ch_basis_entry", "ch_basis_verified",
 )
 
 
@@ -2759,8 +2841,8 @@ def try_create_trade(user_id, data):
             "INSERT INTO trades(user_id, symbol, name, status, entry_price, exit_price, "
             "quantity, entry_date, exit_date, entry_reason, entry_note, exit_reason, "
             "exit_note, model_id, type, take_profit, stop_loss, breakeven, atr_n, repo_days, "
-            "entry_time, exit_time, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "entry_time, exit_time, ch_entry_date, batch_basis_key, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 user_id, clean["symbol"], clean["name"], clean["status"],
                 clean["entry_price"], clean["exit_price"], clean["quantity"],
@@ -2770,6 +2852,7 @@ def try_create_trade(user_id, data):
                 clean.get("take_profit"), clean.get("stop_loss"), clean.get("breakeven"),
                 clean.get("atr_n"), clean.get("repo_days"),
                 clean.get("entry_time"), clean.get("exit_time"),
+                clean.get("ch_entry_date"), clean.get("batch_basis_key"),
                 now, now,
             ),
         )
@@ -2803,7 +2886,8 @@ def try_update_trade(user_id, tid, data):
             "UPDATE trades SET symbol=?, name=?, status=?, entry_price=?, exit_price=?, "
             "quantity=?, entry_date=?, exit_date=?, entry_reason=?, entry_note=?, "
             "exit_reason=?, exit_note=?, model_id=?, type=?, "
-            "take_profit=?, stop_loss=?, breakeven=?, atr_n=?, repo_days=?, entry_time=?, exit_time=?, updated_at=? "
+            "take_profit=?, stop_loss=?, breakeven=?, atr_n=?, repo_days=?, entry_time=?, exit_time=?, "
+            "ch_entry_date=?, batch_basis_key=?, updated_at=? "
             "WHERE id=? AND user_id=?",
             (
                 clean["symbol"], clean["name"], clean["status"], clean["entry_price"],
@@ -2814,15 +2898,13 @@ def try_update_trade(user_id, tid, data):
                 clean.get("take_profit"), clean.get("stop_loss"), clean.get("breakeven"),
                 clean.get("atr_n"), clean.get("repo_days"),
                 clean.get("entry_time"), clean.get("exit_time"),
+                clean.get("ch_entry_date"), clean.get("batch_basis_key"),
                 _now_iso(), tid, user_id,
             ),
         )
         if _chandelier_snapshot_stale(existing, clean):
             conn.execute(
-                "UPDATE trades SET ch_asof=NULL, ch_stop=NULL, ch_armed=NULL, "
-                "ch_close=NULL, ch_reason=NULL, ch_held=NULL, ch_expire=NULL, ch_pending=NULL, ch_pending_day=NULL, "
-                "ch_entry_scale=NULL, ch_reference_close=NULL, ch_basis_verified=NULL "
-                "WHERE id=? AND user_id=?",
+                _RESET_CH_SNAPSHOT + "WHERE id=? AND user_id=?",
                 (tid, user_id),
             )
         conn.execute("DELETE FROM trade_legs WHERE trade_id=?", (tid,))
@@ -3124,13 +3206,26 @@ def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=N
 # 所有基于交易的自动监控共用相同边界，包含已排队的吊灯收盘检查。
 _NON_WEEKLY = ("AND NOT EXISTS (SELECT 1 FROM weekly_accounts w "
                "WHERE w.user_id=t.user_id AND w.model_id=t.model_id) ")
+_CH_ENTRY = "COALESCE(t.ch_entry_date,t.entry_date)"
+
+
+def _attach_chandelier_legs(conn, positions):
+    """补算日线时批量取当前这一轮成交，盘中轮询无需加载明细。"""
+    attach_batch_legs(conn, positions)
+    for pos in positions:
+        if pos["type"] == "batch":
+            _, _, cycle = batch_position(pos["legs"])
+            pos["legs"] = [{k: leg.get(k) for k in ("date", "time", "side", "price", "quantity")}
+                           for leg in cycle]
+    return positions
 
 
 def _queue_chandelier_close(conn, trade_id, asof):
     row = conn.execute(
-        "SELECT entry_date, entry_price, atr_n, model_id, symbol, stop_loss, ch_asof, "
+        f"SELECT {_CH_ENTRY} AS entry_date, entry_price, batch_basis_key, atr_n, model_id, symbol, stop_loss, ch_asof, "
         "ch_stop, ch_close, ch_armed, ch_held, ch_reason, ch_expire, ch_entry_scale, "
-        f"ch_reference_close, ch_basis_verified FROM trades t WHERE id=? AND entry_date < ? {_NON_WEEKLY}",
+        f"ch_basis_entry, ch_reference_close, ch_basis_verified FROM trades t WHERE id=? AND {_CH_ENTRY} < ? "
+        f"AND t.status='open' AND t.atr_n>0 {_NON_WEEKLY}",
         (trade_id, asof),
     ).fetchone()
     if row:
@@ -3156,7 +3251,7 @@ def due_chandelier_closes(through_day):
             "SELECT t.id, (SELECT MAX(q.day) FROM chandelier_close_checks q WHERE q.trade_id=t.id AND q.day<?) "
             "AS previous, EXISTS(SELECT 1 FROM chandelier_close_checks q WHERE q.trade_id=t.id AND q.day=?) "
             "AS queued FROM trades t JOIN models m ON m.id=t.model_id JOIN users u ON u.id=t.user_id "
-            "WHERE t.entry_date<? AND t.status='open' AND m.exit_mode='chandelier' AND t.atr_n>0 "
+            f"WHERE {_CH_ENTRY}<? AND t.status='open' AND m.exit_mode='chandelier' AND t.atr_n>0 "
             f"AND (u.monitor_enabled=1 OR u.is_admin=1) {_NON_WEEKLY}",
             (through_day, through_day, through_day),
         ).fetchall()
@@ -3169,8 +3264,10 @@ def due_chandelier_closes(through_day):
             if not row["queued"]:
                 _queue_chandelier_close(conn, row["id"], through_day)
         conn.commit()
+        conn.execute("BEGIN")
         rows = conn.execute(
-            "SELECT t.id, t.user_id, t.name, t.ch_pending, t.ch_pending_day, u.username, "
+            "SELECT t.id, t.user_id, t.name, t.type, t.ch_pending, t.ch_pending_day, u.username, "
+            "t.entry_price, t.batch_basis_key, "
             "m.exit_mode, q.snapshot, EXISTS(SELECT 1 FROM monitor_alerts a WHERE "
             "a.trade_id=t.id AND a.trade_date=q.day AND a.alert_type IN ('ch_close_1449','ch_close_1454')) "
             "AS had_preview, EXISTS(SELECT 1 FROM monitor_alerts a WHERE a.trade_id=t.id AND "
@@ -3179,13 +3276,16 @@ def due_chandelier_closes(through_day):
             "FROM chandelier_close_checks q JOIN trades t ON t.id=q.trade_id "
             "JOIN users u ON u.id=t.user_id JOIN models m ON m.id=t.model_id "
             "WHERE q.done=0 AND q.day<=? AND t.status='open' AND m.exit_mode='chandelier' "
+            f"AND t.atr_n>0 AND q.day>{_CH_ENTRY} "
             "AND NOT EXISTS (SELECT 1 FROM chandelier_close_checks older "
             "WHERE older.trade_id=t.id AND older.done=0 AND older.day<q.day) "
             f"AND (u.monitor_enabled=1 OR u.is_admin=1) {_NON_WEEKLY} ORDER BY q.day, t.id",
             (through_day,),
         ).fetchall()
-        return [{**dict(r), **json.loads(r["snapshot"]), "_close_snapshot": r["snapshot"]}
-                for r in rows]
+        # 保留的开盘线可能早于当天加仓。并发校验使用读队列时的最新持仓版本。
+        due = [{**json.loads(r["snapshot"]), **dict(r), "_close_snapshot": r["snapshot"]}
+               for r in rows]
+        return _attach_chandelier_legs(conn, due)
     finally:
         conn.close()
 
@@ -3209,10 +3309,10 @@ def list_monitored_positions(user_id=None):
     conn = get_conn()
     try:
         sql = (
-            "SELECT t.id, t.user_id, t.symbol, t.name, t.status, t.entry_date, "
+            f"SELECT t.id, t.user_id, t.symbol, t.name, t.status, t.type, {_CH_ENTRY} AS entry_date, t.batch_basis_key, "
             "t.entry_price, t.quantity, t.take_profit, t.stop_loss, t.breakeven, "
             "t.atr_n, t.model_id, t.ch_asof, t.ch_stop, t.ch_armed, t.ch_close, "
-            "t.ch_entry_scale, t.ch_reference_close, t.ch_basis_verified, "
+            "t.ch_entry_scale, t.ch_basis_entry, t.ch_reference_close, t.ch_basis_verified, "
             "t.ch_reason, t.ch_held, t.ch_expire, t.ch_pending, t.ch_pending_day, "
             "m.exit_mode, m.name AS model_name, "
             "u.username, u.is_admin, u.monitor_enabled "
@@ -3221,6 +3321,7 @@ def list_monitored_positions(user_id=None):
             "WHERE t.status='open' "
             "AND t.type != 'reverse_repo' "
             "AND (u.is_admin=1 OR u.monitor_enabled=1) "
+            "AND (t.atr_n IS NULL OR m.exit_mode='chandelier') "
             "AND (t.take_profit IS NOT NULL OR t.stop_loss IS NOT NULL "
             f"     OR t.breakeven IS NOT NULL) {_NON_WEEKLY}"
         )
@@ -3229,30 +3330,34 @@ def list_monitored_positions(user_id=None):
             sql += "AND t.user_id=? "
             args.append(user_id)
         sql += "ORDER BY t.user_id, t.symbol"
-        rows = conn.execute(sql, args).fetchall()
-        return [dict(r) for r in rows]
+        rows = [dict(r) for r in conn.execute(sql, args)]
+        for row in rows:
+            _batch_snapshot_prices(row)
+        return rows
     finally:
         conn.close()
 
 
-def list_chandelier_positions():
-    """未平仓的吊灯持仓（授权用户）。早盘重算和尾盘检查用。"""
+def list_chandelier_positions(*, pending_for=None):
+    """未平仓的吊灯持仓（授权用户）。指定日期时只加载当天仍需补算的仓位和明细。"""
     conn = get_conn()
     try:
+        conn.execute("BEGIN")
+        pending = "AND (t.ch_asof IS NOT ? OR NOT COALESCE(t.ch_entry_scale, 0)) " if pending_for else ""
         rows = conn.execute(
-            "SELECT t.id, t.user_id, t.symbol, t.name, t.entry_date, t.entry_price, "
+            f"SELECT t.id, t.user_id, t.symbol, t.name, t.type, {_CH_ENTRY} AS entry_date, t.entry_price, t.batch_basis_key, "
             "t.atr_n, t.stop_loss, t.breakeven, t.ch_asof, t.ch_stop, t.ch_armed, "
-            "t.ch_entry_scale, t.ch_reference_close, t.ch_basis_verified, "
+            "t.ch_entry_scale, t.ch_basis_entry, t.ch_reference_close, t.ch_basis_verified, "
             "t.ch_close, t.ch_reason, t.ch_held, t.ch_expire, t.ch_pending, t.ch_pending_day, t.model_id, u.username "
             "FROM trades t "
             "JOIN models m ON m.id = t.model_id "
             "JOIN users u ON u.id = t.user_id "
             "WHERE t.status='open' AND t.type != 'reverse_repo' "
-            "AND m.exit_mode='chandelier' AND t.atr_n IS NOT NULL "
-            f"AND (u.is_admin=1 OR u.monitor_enabled=1) {_NON_WEEKLY}"
-            "ORDER BY t.user_id, t.symbol"
+            "AND m.exit_mode='chandelier' AND t.atr_n>0 "
+            f"AND (u.is_admin=1 OR u.monitor_enabled=1) {_NON_WEEKLY}{pending}"
+            "ORDER BY t.user_id, t.symbol", (pending_for,) if pending_for else ()
         ).fetchall()
-        return [dict(r) for r in rows]
+        return _attach_chandelier_legs(conn, [dict(r) for r in rows])
     finally:
         conn.close()
 
@@ -3262,18 +3367,20 @@ def save_chandelier_snapshot(trade_id, asof, levels, *, expected=None):
     conn = get_conn()
     try:
         sql = ("UPDATE trades AS t SET ch_asof=?, ch_stop=?, ch_armed=?, ch_close=?, "
-               "ch_reason=?, ch_held=?, ch_expire=?, ch_entry_scale=?, ch_reference_close=?, "
-               f"ch_basis_verified=? WHERE id=? AND status='open' {_NON_WEEKLY}")
+               "ch_reason=?, ch_held=?, ch_expire=?, ch_entry_scale=?, ch_basis_entry=?, ch_reference_close=?, "
+               f"ch_basis_verified=? WHERE id=? AND status='open' AND atr_n>0 {_NON_WEEKLY}"
+               "AND EXISTS (SELECT 1 FROM models WHERE id=t.model_id AND exit_mode='chandelier')")
         args = [asof, levels["stop"], int(levels["armed"]), levels["close"],
                 levels["reason"], levels["held"], int(levels["expire"]),
-                levels.get("entry_scale", 1.0), levels.get("reference_close"),
+                levels.get("entry_scale", 1.0), levels.get("basis_entry"), levels.get("reference_close"),
                 int(levels.get("basis_verified", True)), trade_id]
         if expected is not None:
-            for key in ("symbol", "entry_date", "entry_price", "atr_n", "model_id",
+            sql += f" AND {_CH_ENTRY} IS ?"
+            args.append(_chandelier_entry_date(expected))
+            for key in ("symbol", "entry_price", "atr_n", "model_id", "batch_basis_key",
                         "ch_asof", "ch_entry_scale", "ch_basis_verified"):
                 sql += f" AND {key} IS ?"
                 args.append(expected.get(key))
-            sql += " AND EXISTS (SELECT 1 FROM models WHERE id=t.model_id AND exit_mode='chandelier')"
         saved = conn.execute(sql, args).rowcount == 1
         if saved:
             _queue_chandelier_close(conn, trade_id, asof)
@@ -3297,12 +3404,14 @@ def list_positions_missing_risk_prices(user_id=None):
         sql = (
             "SELECT t.id, t.user_id, t.symbol, t.name, t.status, t.entry_date, "
             "t.entry_price, t.quantity, t.take_profit, t.stop_loss, t.breakeven, "
-            "u.username, u.is_admin, u.monitor_enabled "
+            "u.username, u.is_admin, u.monitor_enabled, m.exit_mode "
             "FROM trades t JOIN users u ON u.id = t.user_id "
+            "LEFT JOIN models m ON m.id=t.model_id "
             "WHERE t.status='open' "
             "AND t.type != 'reverse_repo' "
             "AND (u.is_admin=1 OR u.monitor_enabled=1) "
-            f"AND t.take_profit IS NULL AND t.breakeven IS NULL AND t.stop_loss IS NULL {_NON_WEEKLY}"
+            "AND ((t.take_profit IS NULL AND t.breakeven IS NULL AND t.stop_loss IS NULL) "
+            f"OR (t.atr_n>0 AND COALESCE(m.exit_mode, '') != 'chandelier')) {_NON_WEEKLY}"
         )
         args = []
         if user_id is not None:
@@ -3310,7 +3419,7 @@ def list_positions_missing_risk_prices(user_id=None):
             args.append(user_id)
         sql += "ORDER BY t.user_id, t.symbol"
         rows = conn.execute(sql, args).fetchall()
-        return [dict(r) for r in rows]
+        return [{**dict(r), **dict.fromkeys(_RISK_KEYS)} for r in rows]
     finally:
         conn.close()
 
@@ -3348,6 +3457,8 @@ def list_hold_expire_positions():
 
 def record_chandelier_alert(pos, trade_date, alert):
     """持仓输入仍有效时，原子完成提醒去重、记录和跌停待卖状态转换。"""
+    if pos.get("ch_entry_date"):
+        pos = {**pos, "entry_date": _chandelier_entry_date(pos)}
     kind = alert["alert_type"]
     tid = pos["id"]
     conn = get_conn()
@@ -3360,12 +3471,13 @@ def record_chandelier_alert(pos, trade_date, alert):
         ).fetchone():
             return False
         row = conn.execute(
-            "SELECT t.symbol, t.entry_date, t.entry_price, t.atr_n, t.model_id, t.ch_pending, t.ch_pending_day "
+            f"SELECT t.symbol, {_CH_ENTRY} AS entry_date, t.entry_price, t.batch_basis_key, "
+            "t.atr_n, t.model_id, t.ch_pending, t.ch_pending_day "
             "FROM trades t JOIN models m ON m.id=t.model_id "
             "JOIN users u ON u.id=t.user_id "
             "WHERE t.id=? AND t.user_id=? AND t.status='open' AND m.exit_mode='chandelier' "
-            f"AND (u.is_admin=1 OR u.monitor_enabled=1) {_NON_WEEKLY}",
-            (tid, pos["user_id"]),
+            f"AND t.atr_n>0 AND {_CH_ENTRY}<? AND (u.is_admin=1 OR u.monitor_enabled=1) {_NON_WEEKLY}",
+            (tid, pos["user_id"], trade_date),
         ).fetchone()
         if row is None or any(row[k] != pos[k] for k in row.keys() if k in pos):
             return False

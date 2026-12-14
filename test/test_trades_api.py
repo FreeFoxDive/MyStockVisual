@@ -104,6 +104,45 @@ class TradesApiTest(unittest.TestCase):
         self.assertEqual(r.get_json()["error"], "缺少股票代码")
         self._assert_no_exception_leak(r)
 
+    def test_batch_chandelier_entry_edit_convert_and_close(self):
+        import trades
+
+        mid = trades.create_model("接口吊灯样本", "", exit_mode="chandelier")
+        symbol = "300750.SZ"
+        buy = dict(side="buy", price=10, quantity=100, date="2026-08-20", reason="首买")
+        add = dict(buy, price=14, date="2026-08-21")
+        sell = dict(buy, side="sell", price=15, quantity=200, date="2026-08-24")
+        body = dict(type="batch", symbol=symbol, name="批次样本", model_id=mid, legs=[add, buy])
+        headers = self._csrf(self.client)
+        bars = {leg["date"]: _fake_bar(symbol, leg["date"]) for leg in (buy, add, sell)}
+        with mock.patch("market.get_daily_bars", return_value=bars):
+            bad = self.client.post("/api/trades", json=body, headers=headers)
+            self.assertEqual(bad.status_code, 400)
+            self.assertIn("N", bad.get_json()["error"])
+            created = self.client.post("/api/trades", json=dict(body, atr_n=0.5), headers=headers)
+            self.assertEqual(created.status_code, 201, created.data)
+            row = created.get_json()["trade"]
+            self.assertEqual((row["entry_price"], row["stop_loss"], row["breakeven"]), (12, 11.1, 12.3))
+            self.assertIsNone(row["take_profit"])
+            url = f"/api/trades/{row['id']}"
+            edit = self.client.put(url, json={"atr_n": 1}, headers=headers)
+            self.assertEqual(edit.status_code, 200, edit.data)
+            for view in ("chart", ""):
+                result = self.client.get("/api/trades", query_string={"symbol": symbol, "view": view})
+                saved = result.get_json()["trades"][0]
+                self.assertEqual((saved["id"], saved["exit_mode"], saved["atr_n"]), (row["id"], "chandelier", 1))
+                self.assertEqual((saved["ch_entry_date"], saved["stop_loss"]), (buy["date"], 10.2))
+            closed = self.client.put(url, json={"legs": [sell, add, buy]}, headers=headers)
+            self.assertEqual(closed.status_code, 200, closed.data)
+            self.assertEqual(closed.get_json()["trade"]["status"], "closed")
+
+            single = self._create(symbol=symbol, model_id=mid, atr_n=0.5).get_json()["trade"]
+            url = f"/api/trades/{single['id']}"
+            converted = self.client.put(url, json=body, headers=headers)
+            self.assertEqual(converted.status_code, 200, converted.data)
+            batch = converted.get_json()["trade"]
+            self.assertEqual((batch["type"], batch["atr_n"], batch["stop_loss"]), ("batch", 0.5, 11.1))
+
     def test_edit_third_leg_round_trips_all_80_legs_in_recorded_order(self):
         symbol, day = "600001.SH", "2026-08-20"
         recorded = []

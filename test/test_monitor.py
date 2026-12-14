@@ -331,8 +331,9 @@ class TestMetricsAndAlerts(unittest.TestCase):
                 sealed = [a for a in alerts if a["alert_type"] == "limit_up_sealed"]
                 self.assertEqual(bool(sealed), expected)
                 if expected:
-                    self.assertIn(f"现价{limit} |", sealed[0]["detail"])
-                    self.assertIn(f"板价{limit}", sealed[0]["detail"])
+                    shown = "1.237" if limit == 1.237 else "0.30"
+                    self.assertIn(f"现价 {shown} ｜ 涨停价 {shown}", sealed[0]["detail"])
+                    self.assertIn(f"现价 **{shown}** ｜ 涨停价 **{shown}**", sealed[0]["highlight"])
 
     def test_depth_gaps_do_not_change_price_stops_or_block_acceleration(self):
         now = datetime(2026, 8, 21, 10)
@@ -347,7 +348,7 @@ class TestMetricsAndAlerts(unittest.TestCase):
                 for price, expected in ((10, "accel_down"), (9, "sl_breached")):
                     alerts = monitor.evaluate_alerts(pos, {**metrics, "price": price}, depth=depth, now_dt=now)
                     self.assertEqual([a["alert_type"] for a in alerts], [expected])
-                    self.assertNotIn("卖/买压", alerts[0]["detail"])
+                    self.assertNotIn("五档", alerts[0]["detail"])
         # 两边的五个显式零/非零档是有效数据，仍照常判断卖压。
         bids = [1] * 5
         for asks, sell_pressure_allows_alert in (([0] * 5, False), ([2] * 5, True)):
@@ -355,6 +356,19 @@ class TestMetricsAndAlerts(unittest.TestCase):
             self.assertEqual(any(a["alert_type"] == "accel_down" for a in alerts), sell_pressure_allows_alert)
         self.assertEqual(monitor._ask_pressure({"ask_volumes": [1] * 5, "bid_volumes": [0] * 5}), 99)
         self.assertIsNone(monitor._ask_pressure({"ask_volumes": [0] * 5, "bid_volumes": [0] * 5}))
+
+    def test_acceleration_beyond_the_daily_limit_has_no_misleading_eta(self):
+        now = datetime(2026, 8, 21, 9, 32)
+        pos = dict(entry_price=10., take_profit=11.20, stop_loss=8.95)
+        limits = dict(limit_down=9., limit_up=11.)
+        up, = monitor.evaluate_alerts(
+            pos, dict(price=10.60, v60_pm=.024, vs_open=.06, monotone_up=True), limits, now_dt=now)
+        down, = monitor.evaluate_alerts(
+            pos, dict(price=9.01, v60_pm=-.024, vs_open=-.06, monotone_down=True), limits, now_dt=now)
+        self.assertEqual((up["alert_type"], down["alert_type"]), ("accel_up", "accel_down"))
+        self.assertIn("止盈价高于今日涨停价", up["highlight"])
+        self.assertIn("止损价低于今日跌停价", down["highlight"])
+        self.assertNotIn("分钟触及", up["detail"] + down["detail"])
 
     def test_calm_afternoon_no_accel(self):
         data = _load_fixture("603698_SH_2026-08-19.json")
@@ -677,6 +691,80 @@ class FakeFeed:
         return {s: list(self.seeds_map[s]) for s in symbols if s in self.seeds_map}
 
 
+class TestMonitorPagination(unittest.TestCase):
+    now = datetime(2026, 11, 18, 9, 5)
+
+    def assert_pages(self, calls, title):
+        self.assertGreater(len(calls), 1)
+        for i, call in enumerate(calls, 1):
+            subject, body = call.args
+            suffix = f"（{i}/{len(calls)}）"
+            self.assertEqual(subject, title + suffix)
+            self.assertTrue(body.splitlines()[0].endswith(suffix))
+            self.assertLessEqual(len(body.encode("utf-8")), 4096)
+
+    def test_morning_25_batches_keep_each_position_together(self):
+        day = "2026-11-17"
+        positions = [dict(id=i, symbol=f"{i:06d}.SZ", name="模拟持仓", type="batch",
+                          entry_date=day, entry_price=10, atr_n=.5, legs=[
+                              dict(date=day, side="buy", price=9.9, quantity=100),
+                              dict(date=day, side="buy", price=10.1, quantity=100)])
+                     for i in range(1, 26)]
+        bars = [dict(date=day, volume=100, high=10.5, low=9, close=10)]
+        with mock.patch.object(trades, "list_chandelier_positions", return_value=positions), \
+             mock.patch.object(notify, "notify") as send:
+            result = monitor.check_chandelier_morning(self.now, lambda *_: bars, persist=False)
+        self.assertEqual(len(result), 25)
+        self.assert_pages(send.call_args_list, "吊灯早盘 · 价位更新")
+        records = []
+        for call in send.call_args_list:
+            header, intro, *entries = call.args[1].split("\n\n")
+            self.assertIn("2026-11-18 09:05", header)
+            self.assertIn("本条不判定是否触发止损", intro)
+            for entry in entries:
+                self.assertIn("持仓成交均价 **10.00**", entry)
+                self.assertIn("≤ **9.25** 触发初始止损", entry)
+                records.append(entry.splitlines()[0].rstrip())
+        self.assertEqual(records, [f"**模拟持仓（{p['symbol']}）**" for p in positions])
+
+    def test_multi_account_renewal_and_two_digit_page_numbers(self):
+        fired = [dict(username=user, position=dict(symbol=f"{i:06d}.SZ", name=user + "持仓"),
+                      alert=dict(alert_type="risk_missing", summary="吊灯未启用",
+                                 highlight=f"第 {i} 笔 ｜ **请在交易记录中填写 N（ATR）启用吊灯监控**"))
+                 for user in ("alice", "bob") for i in range(175)]
+        title = "持仓未设风控价"
+        msg = monitor._build_risk_missing_message(fired, self.now)
+        with mock.patch.object(notify, "notify") as send:
+            monitor._notify_monitor(title, msg, has_intro=True)
+        self.assertGreaterEqual(send.call_count, 10)
+        self.assert_pages(send.call_args_list, title)
+        records = []
+        for call in send.call_args_list:
+            _, intro, *entries = call.args[1].split("\n\n")
+            self.assertIn("**350 笔**", intro)
+            self.assertTrue(entries[0].startswith("账户 **"))
+            self.assertFalse(entries[-1].startswith("账户 **"))
+            for entry in entries:
+                if entry.startswith("账户 **"):
+                    account = entry.split("**")[1]
+                else:
+                    self.assertIn(account + "持仓", entry)
+                    records.append(entry)
+        self.assertEqual(records, [s for s in msg.split("\n\n") if s.startswith("**【")])
+
+    def test_exact_byte_boundary_and_long_unicode_entry(self):
+        header = "## 持仓监控"
+        title = "持仓监控"
+        body = header + "\n\n" + "测" * 1000
+        body += "a" * (4096 - len(body.encode("utf-8")))
+        self.assertEqual(list(monitor.notification_pages(title, body)), [(title, body)])
+        for entry in (body.split("\n\n")[1] + "a", "超长记录📈" * 1100):
+            with mock.patch.object(notify, "notify") as send:
+                monitor._notify_monitor(title, header + "\n\n" + entry)
+            self.assert_pages(send.call_args_list, title)
+            self.assertEqual("".join(c.args[1].split("\n\n", 1)[1] for c in send.call_args_list), entry)
+
+
 class TestBuildMessage(unittest.TestCase):
     def test_group_by_username_sorted(self):
         md = monitor._build_message(
@@ -694,10 +782,43 @@ class TestBuildMessage(unittest.TestCase):
             ],
             datetime(2026, 8, 21, 10, 0),
         )
-        self.assertIn("## 持仓监控 2026-08-21 10:00", md)
+        self.assertIn("## 持仓监控 · 条件触发 2026-08-21 10:00", md)
         self.assertLess(md.index("alice"), md.index("bob"))
-        self.assertIn("sl_breached", md)
-        self.assertIn("tp_reached", md)
+        self.assertIn("**【止损触发】平安（000001.SZ）**", md)
+        self.assertIn("**【止盈触发】浦发（600000.SH）**", md)
+        self.assertNotRegex(md, r"sl_breached|tp_reached|[🔴🟣🟢🟠🔵]")
+
+    def test_warning_trigger_and_recovery_remain_distinct(self):
+        now = datetime(2026, 8, 21, 9, 32)
+        pos = {"symbol": "510300.SH", "name": "示例ETF", "entry_price": .53, "stop_loss": .495}
+        metrics = {"price": .497, "v60": -.025, "v60_pm": -.025,
+                   "vs_open": -.03, "monotone_down": True}
+        alert, = monitor.evaluate_alerts(pos, metrics, now_dt=now)
+        item = dict(position=pos, username="alice", alert=alert)
+        self.assertIn("开盘急跌预警", alert["detail"])
+        self.assertNotIn("**", alert["detail"])
+        md = monitor._build_message([item], now)
+        self.assertIn("持仓监控 · 盘中预警", md)
+        self.assertIn("现价 **0.497** ｜ 止损价 **0.495**", md)
+        self.assertIn("距止损 **0.002 元**", md)
+        self.assertIn("近 1 分钟涨跌幅 -2.50%", md)
+        self.assertNotIn("止损触发", md)
+        stop, = monitor.evaluate_alerts(pos, {**metrics, "price": .495}, now_dt=now)
+        both = [item, {**item, "alert": stop}]
+        self.assertEqual(monitor._alert_title(both), "持仓监控")
+        self.assertIn("【止损触发】", monitor._build_message(both, now))
+        cleared = [{"alert": {"alert_type": "ch_close_clear"}}]
+        self.assertEqual(monitor._alert_title(cleared, "吊灯收盘核对"), "吊灯收盘核对 · 预警解除")
+
+    def test_account_and_symbol_are_single_line_and_detail_is_not_repeated(self):
+        item = dict(username="abc\n## **伪造**", position={"symbol": "000001.SZ", "name": "A[标的](x)<b>"},
+                    alert={"alert_type": "ch_stop", "summary": "盘中触发",
+                           "detail": "站内详情", "highlight": "现价 **12.30**"})
+        md = monitor._build_message([item], datetime(2026, 8, 21, 10))
+        self.assertEqual(md.count("现价 **12.30**"), 1)
+        self.assertNotRegex(md, r"站内详情|\n## |\*\*伪造|\[标的\]\(x\)|<b>|ch_stop")
+        item["username"] = "https://example.invalid/?access_token=private-token"
+        self.assertNotIn("private-token", monitor._build_message([item], datetime(2026, 8, 21, 10)))
 
 
 class PollPipelineTestCase(unittest.TestCase):
@@ -802,10 +923,12 @@ class TestPollPipeline(PollPipelineTestCase):
         send.assert_called_once()
         got.assert_called_once()
         title, text = send.call_args[0]
-        self.assertEqual(title, "持仓监控")
+        self.assertEqual(title, "持仓监控 · 条件触发")
         self.assertIn("admin", text)
         self.assertIn("600000.SH", text)
-        self.assertIn("sl_breached", text)
+        self.assertIn("**【止损触发】浦发（600000.SH）**", text)
+        self.assertIn("现价 **9.00** ｜ 止损价 **9.50**", text)
+        self.assertNotRegex(text, "sl_breached|已成交|已卖出")
         self.assertEqual(got.call_args[0], (title, text))
         last = trades.last_monitor_alert(uid, "600000.SH", "sl_breached")
         self.assertIsNotNone(last)
@@ -976,6 +1099,9 @@ class TestPollPipeline(PollPipelineTestCase):
         title, text = send.call_args[0]
         self.assertEqual(title, "持仓到期提醒")
         self.assertIn("000001.SZ", text)
+        self.assertIn("【今日到期】", text)
+        self.assertIn("持仓周期 **3 个交易日** ｜ 起算 2026-08-19", text)
+        self.assertIn("核对平仓安排", text)
         with _notify_mocks() as (send2, got2):
             again = monitor._check_hold_expire(now_dt=self.now + timedelta(minutes=10))
         self.assertEqual(again, [])
@@ -1061,6 +1187,8 @@ class TestRiskMissing(PollPipelineTestCase):
         got.assert_called_once()
         self.assertIn("持仓未设风控价", send.call_args.args[0])
         self.assertIn("300750.SZ", send.call_args.args[1])
+        self.assertIn("**【待补风控价】宁德（300750.SZ）**", send.call_args.args[1])
+        self.assertIn("「交易记录」", send.call_args.args[1])
         alerts = trades.list_monitor_alerts(admin)
         self.assertEqual(alerts[0]["alert_type"], "risk_missing")
         self.assertEqual(alerts[0]["symbol"], "300750.SZ")

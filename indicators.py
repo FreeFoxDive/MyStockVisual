@@ -279,7 +279,7 @@ def compute_all_indicators(df, period="1d",
             "j": _safe_list(j),
         }
 
-    # ATR14 是图表/通道口径; ATR20 供仓位计算切换 (海龟管线同窗口), 不另开副图
+    # 主图提示同时读 ATR14/20，副图和通道仍用 ATR14。
     if with_atr_val:
         a = atr(h, l, c, 14)
         a20 = atr(h, l, c, 20)

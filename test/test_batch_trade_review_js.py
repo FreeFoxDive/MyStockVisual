@@ -11,7 +11,8 @@ MODULE = Path(__file__).resolve().parents[1] / 'static/js/batch-trade-review.js'
 FIXTURE = """
 const assert = require('node:assert/strict');
 require(process.argv[1]);
-const {diff} = BatchTradeReview;
+require(require('node:path').join(require('node:path').dirname(process.argv[1]), 'trade-time-input.js'));
+const {diff, batchPosition} = BatchTradeReview;
 const before = {type: 'batch', name: '平安银行', symbol: '000001.SZ', model_id: 1,
   model_label: '短线', take_profit: 12, breakeven: 10, stop_loss: 9,
   legs: Array.from({length: 80}, (_, i) => ({_reviewKey: 'old:' + (80 - i),
@@ -23,6 +24,46 @@ const after = structuredClone(before);
 
 
 class BatchTradeReviewTest(unittest.TestCase):
+    def test_chandelier_uses_remaining_fill_basis_in_execution_order(self):
+        run_node(FIXTURE + """
+const fill = (side, price, quantity, time, date = '2024-03-01') => ({side, price, quantity, date, time});
+const first = fill('buy', '10', '100', '0935');
+const second = fill('buy', 14, 100, '09:35:00');
+const sell = fill('sell', 21, 100, '10:30');
+const legs = [second, sell, first];
+assert.deepEqual(batchPosition(legs), {quantity: 100, entry_price: 12});
+assert.deepEqual(legs, [second, sell, first]);
+assert.deepEqual(batchPosition([fill('buy', 9, 200, '13:00'), ...legs]),
+  {quantity: 300, entry_price: 10});
+assert.deepEqual(batchPosition([sell, ...legs]), {quantity: 0, entry_price: 12});
+assert.deepEqual(batchPosition([sell, ...legs, fill('buy', 15, 100, '09:35', '2024-03-04')]),
+  {quantity: 100, entry_price: 15});
+// 同日缺时间的卖出排到午夜会超卖，按录入笔位回退到已买入之后。
+assert.deepEqual(batchPosition([second, {...sell, time: ''}, first]), {quantity: 100, entry_price: 14});
+assert.deepEqual(batchPosition([{...sell, time: '093500'}, first]), {quantity: 0, entry_price: 10});
+assert.equal(batchPosition([first, sell, sell]), null);
+assert.equal(batchPosition([{...first, time: '2599'}]), null);
+assert.equal(batchPosition([{...first, quantity: ''}]), null);
+assert.equal(batchPosition([{...first, price: ''}]), null);
+assert.equal(batchPosition([]), null);
+""", str(MODULE))
+
+    def test_chandelier_review_keeps_n_when_converting_and_reports_closure(self):
+        run_node(FIXTURE + """
+const first = {...before.legs[0], price: 10};
+const opening = {type: 'batch', atr_n: 0.5, legs: [first]};
+assert.deepEqual(diff(opening, {...opening, atr_n: '0.500'}), []);
+assert.deepEqual(diff(opening, {...opening, atr_n: '0.75'})[0].lines,
+  ['N（ATR） 0.5 → 0.75', '持仓成交均价 10 元（不含费用）']);
+assert.deepEqual(diff(opening, {...opening, atr_n: null})[0].lines, ['N（ATR） 0.5 → 关闭吊灯']);
+const simple = {...opening, type: 'simple', legs: []};
+assert.match(diff(simple, opening)[0].lines.join(' '), /单笔买卖 → 批次.*保留 N（ATR） 0.5/);
+const sell = {...first, _reviewKey: 'second', side: 'sell', price: 15};
+const closing = {...opening, legs: [sell, first]};
+assert.match(diff(opening, closing)[0].lines.join(' '), /保留 N（ATR） 0.5.*已平仓，不触发吊灯监控/);
+assert.match(BatchTradeReview.conversion(opening, {type:'reverse_repo'})[0].lines.join(' '), /关闭吊灯/);
+""", str(MODULE))
+
     def test_only_actual_changes_appear_and_reverting_clears_review(self):
         run_node(FIXTURE + """
 const third = after.legs[77];

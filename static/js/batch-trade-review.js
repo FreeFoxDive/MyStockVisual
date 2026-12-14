@@ -21,6 +21,45 @@
     return Number.isFinite(number) ? String(number) : raw;
   }
 
+  // 镜像 trades._ordered_batch_legs 和 batch_position。编辑器最新笔在前，
+  // 先恢复原笔序，再按日期时间核算；同一时刻按原笔序，不重排草稿。
+  function batchPosition(legs) {
+    if (!legs.length) return null;
+    const days = new Map();
+    for (const leg of [...legs].reverse()) {
+      const time = global.TradeTimeInput.normalize(leg.time || '');
+      const price = Number(leg.price);
+      const quantity = parseInt(leg.quantity, 10);
+      if (!leg.date || time === null || !(quantity > 0) || !(price > 0) || !Number.isFinite(price)) return null;
+      if (!days.has(leg.date)) days.set(leg.date, []);
+      days.get(leg.date).push({time, stamp: (time || '00:00').padEnd(8, ':00'),
+        price, delta: leg.side === 'buy' ? quantity : -quantity});
+    }
+    let held = 0, total = 0, average = 0;
+    for (const date of [...days.keys()].sort()) {
+      const recorded = days.get(date);
+      let ordered = [...recorded].sort((a, b) => a.stamp.localeCompare(b.stamp));
+      // 仅缺少时间且按午夜排会超卖时，保留未填时间的笔位，重排其余有时间的笔。
+      let balance = held;
+      if (ordered.some(leg => (balance += leg.delta) < 0) && recorded.some(leg => !leg.time)) {
+        const timed = ordered.filter(leg => leg.time).values();
+        ordered = recorded.map(leg => leg.time ? timed.next().value : leg);
+      }
+      for (const {price, delta} of ordered) {
+        if (held + delta < 0) return null;
+        // 只按真实成交加权，不含费用。减仓不改变均价，平仓后成本归零。
+        held += delta;
+        if (delta > 0) {
+          total += price * delta;
+          average = total / held;
+        } else {
+          total = held * average;
+        }
+      }
+    }
+    return {quantity: held, entry_price: Number(average.toFixed(4))};
+  }
+
   function legValue(leg, key) {
     switch (key) {
       case 'price': return numberText(leg.price);
@@ -82,6 +121,11 @@
     if (numberText(before.model_id) !== numberText(after.model_id)) {
       lines.push(`模型 ${modelText(before)} → ${modelText(after)}`);
     }
+    const oldN = numberText(before.atr_n), newN = numberText(after.atr_n);
+    if (oldN !== newN) {
+      lines.push(`N（ATR） ${oldN || '未填'} → ${newN || '关闭吊灯'}`);
+    }
+    if (newN) return lines; // 派生价由服务端计算，不把隐藏的三价误报成删除。
     for (const [key, label] of riskFields) {
       const oldValue = numberText(before[key]);
       const newValue = numberText(after[key]);
@@ -114,11 +158,24 @@
     for (const {leg, number} of remaining.values()) {
       changes.push({title: `删除原第 ${number} 笔`, lines: [legDescription(leg)]});
     }
+    if (changes.length && Number(after.atr_n) > 0) {
+      if (!tradeLines.length) changes.unshift({title: '交易设置', lines: tradeLines});
+      if (numberText(before.atr_n) === numberText(after.atr_n)) {
+        tradeLines.push('保留 N（ATR） ' + numberText(after.atr_n));
+      }
+      const position = batchPosition(after.legs);
+      if (position) tradeLines.push(position.quantity
+        ? `持仓成交均价 ${position.entry_price} 元（不含费用）`
+        : '已平仓，不触发吊灯监控');
+    }
     return changes;
   }
 
   function conversion(before, body, modelLabel) {
     const lines = [`原 ${before.legs.length} 笔明细将移除。`];
+    if (before.atr_n != null && body.atr_n == null) {
+      lines.push(`N（ATR） ${numberText(before.atr_n)} → 关闭吊灯`);
+    }
     if (body.type === 'reverse_repo') {
       lines.push(`逆回购代码 ${body.symbol}`,
         `成交利率 ${numberText(body.entry_price)}% · 本金 ${numberText(body.quantity)} 元`,
@@ -165,5 +222,5 @@
     }
   }
 
-  global.BatchTradeReview = {diff, conversion, render};
+  global.BatchTradeReview = {batchPosition, diff, conversion, render};
 })(typeof window !== 'undefined' ? window : globalThis);

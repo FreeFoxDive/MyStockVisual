@@ -1486,6 +1486,7 @@ def intraday():
                 "rsi12": indicators["rsi"]["rsi12"][i] if "rsi" in indicators else None,
                 "rsi24": indicators["rsi"]["rsi24"][i] if "rsi" in indicators else None,
                 "atr14": indicators["atr"]["values"][i] if "atr" in indicators else None,
+                "atr20": indicators["atr"]["values20"][i] if "atr" in indicators else None,
                 # 成交量面板的提示框与日K 同口径 (成交量 + VOL MA + 成交额), 指标已在
                 # compute_all_indicators 里算好, 这里只是补进 bar。
                 "vol_ma5": _safe_float(row.get("vol_ma5")),

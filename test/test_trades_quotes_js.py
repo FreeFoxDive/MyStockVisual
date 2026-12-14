@@ -110,6 +110,7 @@ const list = {};
 const document = {getElementById: () => list};
 const todayISO = () => '2026-12-08';
 function updateLegsSummary() {}
+function refreshChandelierPreview() {}
 function updateBatchReviewButton() {}
 for (const [from, to, reason, expected] of [
   ['buy', 'sell', '一买', ''],
@@ -546,6 +547,22 @@ results.closed = formatRiskPrices({
   stop_loss: 9.25, breakeven: 10.1,
   ch_asof: '%(today)s', ch_close: 10.6, ch_reason: '吊灯回撤'
 }, 10.8);
+const batch = {type: 'batch', status: 'open', exit_mode: 'chandelier', atr_n: 0.5,
+  stop_loss: 9.25, breakeven: 10.1, ch_asof: '2026-11-17', ch_close: 9.25,
+  ch_reason: '仍是止损', ch_armed: 0};
+results.legacy = formatRiskPrices(batch, 10.8);
+const unverified = {...batch, ch_asof: '%(today)s', ch_entry_date:'2026-11-16',
+  ch_stop: 9.25, ch_basis_entry: 10, ch_basis_verified: 0};
+results.pending = [0, false, null].map(v => formatRiskPrices({...unverified, ch_basis_verified:v}, 5.30));
+results.opening = formatRiskPrices({...unverified, ch_entry_date:'%(today)s'}, 5.30);
+results.adjusted = formatRiskPrices({...unverified, ch_basis_verified:1, ch_stop:4.625,
+  ch_close:4.625, ch_initial_stop:4.625, ch_breakeven:5.15, ch_basis_entry:5, ch_entry_scale:.5}, 5.30);
+results.waiting = formatRiskPrices({...batch, ch_entry_date: '2026-11-16', entry_price: 11}, 9);
+results.active = formatRiskPrices({...batch, ch_asof: '%(today)s', entry_price: 11,
+  ch_basis_entry: 10, ch_initial_stop: 9.25, ch_breakeven: 10.30,
+  stop_loss: 10.25, breakeven: 11.3, ch_stop: 9.25}, 10.8);
+results.armed = formatRiskPrices({...batch, ch_armed: 1, ch_reason: '保本', ch_close: 10.1}, 10.8);
+results.closedBatch = formatRiskPrices({...batch, status: 'closed'}, 10.8);
 console.log(JSON.stringify(results));
 """ % {
             "today": d,
@@ -561,6 +578,58 @@ console.log(JSON.stringify(results));
         self.assertIn("收盘线", data["today"]["html"])
         self.assertNotIn("止盈", data["today"]["html"])
         self.assertNotIn("收盘线", data["closed"]["html"])
+        self.assertNotIn("仍是止损", data["legacy"]["html"])
+        self.assertIn("与止损线相同", data["legacy"]["html"])
+        self.assertIn("保本未启用", data["legacy"]["html"])
+        self.assertIn("沿用 2026-11-17", data["legacy"]["html"])
+        for price in data["pending"]:
+            self.assertEqual(price, {"html": "价格口径待核验", "warn": False})
+        self.assertIn("试算价", data["opening"]["html"])
+        self.assertNotIn("收盘线", data["opening"]["html"])
+        self.assertIn("4.625", data["adjusted"]["html"])
+        self.assertNotIn("9.25", data["adjusted"]["html"])
+        self.assertIn("吊灯价位待更新", data["waiting"]["html"])
+        self.assertNotIn("初始止损", data["waiting"]["html"])
+        self.assertIn("监控基准", data["active"]["html"])
+        self.assertIn("9.25", data["active"]["html"])
+        self.assertNotIn("10.25", data["active"]["html"])
+        self.assertNotIn("11.3", data["active"]["html"])
+        self.assertIn("保本已启用", data["armed"]["html"])
+        self.assertFalse(data["closedBatch"]["warn"])
+        self.assertIn("已平仓", data["closedBatch"]["html"])
+        self.assertIn("初始止损", data["closedBatch"]["html"])
+        self.assertNotIn("收盘线", data["closedBatch"]["html"])
+
+    def test_pending_chandelier_refresh_uses_local_trades_and_respects_page_changes(self):
+        script = _extract_fn(self.trades, "refreshChandelierPrices") + """
+const assert = require('node:assert/strict');
+const document = {hidden:false}, todayISO = () => '2026-11-18', canAutoRefresh = () => true;
+let now=100000, query='?offset=0';
+Date.now = () => now;
+const listQuery = () => query, calls=[], applied=[];
+const state = {tradesRequest:4, trades:[{id:1, status:'open', entry_date:'2026-11-16',
+  exit_mode:'chandelier', atr_n:.5, ch_asof:todayISO(), ch_basis_verified:0}]};
+const verified = {...state.trades[0], ch_basis_verified:1, ch_stop:4.625};
+const api = async path => { calls.push(path); return {trades:[verified]}; };
+function showTrades(data) { state.trades=data.trades; applied.push(data); }
+(async () => {
+  const stale = refreshChandelierPrices();
+  query='?offset=20';
+  await stale;
+  assert.equal(applied.length, 0);
+  await refreshChandelierPrices();
+  assert.equal(calls.length, 1);
+  now+=60000;
+  await refreshChandelierPrices();
+  assert.equal(state.trades[0].ch_stop, 4.625);
+  now+=60000;
+  await refreshChandelierPrices();
+  assert.deepEqual(calls, ['/api/trades?offset=0','/api/trades?offset=20']);
+  assert.equal(applied.length, 1);
+  console.log('ok');
+})().catch(e => {console.error(e); process.exitCode=1;});
+"""
+        self.assertEqual(run_node(script).strip(), "ok")
 
 
 class RepoDaysJsTest(unittest.TestCase):

@@ -18,7 +18,7 @@ from unittest import mock
 
 import numpy as np
 import pandas as pd
-from stock_indicators_cn import sma
+from stock_indicators_cn import atr, sma
 
 _VISUAL_DIR = Path(__file__).resolve().parents[1]
 if str(_VISUAL_DIR) not in sys.path:
@@ -374,6 +374,35 @@ class IntradayRouteTest(unittest.TestCase):
         self.assertAlmostEqual(bars[4]["vol_ma5"], (1000.0 + 1010 + 1020 + 1030 + 1040) / 5)
         self.assertIsNone(bars[18]["vol_ma20"])
         self.assertIsNotNone(bars[19]["vol_ma20"])
+
+    def test_intraday_atr_windows_use_today_bars_in_both_formats_and_delta(self):
+        today = _minute_df()
+        today["high"] += np.arange(len(today)) * 0.001
+        previous = _minute_df()
+        previous.index -= pd.Timedelta(days=1)
+        url = f"/api/intraday?symbol={SYM}&period=1m&count=240"
+        with self._mock_source(pd.concat([previous, today])):
+            legacy = self.client.get(url).get_json()["bars"]
+            packed = self.client.get(url + "&format=rows").get_json()
+        rows = [dict(zip(packed["fields"], row)) for row in packed["rows"]]
+        self.assertEqual(len(legacy), len(today))
+        self.assertEqual(len(rows), len(today))
+        for n in (14, 20):
+            key = f"atr{n}"
+            expected = atr(today.high, today.low, today.close, n)
+            for i, value in enumerate(expected):
+                self.assertEqual(legacy[i][key], _none_if_nan(value))
+                if i < n - 1:
+                    self.assertIsNone(rows[i][key])
+                else:
+                    self.assertAlmostEqual(rows[i][key], value, places=6)
+        today.loc[today.index[-1], "high"] += 1
+        with self._mock_source(pd.concat([previous, today])):
+            delta = self.client.get(url + "&format=rows&since=" + packed["version"]).get_json()
+        self.assertTrue(delta["delta"])
+        self.assertEqual(len(delta["rows"]), 1)
+        last = dict(zip(delta["fields"], delta["rows"][0]))
+        self.assertAlmostEqual(last["atr20"], rows[-1]["atr20"] + 1 / 20)
 
     def _avg_values(self, df):
         with self._mock_source(df):

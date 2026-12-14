@@ -80,6 +80,99 @@ class SnapshotTests(unittest.TestCase):
         self.assertAlmostEqual(result["entry_scale"], 0.5)
         self.assertTrue(result["basis_verified"])
 
+    def test_batch_converts_each_fill_using_its_own_day_without_extra_requests(self):
+        # 100 股以 20 元买入，历史价格换到今日为 10 元。减仓一半，再买 50 股 12 元。
+        # 本轮均价为 11 元，N 从 1 元换算到 0.5 元。
+        first, second, today = "2026-11-16", "2026-11-17", "2026-11-18"
+        position = dict(self.pos, type="batch", entry_price=16, atr_n=1, legs=[
+            dict(side="buy", date=first, price=20, quantity=100),
+            dict(side="sell", date=second, price=11, quantity=50),
+            dict(side="buy", date=second, price=12, quantity=50),
+        ])
+        history = [dict(date=first, volume=500, high=8.1, low=7, close=8, scale=.4),
+                   dict(date=second, volume=500, high=9.6, low=8, close=9.6, scale=.8),
+                   dict(date=today, volume=500, high=9.6, low=8, close=9.6, scale=.8)]
+        fetch = mock.Mock(return_value=history)
+        result = monitor.chandelier_levels_for_day(position, today, fetch)
+        fetch.assert_called_once_with(position["symbol"], first)
+        self.assertAlmostEqual(result["basis_entry"], 11)
+        text = chandelier.morning_lines([{**result, "symbol": position["symbol"],
+                                          "batch_price": 16}], today)
+        self.assertIn("持仓成交均价 **16.00**", text)
+        self.assertIn("当日监控基准 **11.00**", text)
+        self.assertIn("≤ **10.25**", text)
+        self.assertEqual(result["held"], 2)
+        self.assertAlmostEqual(result["initial_stop"], 10.25)
+        self.assertAlmostEqual(result["breakeven"], 11.3)
+        self.assertFalse(result["armed"])
+        self.assertEqual(position["legs"][0]["price"], 20)
+        with self.assertRaisesRegex(ValueError, "分批买入缺少日K"):
+            monitor.chandelier_levels_for_day(position, today, lambda *_: history[::2])
+
+    def test_intraday_addition_changes_the_book_now_but_the_guard_only_next_day(self):
+        first, today, tomorrow = "2026-11-17", "2026-11-18", "2026-11-19"
+        bars = {day: dict(date=day, high=12, low=9, close=11, volume=1000, scale=1)
+                for day in (first, today, tomorrow)}
+        bars[today].update(open=10, low=9.80, high=12, close=11.50)
+        buy = dict(side="buy", date=first, price=10, quantity=100)
+        add = dict(side="buy", date=today, time="13:00", price=12, quantity=100)
+        uid = self.pos["user_id"]
+        with mock.patch.object(market, "get_daily_bars", return_value=bars):
+            row = trades.create_trade(uid, {
+                "type": "batch", "symbol": "000002.SZ", "name": "盘中加仓",
+                "model_id": self.pos["model_id"], "atr_n": .5, "legs": [buy]})
+            monitor.check_chandelier_morning(self.now, lambda *_: list(bars.values()), notify=False)
+            changed = trades.update_trade(uid, row["id"], {"legs": [add, buy]})
+        self.assertEqual((changed["entry_price"], changed["stop_loss"]), (11, 10.25))
+        self.assertEqual((changed["ch_asof"], changed["ch_basis_entry"], changed["ch_stop"]),
+                         (today, 10, 9.25))
+        self.assertEqual((changed["ch_initial_stop"], changed["ch_breakeven"]), (9.25, 10.30))
+        due = next(p for p in trades.due_chandelier_closes(today) if p["id"] == row["id"])
+        self.assertEqual((due["entry_price"], due["ch_stop"]), (11, 9.25))
+        self.assertEqual(monitor.evaluate_chandelier_final(due, bars[today]), [])
+        # 启动时已经录完加仓，补算也不能拿新均价倒查当天开盘与最低价。
+        pos = next(p for p in trades.list_chandelier_positions() if p["id"] == row["id"])
+        self.assertIsNone(monitor.align_chandelier_quote(
+            dict(pos, ch_asof=None), {"prev_close": 11}, today, persist=False))
+        catchup = monitor.chandelier_levels_for_day(pos, today, lambda *_: list(bars.values()))
+        self.assertEqual((catchup["basis_entry"], catchup["stop"]), (10, 9.25))
+        message = chandelier.morning_lines([dict(catchup, symbol=row["symbol"], batch_price=11,
+                                                   added_today=True)], today)
+        self.assertIn("当日监控基准 **10.00**", message)
+        self.assertIn("新均价下一交易日生效", message)
+        updated = monitor.chandelier_levels_for_day(pos, tomorrow, lambda *_: list(bars.values()))
+        self.assertEqual((updated["basis_entry"], updated["stop"]), (11, 10.25))
+
+    def test_batch_morning_and_final_check_use_the_same_weighted_stop(self):
+        first, second, today = "2026-11-16", "2026-11-17", "2026-11-18"
+        bars = {day: dict(date=day, high=13, low=9, close=12, volume=1000, scale=1)
+                for day in (first, second, today)}
+        with mock.patch.object(market, "get_daily_bars", return_value=bars):
+            batch = trades.create_trade(self.pos["user_id"], {
+                "type": "batch", "symbol": "000002.SZ", "name": "批次样例",
+                "model_id": self.pos["model_id"], "atr_n": .5,
+                "legs": [
+                    dict(side="sell", date=second, time="14:00", price=11.9, quantity=100),
+                    dict(side="buy", date=second, time="10:00", price=13, quantity=200),
+                    dict(side="buy", date=first, price=10, quantity=100),
+                ]})
+        with mock.patch.object(monitor.notify_mod, "notify") as send:
+            monitor.check_chandelier_morning(self.now, lambda *_: list(bars.values()))
+            self.assertIn("持仓成交均价 **12.00**", send.call_args.args[1])
+            self.assertIn("≤ **11.25** 触发初始止损", send.call_args.args[1])
+            self.assertEqual(trades.get_trade(self.pos["user_id"], batch["id"])["ch_stop"], 11.25)
+            final = {batch["symbol"]: dict(bars[today], open=12, low=11.20, close=12.10)}
+            when = self.now.replace(hour=15, minute=10)
+            fired = monitor.check_chandelier_final(when, lambda *_: final)
+            self.assertEqual([x["position"]["id"] for x in fired], [batch["id"]])
+            title, body = send.call_args.args
+            self.assertIn("初始止损已触发", title)
+            self.assertIn("盘中最低价 **11.20** ≤ 止损线 **11.25**", body)
+            self.assertIn("收盘价 **12.10**", body)
+            self.assertNotIn("ch_stop", body)
+            self.assertEqual(monitor.check_chandelier_final(when, lambda *_: final), [])
+            self.assertEqual(send.call_count, 2)
+
     def test_opening_reference_rebases_cached_history_once_and_survives_restart(self):
         self.morning(lambda *args, **kw: (self.rows, "", ""))
         morning = self.position()

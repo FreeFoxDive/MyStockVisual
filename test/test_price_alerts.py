@@ -183,7 +183,13 @@ class MonitorEvalTest(unittest.TestCase):
         self.assertEqual(miss, [])
         d.assert_called_once()
         n.assert_called_once()
-        self.assertIn("价格预警", d.call_args.args[0])
+        title, msg = d.call_args.args
+        self.assertEqual(title, "价格预警触发")
+        self.assertIn("**【组合条件触发】贵州茅台（600519.SH）**", msg)
+        self.assertIn("现价 ≥ 设定值 且 涨跌幅 ≤ 设定值", msg)
+        self.assertIn("现价 **101.00** ｜ 涨跌幅 **-3.00%**", msg)
+        self.assertNotRegex(msg, r"eval_u|100\.00|[🔴🟣🟢🟠🔵]")
+        self.assertIn("现价 ≥ 100.00 且 涨跌幅 ≤ -2%", trades.list_monitor_alerts(self.uid)[0]["detail"])
 
     def test_missing_quote_skipped(self):
         rule = [{"metric": "price", "op": ">=", "value": 1}]
@@ -232,10 +238,13 @@ class MonitorEvalTest(unittest.TestCase):
         now = datetime(2026, 9, 14, 10, 0, 0)
         a = self._alert(rule, note="备注")
         dt, nt = self._patch_notify()
-        with dt, nt:
+        with dt as d, nt as n:
             fired = self.monitor._evaluate_price_alerts([a], {self.SYM: _quote(now, 12.5)}, now)
             notify.flush(5.0)
         self.assertEqual(len(fired), 1)
+        for sender in (d, n):
+            self.assertNotIn("备注", sender.call_args.args[1])
+            self.assertIn("现价 **12.50**", sender.call_args.args[1])
         row = next(r for r in trades.list_price_alerts(self.uid) if r["id"] == a["id"])
         self.assertIsNotNone(row["last_fired_at"], "触发后应记冷却时间")
         alerts = trades.list_monitor_alerts(self.uid)

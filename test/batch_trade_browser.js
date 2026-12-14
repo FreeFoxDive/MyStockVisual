@@ -40,6 +40,7 @@
     let finishWrite;
     let refreshedTrade, releaseList;
     let expectedMethod = 'PUT';
+    let expectedId = trade.id;
     const originalFetch = win.fetch.bind(win);
     let minuteReads = 0, finishLookup;
     win.fetch = (url, options) => {
@@ -63,7 +64,7 @@
         });
       }
       if (!['PUT', 'POST'].includes(options?.method)) return originalFetch(url, options);
-      const expectedUrl = expectedMethod === 'PUT' ? '/api/trades/' + trade.id : '/api/trades';
+      const expectedUrl = expectedMethod === 'PUT' ? '/api/trades/' + expectedId : '/api/trades';
       assert(options.method === expectedMethod && url === expectedUrl, '交易 API 的写入方式和 URL');
       writes.push(JSON.parse(options.body));
       return new Promise(resolve => {
@@ -104,6 +105,112 @@
       assert(!dialog.open && mask.open && editor.disabled === !accept &&
         win.getComputedStyle(doc.documentElement).overflow === 'hidden', '只关闭最上层并保持滚动锁');
       if (!accept) assert(doc.activeElement === trigger, '取消后焦点回到切换编辑');
+    }
+    if (scenario === 'chandelier') {
+      const n = get('#t-atr-n');
+      const selectModel = id => {
+        get('#t-model').value = id;
+        get('#t-model').dispatchEvent(new win.Event('change', {bubbles: true}));
+      };
+      const preview = (stop, be) => {
+        assert(get('#t-ch-stop').value === stop && get('#t-ch-be').value === be,
+          '吊灯初始止损与保本价应为 ' + stop + ' / ' + be);
+      };
+      const saveReviewed = async id => {
+        expectedId = id;
+        expectedMethod = id ? 'PUT' : 'POST';
+        const count = writes.length;
+        assert(visible(confirm), '必须先核对批次再保存');
+        confirm.click();
+        await waitFor(() => writes.length === count + 1, '确认提交批次');
+        finishWrite(200);
+        await waitFor(() => !visible(get('#modal-mask')), '保存成功');
+        return writes[count];
+      };
+      win.openModal(73);
+      assert(visible(n) && n.value === '0.5' && review.disabled, '编辑吊灯批次回填 N');
+      const timing = /当日加仓.*试算.*下一交易日/;
+      assert(timing.test(get('#t-ch-basis').textContent), '预览说明新均价的生效时间');
+      preview('11.250', '12.300');
+      inputValue(n, '0.500');
+      assert(review.disabled, 'N 值等价不算变更');
+      inputValue(n, '1');
+      preview('10.500', '12.600');
+      review.click();
+      assert(changeText().includes('0.5 → 1') && changeText().includes('均价 12 元'), '单独修改 N 可核对');
+      assert(timing.test(changeText()), '核对页说明新均价的生效时间');
+      const edit = await saveReviewed(73);
+      assert(edit.atr_n === '1' && !('stop_loss' in edit) && !('take_profit' in edit), '只提交 N');
+
+      win.openModal(73);
+      inputValue(field(rows()[1], 'price'), '16');
+      preview('12.250', '13.300');
+      inputValue(field(rows()[1], 'price'), '14');
+      inputValue(field(rows()[0], 'quantity'), '200');
+      preview('11.250', '12.300');
+      assert(get('#t-ch-basis').textContent.includes('平仓前成交均价 12 元'), '平仓后显示历史均价');
+      review.click();
+      assert(changeText().includes('已平仓，不触发吊灯监控'), '全部卖出后关闭监控');
+      assert(!timing.test(changeText()), '已平仓不提示新均价生效');
+      back.click();
+      inputValue(field(rows()[0], 'quantity'), '100');
+      preview('11.250', '12.300');
+      inputValue(n, '');
+      review.click();
+      assert(!visible(confirm) && get('#modal-err').textContent.includes('N'), '已启用吊灯不能直接清空 N');
+      inputValue(n, '0.5');
+      selectModel('');
+      assert(!visible(n) && visible(get('#classic-risk')) && !get('#t-stop-loss').value, '普通模型清除派生价');
+      review.click();
+      assert(changeText().includes('关闭吊灯'), '核对切回普通模式');
+      back.click();
+      selectModel('2');
+      assert(!visible(n) && !visible(get('#classic-risk')), '周频不展示吊灯和三价');
+      review.click();
+      const weekly = await saveReviewed(73);
+      assert(!('atr_n' in weekly) && !weekly.stop_loss && !weekly.breakeven, '周频不提交吊灯 N 和派生价');
+
+      win.openModal(74);
+      get('input[name="t-type"][value="batch"]').click();
+      preview('9.250', '10.300');
+      assert(rows().length === 1 && n.value === '0.5', '单笔转批次保留原买入和 N');
+      review.click();
+      assert(/单笔买卖 → 批次.*保留 N（ATR） 0.5/.test(changeText()), '单笔转批次核对 N');
+      const converted = await saveReviewed(74);
+      assert(converted.type === 'batch' && converted.atr_n === '0.5' && converted.legs[0].price === 10,
+        '单笔转批次保存成交价和 N');
+
+      win.openModal(75);
+      assert(visible(n) && !n.value && visible(get('#classic-risk')), '旧批次默认保留三价');
+      inputValue(field(rows()[0], 'quantity'), '50');
+      review.click();
+      const legacy = await saveReviewed(75);
+      assert(legacy.atr_n === null && legacy.take_profit === '15', '旧批次可留空 N 继续登记');
+      win.openModal(75);
+      inputValue(n, '0.5');
+      preview('11.250', '12.300');
+      review.click();
+      assert(changeText().includes('未填 → 0.5') && !changeText().includes('止盈价'), '迁入吊灯核对新 N');
+      const migrated = await saveReviewed(75);
+      assert(migrated.atr_n === '0.5' && !('take_profit' in migrated), '旧批次启用吊灯后不发送旧三价');
+
+      win.openModal();
+      await selectStock();
+      get('input[name="t-type"][value="batch"]').click();
+      selectModel('1');
+      get('.legs-toolbar button').click();
+      for (const [key, value] of [['price', '10'], ['quantity', '100'], ['date', '2024-03-01']]) {
+        inputValue(field(rows()[0], key), value);
+      }
+      review.click();
+      assert(!visible(confirm) && get('#modal-err').textContent.includes('N'), '新建吊灯批次必须填写 N');
+      inputValue(n, '0.5');
+      preview('9.250', '10.300');
+      review.click();
+      const created = await saveReviewed();
+      assert(created.type === 'batch' && created.atr_n === '0.5' && created.legs.length === 1 && !minuteReads,
+        '新建吊灯批次提交成交与 N，不查询分钟行情');
+      return;
     }
     const actions = [...doc.querySelectorAll('#trade-tbody .row-actions button:first-child')];
     assert(actions.map(b => b.textContent).join(',') === '查看,查看,查看,编辑,编辑',
@@ -595,7 +702,7 @@
 
   let result = {ok: true};
   try {
-    if (scenario === 'mobile') await exercise(390, 844);
+    if (scenario === 'mobile' || scenario === 'chandelier') await exercise(390, 844);
     else if (scenario === 'desktop' || scenario === 'layout') await exercise(1280, 800);
     else throw new Error('未知测试场景 ' + scenario);
   } catch (error) {

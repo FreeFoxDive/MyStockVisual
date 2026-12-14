@@ -161,7 +161,7 @@ td.sym a:hover { color: var(--btn-active); }
 
   <div class="empty" id="empty-box" style="display:none">
     <div>当前没有纳入监控的持仓</div>
-    <div>在交易记录中为持仓填入 止盈 / 保本 / 止损 任一风控价即可自动纳入；<br>
+    <div>在交易记录中填写止盈、保本和止损价，或为吊灯模型填写 N。<br>
          关联量化模型并填写推荐持有天数可获得到期提醒。</div>
     <div class="btn-row">
       <button onclick="location.href='/trades.html'">📒 去交易记录</button>
@@ -176,7 +176,7 @@ td.sym a:hover { color: var(--btn-active); }
         <thead>
           <tr>
             <th>标的</th><th>现价</th><th>成本</th><th>数量</th>
-            <th>止盈 / 距离</th><th>保本 / 距离</th><th>止损 / 距离</th>
+            <th>止盈 / 收盘线</th><th>保本 / 距离</th><th>止损 / 距离</th>
             <th>模型 / 周期</th><th style="min-width:240px">生效条件</th><th>最近触发</th>
           </tr>
         </thead>
@@ -186,7 +186,9 @@ td.sym a:hover { color: var(--btn-active); }
     <div class="legend-bar">
       <span><b class="pos">止盈达成</b> 现价 ≥ 止盈价</span>
       <span><b class="pos">保本命中</b> 现价 ≥ 保本价</span>
-      <span><b class="neg">止损触发</b> 现价 ≤ 止损价</span>
+      <span><b class="neg">普通止损</b> 现价 ≤ 止损价</span>
+      <span><b class="neg">吊灯止损</b> 建仓次日起，日内最低成交价 ≤ 止损线</span>
+      <span><b>吊灯收盘线</b> 尾盘预警须等收盘确认</span>
       <span><b>加速上涨/下跌</b> 30 分钟窗口量价加速度异动</span>
       <span><b>涨停封板</b> 触及涨停价后封住</span>
       <span><b>到期提醒</b> 持有满模型推荐交易日（到期日 10:00/14:00 推送）</span>
@@ -242,8 +244,8 @@ td.sym a:hover { color: var(--btn-active); }
 <script>
 const ALERT_LABELS = {
   sl_breached: "止损触发", tp_reached: "止盈达成", breakeven_hit: "保本命中",
-  ch_stop: "盘中止损", ch_close_1449: "收盘前预警", ch_close_1454: "收盘前预警",
-  ch_close_final: "收盘确认退出", ch_close_clear: "收盘未触发", ch_pending: "待开板退出",
+  ch_stop: "退出信号", ch_close_1449: "尾盘预警待确认", ch_close_1454: "尾盘预警待确认",
+  ch_close_final: "收盘确认退出", ch_close_clear: "预警已解除", ch_pending: "待开板退出",
   be_broken: "保本跌破", limit_up_sealed: "涨停封板", accel_down: "加速下跌",
   accel_up: "加速上涨", hold_expire: "到期提醒",
   hold_exit_am: "到期平仓(上午)", hold_exit_pm: "到期平仓(下午)",
@@ -373,6 +375,14 @@ function localDay() {
   return VisualMarketClock.shanghaiDay();
 }
 
+// 盘前快照即使日期正确，也可能仍按除权前的价格计算。整行与状态标签共用同一判断。
+function chandelierPriceNotice(p, today) {
+  if ((p.ch_entry_date || p.entry_date) >= today) return "";
+  if (p.ch_asof && p.ch_basis_verified !== undefined && !p.ch_basis_verified) return "价格口径待核验";
+  if (p.type === "batch" && (p.ch_asof !== today || !(p.ch_stop > 0))) return "吊灯价位待更新";
+  return "";
+}
+
 function condBadges(p, last) {
   const out = [];
   const hitCls = (triggered) => triggered ? "badge on" : "badge";
@@ -382,13 +392,26 @@ function condBadges(p, last) {
     const fresh = p.ch_asof === today;
     const stop = snapshot && p.ch_stop != null ? p.ch_stop : p.stop_loss;
     const armed = snapshot && p.ch_armed;
+    if (p.ch_pending) {
+      return `<span class="badge risk" title="${escAttr(p.ch_pending)}">已触发退出，待开板</span>`;
+    }
+    if ((p.ch_entry_date || p.entry_date) >= today) {
+      return '<span class="badge" title="下一交易日起监控">建仓当日不检查止损</span>';
+    }
+    const notice = chandelierPriceNotice(p, today);
+    if (notice) return `<span class="badge" title="待行情校准后显示监控价位">${notice}</span>`;
     const stopHit = last != null && stop != null && last <= stop;
-    out.push(`<span class="${stopHit ? "badge risk" : "badge"}" title="现价跌破盘中止损 ${fmt(stop)} 时卖出">盘中止损</span>`);
-    out.push(`<span class="badge" title="截至昨天最高价到过买入价+2.2N">保本${armed ? "开" : "关"}</span>`);
+    out.push(`<span class="${stopHit ? "badge risk" : "badge"}" title="日内最低成交价 ≤ ${fmt(stop)} 时触发盘中止损">${armed ? "保本止损" : "初始止损"}</span>`);
+    out.push(`<span class="badge" title="建仓日之后至昨日的最高价达到买入价 + 2.2N 后启用">保本${armed ? "已启用" : "未启用"}</span>`);
     const close = snapshot ? p.ch_close : null;
     const closeHit = last != null && close != null && stop != null && close > stop && last < close;
-    const why = snapshot && p.ch_reason ? p.ch_reason : "早盘更新";
-    out.push(`<span class="${closeHit ? "badge risk" : "badge"}" title="${escAttr(why)} ${fmt(close)}，按最终收盘价确认">收盘线</span>`);
+    if (close != null && stop != null && close <= stop) {
+      out.push('<span class="badge" title="无额外的收盘价格条件">收盘线同止损线</span>');
+    } else if (close != null) {
+      out.push(`<span class="${closeHit ? "badge risk" : "badge"}" title="收盘价低于 ${fmt(close)} 时确认退出">收盘线</span>`);
+    } else {
+      out.push('<span class="badge">收盘线待更新</span>');
+    }
     const held = fresh ? p.ch_held : null;
     const expire = fresh && p.ch_expire;
     out.push(`<span class="badge ${expire ? "expired" : ""}" title="有量交易日，满 15 日收盘卖">持有${held != null ? held + "日" : "—"}</span>`);
@@ -435,18 +458,20 @@ function renderPositions(positions) {
     const heldDays = p.entry_date
       ? Math.max(0, Math.round((Date.now() - new Date(p.entry_date + "T00:00:00")) / 864e5))
       : null;
-    const riskCell = (level, dir) => {
+    const riskCell = (level, dir, active = true) => {
       if (level == null) return '<span class="dim">—</span>';
       const d = distPct(last, level);
-      const hit = (dir === "up") ? (last != null && last >= level) : (last != null && last <= level);
+      const hit = active && last != null && (dir === "up" ? last >= level : last <= level);
       return `${fmt(level)} <span class="${hit ? "level-hit" : "dim"}" style="font-size:11px">(${dir === "up" ? "+" : ""}${d == null ? "—" : d.toFixed(1)}%)</span>`;
     };
     const ch = p.exit_mode === "chandelier" && Number(p.atr_n) > 0;
     const today = localDay();
-    const snapshot = ch && p.ch_asof && p.ch_asof <= today;
     const chFresh = ch && p.ch_asof === today;
-    const stopLevel = snapshot && p.ch_stop != null ? p.ch_stop : p.stop_loss;
+    const waiting = ch && chandelierPriceNotice(p, today);
+    const snapshot = ch && !waiting && p.ch_asof && p.ch_asof <= today;
+    const stopLevel = waiting ? null : snapshot && p.ch_stop != null ? p.ch_stop : p.stop_loss;
     const closeLevel = snapshot ? p.ch_close : null;
+    const checkStop = !waiting && !((p.ch_entry_date || p.entry_date) >= today) && !p.ch_pending;
     const holdCell = ch
       ? `${p.model_name ? escHtml(p.model_name) + "<br>" : ""}<span class="dim" style="font-size:11px">吊灯${chFresh && p.ch_held != null ? " · 持有 " + p.ch_held + "/15 日" : ""}</span>`
       : (p.has_hold_expire
@@ -454,25 +479,27 @@ function renderPositions(positions) {
         : '<span class="dim">—</span>');
     const lastA = lastAlertByTrade[p.id] || lastAlertByTrade["s:" + p.symbol];
     const chCloseCell = (closeLevel != null)
-      ? `${fmt(closeLevel)}${p.ch_reason ? ` <span class="dim" style="font-size:11px">(${escHtml(p.ch_reason)})</span>` : ""}`
+      ? `${fmt(closeLevel)} <span class="dim" style="font-size:11px">${stopLevel != null && closeLevel <= stopLevel ? "同止损线" : escHtml(p.ch_reason || "")}</span>`
         + (chFresh ? "" : `<br><span class="dim">沿用 ${escHtml(p.ch_asof)}</span>`)
       : '<span class="dim">—</span>';
-    const chBeCell = p.breakeven != null
-      ? `${fmt(p.breakeven * (p.ch_entry_scale || 1))} <span class="dim" style="font-size:11px">(${snapshot && p.ch_armed ? "开" : "关"})</span>`
+    const chBeCell = !waiting && p.breakeven != null
+      ? `${fmt(snapshot && p.ch_armed ? stopLevel : (p.ch_breakeven ?? p.breakeven * (p.ch_entry_scale || 1)))} <span class="dim" style="font-size:11px">${snapshot && p.ch_armed ? "已启用" : "未启用"}</span>`
       : '<span class="dim">—</span>';
+    const basis = chFresh && !waiting && p.type === "batch" && p.ch_basis_entry != null && p.ch_basis_entry !== p.entry_price
+      ? `<br>监控基准 ${fmt(p.ch_basis_entry)}` : "";
     const triggered = (last != null && (
       (ch
-        ? (stopLevel != null && last <= stopLevel)
+        ? (checkStop && stopLevel != null && last <= stopLevel)
         : ((p.stop_loss != null && last <= p.stop_loss) ||
            (p.take_profit != null && last >= p.take_profit)))));
     return `<tr class="${triggered ? "triggered" : ""}">
       ${symbolCell(p.name, p.symbol)}
       <td class="num"><span id="q-last-${escAttr(p.symbol)}">${fmt(last)}</span><br><span class="${chg >= 0 ? "pos" : "neg"}" style="font-size:11px" id="q-chg-${escAttr(p.symbol)}">${chg == null ? "—" : pctStr(chg)}</span></td>
-      <td class="num">${fmt(p.entry_price)}</td>
+      <td class="num">${fmt(p.entry_price)}${ch && p.type === "batch" ? '<br><span class="dim">持仓成交均价</span>' : ""}${basis}</td>
       <td class="num">${p.quantity ?? "—"}</td>
       <td class="num">${ch ? chCloseCell : riskCell(p.take_profit, "up")}</td>
       <td class="num">${ch ? chBeCell : riskCell(p.breakeven, "up")}</td>
-      <td class="num">${ch ? riskCell(stopLevel, "down") : riskCell(p.stop_loss, "down")}</td>
+      <td class="num">${ch ? riskCell(stopLevel, "down", checkStop) : riskCell(p.stop_loss, "down")}</td>
       <td>${holdCell}</td>
       <td><div class="cond-badges">${condBadges(p, last)}</div></td>
       <td class="dim" style="font-size:11px">${lastA ? (ALERT_LABELS[lastA.alert_type] || lastA.alert_type) + "<br>" + (lastA.fired_at || "").replace("T", " ").slice(0, 16) : "—"}</td>
