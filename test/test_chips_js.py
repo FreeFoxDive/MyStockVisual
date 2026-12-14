@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import unittest
@@ -87,6 +88,24 @@ class TestChipsResample(unittest.TestCase):
         self.assertEqual(out[0][0], 0.0)   # 8.5 在桶区间外
         self.assertEqual(out[-1][0], 0.0)  # 13.5 在桶区间外
         self.assertGreater(max(row[0] for row in out), 0.0)
+
+    def test_log_bins_have_equal_screen_height_and_use_price_weights(self):
+        out = json.loads(run_chips_js("""
+const chip = {buckets: [{price: 1, weight: 0}, {price: 256, weight: 1}]};
+process.stdout.write(JSON.stringify(ChipChart.resample(chip, 1, 256, 4, true)));
+"""))
+        # 每个区间的中心是两端价格的几何平均数，权重仍按实际价格插值。
+        self.assertEqual(len(out), 4)
+        for (weight, price), expected in zip(out, (2, 8, 32, 128)):
+            self.assertAlmostEqual(price, expected)
+            self.assertAlmostEqual(weight, (expected - 1) / 255)
+
+    def test_nonpositive_log_range_skips_sampling(self):
+        out = json.loads(run_chips_js("""
+const chip = {buckets: []};
+process.stdout.write(JSON.stringify([0, -1].map(lo => ChipChart.resample(chip, lo, 10, 4, true))));
+"""))
+        self.assertEqual(out, [[], []])
 
     def test_bucket_count_clamped(self):
         out = json.loads(run_chips_js(
@@ -204,11 +223,12 @@ class TestChipsOverlay(unittest.TestCase):
         "chipAvg": "#d4a017", "chipMedian": "#7e57c2",
     }
 
-    def _overlay(self, chip):
+    def _overlay(self, chip, **options):
         cfg = {
             "gi": 1, "left": "86%", "right": "3%", "top": "2%", "height": "80%",
             "colors": self.COLORS, "lastClose": 11.0,
             "min": 10.0, "max": 12.0, "pxHeight": 600,
+            **options,
         }
         return json.loads(run_chips_js(
             "const p = JSON.parse(process.argv[1]);"
@@ -216,6 +236,7 @@ class TestChipsOverlay(unittest.TestCase):
             "const pick = function(n){return out.series.filter(function(s){return s.name===n;})[0]||{};};"
             "process.stdout.write(JSON.stringify({"
             "names: out.series.map(function(s){return s.name;}),"
+            "axis: out.yAxis.type, firstPrice: out.series[0].data[0][1],"
             "avgLabel: (pick('筹码均本').endLabel||{}).color,"
             "medianLabel: (pick('筹码中位价').endLabel||{}).color,"
             "medianLine: (pick('筹码中位价').lineStyle||{}).color,"
@@ -234,6 +255,25 @@ class TestChipsOverlay(unittest.TestCase):
         self.assertEqual(out["medianLine"], self.COLORS["chipMedian"])
         self.assertEqual(out["medianLabel"], self.COLORS["chipMedian"])
         self.assertEqual(out["avgLabel"], self.COLORS["chipAvg"])
+
+    def test_log_overlay_samples_and_separates_labels_on_the_same_axis(self):
+        chip = {"buckets": self.BUCKETS, "avgCost": 81, "medianCost": 85}
+        log = self._overlay(chip, min=1, max=100, n=2, logScale=True)
+        self.assertEqual(log["axis"], "log")
+        self.assertAlmostEqual(log["firstPrice"], math.sqrt(10))
+        gap = math.log(85 / 81) * 600 / math.log(100)
+        self.assertGreaterEqual(gap + log["avgOffset"][1] - log["medianOffset"][1], 14)
+        linear = self._overlay(chip, min=1, max=100, n=2)
+        self.assertEqual(linear["axis"], "value")
+        self.assertEqual(linear["firstPrice"], 25.75)
+        self.assertEqual(linear["avgOffset"], [2, 0])
+        self.assertEqual(linear["medianOffset"], [2, 0])
+
+    def test_log_labels_far_apart_at_low_prices_keep_their_position(self):
+        chip = {"buckets": self.BUCKETS, "avgCost": 1, "medianCost": 1.3}
+        out = self._overlay(chip, min=1, max=100, logScale=True)
+        self.assertEqual(out["avgOffset"], [2, 0])
+        self.assertEqual(out["medianOffset"], [2, 0])
 
     def test_overlay_omits_median_when_absent(self):
         chip = {"buckets": self.BUCKETS, "avgCost": 11.0}

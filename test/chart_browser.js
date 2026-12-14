@@ -165,6 +165,179 @@ window.addEventListener('load', async () => {
     document.querySelector('#btn-refresh').click();
   }
   function hasLine(id) { return STATE.draw.drawings[0]?.id === id; }
+
+  async function checkPeriodReturnAndResize() {
+    // 周线还没载入就切回相同的日线，原来的画线也要重新加载。
+    switchPeriod('1w');
+    switchPeriod('1d');
+    await waitFor(() => hasLine('A') && !STATE._foregroundLoading, 'drawings after a rapid period round trip');
+    const wrap = document.getElementById('chart-wrap'), flex = wrap.style.flex;
+    const height = STATE.chart.getHeight();
+    const aligned = () => {
+      const grid = chartModel().getComponent('grid', 2).coordinateSystem.getRect();
+      return Math.abs(STATE._gridRects[2].top - grid.y) < 1
+        && Math.abs(STATE.draw._labels.find(l => l.text === 'MACD').y - grid.y - 15) < 1;
+    };
+    try {
+      wrap.style.flex = '0 0 ' + (height - 100) + 'px';
+      await waitFor(() => STATE.chart.getHeight() < height && aligned(), 'panel hit boxes and labels follow container resize');
+    } finally {
+      wrap.style.flex = flex;
+    }
+    await waitFor(() => STATE.chart.getHeight() === height && aligned(), 'restore chart height');
+  }
+
+  async function checkChipSpacing() {
+    const chart = STATE.chart, chip = document.getElementById('chk-chip'), checked = chip.checked;
+    const original = { klineData: STATE.klineData, chips: STATE.chips, logScale: STATE.logScale };
+    const { startValue, endValue } = chartModel().getComponent('dataZoom', 0).option;
+    const series = name => chartModel().getSeriesByName(name)[0];
+    const labelY = name => chart.getViewOfSeriesModel(series(name))._endLabel.getComputedTransform()[5];
+    const y = (price, yAxisIndex = 0) => chart.convertToPixel({ yAxisIndex }, price);
+    async function check(stage) {
+      // 等缩放联动和 lazyUpdate 各走一帧，再量真实柱形和标签中心。
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const bars = series('筹码').getData(), gi = STATE._chip.gi;
+      const grid = chartModel().getComponent('grid', gi).coordinateSystem.getRect();
+      const step = grid.height / bars.count();
+      assert(bars.count() > 1 && Math.abs(y(50, gi) - y(50)) < 0.1, stage + ' aligns the two price axes');
+      for (let i = 0; i < bars.count(); i++) {
+        const rect = bars.getItemGraphicEl(i).shape;
+        const top = grid.y + grid.height - (i + 1) * step;
+        assert(rect.width > 0 && Math.abs(rect.y - top) < 0.1 && Math.abs(rect.height - step) < 0.1,
+          stage + ' continuous chip bar ' + i);
+      }
+      const gap = labelY('筹码均本') - labelY('筹码中位价');
+      assert(gap >= 13.9, stage + ' separates cost labels');
+      if (!STATE.logScale) assert(Math.abs(gap - (y(81) - y(85))) < 0.1, 'linear labels drop log offsets');
+    }
+    try {
+      // 去掉第一根后对数轴从 1–100 缩到 10–100，必须重新采样。
+      const klines = original.klineData.klines.map((k, i) => ({ ...k, low: i ? 11 : 1, high: 100, open: 15, close: 25 }));
+      STATE.klineData = { ...original.klineData, klines };
+      STATE.chips = { avgCost: 81, medianCost: 85, buckets: [{ price: 0, weight: 1 }, { price: 100, weight: 1 }] };
+      chip.checked = STATE.logScale = true;
+      updateChart(false);
+      await check('initial log');
+      const min = resolvedKlineYExtent().min;
+      chart.dispatchAction({ type: 'dataZoom', startValue: 4, endValue: klines.length - 1 });
+      await check('zoomed log');
+      assert(resolvedKlineYExtent().min > min, 'zoom changes the log price range');
+      STATE.logScale = false;
+      updateChart(false);
+      await check('linear');
+    } finally {
+      chart.dispatchAction({ type: 'dataZoom', startValue, endValue }, { silent: true });
+      chip.checked = checked;
+      Object.assign(STATE, original);
+      updateChart(false);
+    }
+  }
+
+  async function checkLiveCurveUpdates() {
+    const boll = document.getElementById('chk-boll');
+    const chip = document.getElementById('chk-chip');
+    const cross = document.getElementById('chk-cross'), patterns = document.getElementById('chk-patterns');
+    const original = { maPeriods: STATE.maPeriods, bollParams: STATE.bollParams, chips: STATE.chips };
+    const last = { ...STATE.klineData.klines.at(-1) };
+    const value = name => chartModel().getSeriesByName(name)[0].option.data.at(-1);
+    const aligned = () => Math.abs(STATE.chart.convertToPixel({ yAxisIndex: 0 }, 1)
+      - STATE.chart.convertToPixel({ yAxisIndex: STATE._chip.gi }, 1)) < 0.1;
+    const showBoll = boll.checked, showChip = chip.checked, showCross = cross.checked, showPatterns = patterns.checked;
+    const signals = () => chartModel().getSeriesByName('K线')[0].option.markPoint.data
+      .filter(m => !m.tradeSide && m.coord[0] === STATE.klineData.klines.length - 1).map(m => m.name).join();
+    try {
+      boll.checked = chip.checked = cross.checked = patterns.checked = true;
+      STATE.chips = { buckets: [{ price: 1, weight: 1 }] };
+      STATE.maPeriods = [5, 13, 21];
+      STATE.bollParams = { n: 7, k: 2.5 };
+      updateChart(false);
+      await waitFor(aligned, 'initial chip axis');
+      applyServerBars([{ ...last, high: 1.8, close: 1.7, boll_mid: 1.035 }]);
+      requestBarPatchDraw();
+      await waitFor(() => Math.abs(value('MA13') - (1 + 0.7 / 13)) < 1e-9 && aligned(), 'live MA13 and chip axis');
+      assert(signals() === '金叉', 'live MA crossing added');
+      const snapshot = () => ['MA5', 'MA13', 'MA21', 'BOLL中轨', 'BOLL上轨', 'BOLL下轨'].map(value).join();
+      const live = snapshot();
+      updateChart(false);
+      assert(live === snapshot(), 'live curves agree with a full render using custom periods');
+      for (const [close, expected] of [[0.7, '死叉'], [1, '十字星'], [1.7, '金叉']]) {
+        applyServerBars([{ ...last, low: 0.6, high: 1.8, close }]);
+        requestBarPatchDraw();
+        await waitFor(() => signals() === expected, 'replace previous signal with ' + expected);
+      }
+      Object.assign(STATE, original);
+      updateChart(false);
+      applyServerBars([{ ...last, close: 1.7, ma5: 1.123 }]);
+      requestBarPatchDraw();
+      await waitFor(() => value('MA5') === 1.123, 'indicator correction at the same close');
+      assert(legendReadouts().labels.some(label => label.text === 'MA5 1.123'), 'legend uses the corrected MA');
+    } finally {
+      Object.assign(STATE, original);
+      boll.checked = showBoll;
+      chip.checked = showChip;
+      cross.checked = showCross;
+      patterns.checked = showPatterns;
+      const bars = STATE.klineData.klines;
+      bars[bars.length - 1] = last;
+      STATE._maCache = null;
+      updateChart(false);
+    }
+  }
+
+  // 全历史图的高亮有独立画布，检查 option 或 displayList 无法发现留在这里的旧像素。
+  function hasHoverPixels() {
+    const cv = STATE.chart.getDom().querySelector('canvas[data-zr-dom-id="zr_100000"]');
+    return cv && cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data.some(v => v);
+  }
+
+  async function checkDrawModeZoom() {
+    const chart = STATE.chart, zr = chart.getZr();
+    const last = STATE.klineData.klines.length - 1;
+    const ma = name => chart.getViewOfSeriesModel(chartModel().getSeriesByName(name)[0])._polyline;
+    // 回到首屏的 80 根。异步补齐筹码或交易记录后，同一张图的动画已关闭。
+    STATE._drawnKlineWindow = null;
+    updateChart(false);
+    await waitFor(() => zr.animation.isFinished(), 'settle initial chart');
+    function checkPositions(stage) {
+      const data = chartModel().getSeriesByIndex(0).getData();
+      const candleType = data.getItemGraphicEl(0).type;
+      const candles = zr.storage.getDisplayList().filter(el => el.type === candleType);
+      assert(data.count() === 40 && candles.length === data.count(), stage + ' has only the 40 visible candles');
+      const x = index => chart.convertToPixel({ xAxisIndex: 0 }, index);
+      // 用实际绘制的影线和曲线检查，旧动画能改写图形而不改变 option 中的数据。
+      for (let i = 0; i < candles.length; i++) {
+        const wickX = data.getItemGraphicEl(i).shape.points.at(-1)[0];
+        assert(Math.abs(wickX - x(data.getRawIndex(i))) < 1, stage + ' candle ' + i);
+      }
+      for (const name of ['MA5', 'MA10', 'MA20', 'MA250']) {
+        const line = ma(name);
+        assert(Math.abs(line.shape.points.at(-2) - x(last)) < 0.1, stage + ' ' + name + ' reaches the last candle');
+        assert(!line.currentStates.includes('emphasis'), stage + ' ' + name + ' drops the previous hover');
+      }
+    }
+    for (const draw of [true, false]) {
+      // 普通模式由十字线联动高亮。画线模式在两根蜡烛之间直接命中水平的均线。
+      const P = drawMapper(), bar = STATE.klineData.klines[last - 10];
+      const zrX = P.x(last - (draw ? 10 : 10.5)), zrY = P.y(draw ? (bar.high + bar.close) / 2 : bar.ma5);
+      zr.handler.dispatch('mousemove', { zrX, zrY });
+      await waitFor(() => zr.storage.getDisplayList().some(el =>
+        el.type === 'ec-polyline' && el.currentStates.includes('emphasis')), draw ? 'axis hover' : 'direct MA hover');
+      if (draw) {
+        chart.dispatchAction({ type: 'dataZoom', startValue: last - 39, endValue: last,
+          animation: { duration: 100, easing: 'cubicOut' } });
+      }
+      toggleDrawMode();
+      assert(STATE.draw.enabled === draw && !!STATE._drawnKlineWindow.futureBars === draw, 'toggle prediction space');
+      checkPositions('switch');
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      await waitFor(() => zr.animation.isFinished(), 'settle mode switch');
+      checkPositions('settled');
+    }
+    chart.dispatchAction({ type: 'dataZoom', start: 0, end: 100 });
+    await waitFor(() => STATE.draw._verticalLayer, 'restore full history and its vertical line');
+  }
+
   async function checkFullHistorySymbolSwitch() {
     const etf = '512980.SH', stock = '600003.SH';
     const originalFetch = window.fetch;
@@ -236,6 +409,7 @@ window.addEventListener('load', async () => {
       applyServerBars([{ ...last, close: 1 }]);
       requestBarPatchDraw();
       await waitFor(() => ma250().data.at(-1) === 1, 'restore fixture close');
+      await checkLiveCurveUpdates();
 
       STATE.maPeriods = [5, 250, 250];
       updateChart(false);
@@ -250,15 +424,26 @@ window.addEventListener('load', async () => {
       assert(series('MA5').data[0] === 1 && chartModel().getComponent('dataZoom', 0).option.startValue === 0, 'ETF MA in overview');
       assert(ma250().data[248] === null && ma250().data[249] === 1 && ma250().data[1200] === 1,
         'annual MA starts at the 250th bar and stays continuous through the page join');
+      await checkDrawModeZoom();
+      STATE.chart.dispatchAction({ type: 'highlight', seriesName: 'MA250' });
+      await waitFor(hasHoverPixels, 'annual MA hover layer');
+      annualCheck().checked = false;
+      updateChart(false);
+      assert(!hasHoverPixels(), 'removing the highlighted annual MA clears its pixels');
+      annualCheck().checked = true;
+      updateChart(false);
 
       holdEtf = true;
       const staleRefresh = fetchData({ silent: true });
       await waitFor(() => releaseEtf, 'old ETF refresh in flight');
+      STATE.chart.dispatchAction({ type: 'highlight', seriesName: 'MA5' });
+      await waitFor(hasHoverPixels, 'highlight the ETF before switching stocks');
       switchChart(stock);
       await waitFor(() => releaseStock, 'waiting for stock');
       await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       assert(!chartModel().getSeries().length && !STATE.klineData && !STATE.draw.drawings.length && !STATE.draw._verticalLayer,
         'the pending stock has no ETF series or drawings');
+      assert(!hasHoverPixels(), 'no ETF hover pixels during the switch');
       const cv = document.getElementById('draw-overlay');
       assert(!cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data.some(v => v),
         'no old legend or annotation pixels during the switch');
@@ -304,8 +489,15 @@ window.addEventListener('load', async () => {
       await waitFor(() => STATE.klineData?.symbol === stock && !STATE._foregroundLoading, 'retry loads stock');
       assert(series('MA5').data.at(-1) === 35, 'retry draws stock indicators');
 
+      await waitFor(() => STATE.draw._loadedKey === stock + ':1d', 'stock drawings available');
+      toggleDrawMode();
+      setDrawTool('trend');
+      assert(drawPanLocked(), 'drawing owns the next drag');
       document.getElementById('btn-intraday').click();
       await waitFor(() => STATE.intradayData?.symbol === stock && !STATE._intradayLoading, 'stock intraday');
+      assert(!STATE.draw.enabled && !drawPanLocked() && document.getElementById('draw-palette').style.display === 'none',
+        'intraday closes the palette and releases chart drags');
+      setDrawTool('select');
       assert(getComputedStyle(annualCheck().parentElement).display === 'none' && !ma250(), 'intraday omits annual MA');
       localStorage.removeItem('vi_v5_' + etf + '_1m');
       const symbolLink = document.getElementById('info-sym');
@@ -1557,6 +1749,8 @@ window.addEventListener('load', async () => {
            table.rows[1].cells[1].firstChild.rel.includes('noopener'), 'announcement links');
 
     await waitFor(() => hasLine('A'), 'initial drawing');
+    await checkPeriodReturnAndResize();
+    await checkChipSpacing();
     await checkAlertKeyboardIsolation();
     for (const [id, show] of [
       ['poscalc-modal', openPosCalcModal], ['alerts-modal', openAlertsModal],

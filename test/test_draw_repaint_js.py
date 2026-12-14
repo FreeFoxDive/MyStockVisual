@@ -342,18 +342,23 @@ class AxisProjectionTest(unittest.TestCase):
     def setUpClass(cls):
         cls.src = INDEX_HTML.read_text(encoding="utf-8")
 
-    def _run(self, log_scale):
-        log = "true" if log_scale else "false"
+    def _run(self, log_scale, *, flat=False, period="1d"):
+        # 分时始终是线性轴，切换周期时保留用户对 K 线的对数轴偏好。
+        axis_is_log = log_scale and period != "intraday"
+        state = {"logScale": log_scale, "period": period}
+        bars = [{"low": 10, "high": 100}]
+        if flat:
+            bars.append({"low": 11, "high": 11, "open": 11, "close": 11})
         script = (
             _extract_fn(self.src, "chartModel") + "\n"
             + _extract_fn(self.src, "priceYMapper") + "\n"
-            + "const LO = 10, HI = 100;   // 末根 low/high\n"
-            + "const BARS = [{ low: LO, high: HI }];\n"
-            + "const STATE = { logScale: " + log + ", chart: null };\n"
+            + "const LO = 10, HI = 100;   // 价格轴上下限\n"
+            + f"const BARS = {json.dumps(bars)};\n"
+            + f"const STATE = {json.dumps(state)};\n"
             + "const calls = [];\n"
             + "STATE.chart = { getModel: () => ({}), convertToPixel: (finder, coord) => {\n"
             + "  calls.push(coord[1]);\n"
-            + "  if (" + log + ") {\n"
+            + f"  if ({json.dumps(axis_is_log)}) {{\n"
             + "    if (coord[1] === 0) return [600, null];          // 对数轴上 price=0 非法\n"
             + "    const t = (Math.log(coord[1]) - Math.log(LO)) / (Math.log(HI) - Math.log(LO));\n"
             + "    return [600, 200 - 100 * t];                     // 10→200, 100→100\n"
@@ -388,6 +393,21 @@ class AxisProjectionTest(unittest.TestCase):
         self.assertAlmostEqual(out["yMid"], 150, places=3, msg="对数轴按对数插值 (几何中点居中)")
         self.assertAlmostEqual(out["back"], 31.623, places=3,
                                msg="priceAt 是 yOf 的逆: y=中点 → 几何平均价")
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
+    def test_log_axis_with_flat_final_candle(self):
+        out = self._run(log_scale=True, flat=True)
+        self.assertFalse(out["null"], "末根一字板时仍应重投影画线")
+        self.assertTrue(all(price > 0 for price in out["calls"]))
+        self.assertAlmostEqual(out["yMid"], 150, places=3)
+        self.assertAlmostEqual(out["back"], 31.623, places=3)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
+    def test_intraday_remains_linear_with_log_kline_preference(self):
+        out = self._run(log_scale=True, period="intraday")
+        self.assertFalse(out["null"])
+        self.assertEqual(out["calls"], [0, 1])
+        self.assertAlmostEqual(out["back"], 55, places=3, msg="线性轴的中点应为算术平均价")
 
 
 class DrawRepaintBehaviorTest(unittest.TestCase):
@@ -465,7 +485,7 @@ class DrawRepaintBehaviorTest(unittest.TestCase):
         self.assertEqual(out[4]["painted"], ["d1", "d2"] * 3, "三次都完整画出")
 
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
-    def test_live_annual_ma_and_drawings_share_one_repaint(self):
+    def test_live_patch_repaints_legend_and_drawings_once(self):
         script = "\n".join(_extract_fn(self.src, fn) for fn in (
             "requestBarPatchDraw", "patchLastBarOnChart", "redrawDrawings",
         )) + r"""
@@ -486,14 +506,17 @@ const C = noop, layoutPriceTagSlots = noop, buildKlineMarkLines = noop;
 const buildGapMarkArea = noop, buildFutureZoneMarkArea = noop, mergeFutureZone = noop;
 const buildVolPoint = noop, patchIndicatorLastPoints = noop;
 const buildOhlcPoint = bar => bar.close;
-const effectiveMaBoll = () => ({ annualMa: [12.125] });
+const effectiveMaBoll = () => ({ ma: [], annualMa: STATE.annualMa ? [12.125] : null });
+const buildKlineSignalMarks = () => [];
 let painted = 0;
 function _renderDrawingsNow() { painted++; }
 
-for (const [annual, drawings, expected] of [
-  [true, [{ type: 'rect' }], 1], [true, [], 1], [false, [{ type: 'poly' }], 1], [false, [], 0],
+for (const [annual, drawings] of [
+  [true, [{ type: 'rect' }]], [true, []], [false, [{ type: 'poly' }]],
+  [false, [{ type: 'hline' }]], [false, []],
 ]) {
   painted = 0;
+  STATE.annualMa = annual;
   STATE.draw = { visible: true, drawings, _retry: 0 };
   const series = [{ name: 'K线', data: [12] }];
   if (annual) series.push({ name: ANNUAL_MA_NAME, data: [12] });
@@ -505,7 +528,7 @@ for (const [annual, drawings, expected] of [
   requestBarPatchDraw();
   for (let i = 0; queue.length && i < 4; i++) queue.shift()();
   assert.equal(queue.length, 0);
-  assert.equal(painted, expected, JSON.stringify({ annual, drawings }));
+  assert.equal(painted, 1, JSON.stringify({ annual, drawings }));
   assert.equal(series[0].data[0], 13);
   if (annual) assert.equal(series[1].data[0], 12.125);
 }

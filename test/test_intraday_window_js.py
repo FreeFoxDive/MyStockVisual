@@ -456,7 +456,7 @@ process.stdout.write(JSON.stringify({
 
     def test_switch_period_renders_cached_intraday_while_update_is_pending(self):
         functions = ("switchPeriod", "cancelHistoryLoading", "klineRenderKey", "sameKlineBars", "renderFetchedKline", "renderIntraday",
-                     "intradaySessionSlots", "intradayPad", "intradayAvgLabel",
+                     "finishKlineUpdateAnimations", "intradaySessionSlots", "intradayPad", "intradayAvgLabel",
                      "fetchIntraday", "unpackChartRows", "minuteViewSessionKey",
                      "beginMinuteViewRequest", "finishMinuteViewRequest")
         script = "\n".join(_extract_fn(self.src, name) for name in functions) + """
@@ -476,6 +476,7 @@ let requests = [];
 const fetch = url => new Promise(resolve => requests.push({url, resolve}));
 let axis, meanLine;
 STATE.chart = {setOption: o => {axis = o.xAxis[0].data; meanLine = o.series.find(s => s.name === '均点')},
+               getZr: () => ({animation: {isFinished: () => true}, refreshHoverImmediately: noop}),
                getWidth: () => 800, getHeight: () => 400};
 const document = {getElementById: () => ({checked:false})};
 const isPhoneUi = () => false, sidePanelOn = () => false, isHaltBar = () => false, C = () => ({}),
@@ -620,6 +621,44 @@ process.stdout.write(JSON.stringify(out));
             self.assertEqual(m["filled"], n, f"{n} 根时落槽数不对")
             self.assertEqual(m["firstFilled"], 0, "第一根永远贴左缘")
             self.assertEqual(m["lastFilled"], n - 1, f"{n} 根时末根槽位不对")
+
+    def test_intraday_dif_ignores_unfinished_kline_zoom(self):
+        """切分时后，同名 DIF 曲线不能再被上一张图的缩放动画改写。"""
+        functions = ("finishKlineUpdateAnimations", "renderIntraday", "intradayAvgLabel")
+        script = self.fns + "\n" + "\n".join(_extract_fn(self.src, n) for n in functions) + """
+const assert = require('node:assert/strict');
+const echarts = require(process.argv[2]);
+const chart = echarts.init(null, null, { renderer: 'svg', ssr: true, width: 800, height: 500 });
+const STATE = { chart, symbol: '002472.SZ', period: 'intraday', _drawnKlineWindow: {}, _chip: { gi: 2 } };
+globalThis.document = { createElement: () => null, getElementById: id => ({ checked: id === 'chk-macd' }) };
+const noop = () => {}, applySidePanels = noop, sidePanelOn = noop, panelGridLeft = noop, panelGridRight = noop,
+      buildTradeMarkers = noop, buildKlineMarkLines = noop, isHaltBar = noop, isPhoneUi = noop,
+      markFirstChart = noop, spanPx = noop, mainRowOffsets = () => ({}), chartTitleText = noop, intradayAvgText = noop,
+      cacheGridRects = noop, redrawDrawings = noop, refreshPriceTagLayout = noop, C = () => ({}),
+      TradeBars = { group: noop }, INTRADAY_EMPTY_CANDLE = '-', MAIN_TITLE_FONT = '';
+try {
+  const dates = Array.from({ length: 80 }, (_, i) => 'D' + i);
+  chart.setOption({ xAxis: { type: 'category', data: dates }, yAxis: {}, dataZoom: [{ type: 'inside' }],
+    series: [{ name: 'DIF', type: 'line', symbol: 'none', data: dates.map((_, i) => i % 2) }] });
+  // SSR 默认跳过动画，启用和浏览器相同的曲线更新路径。
+  echarts.env.node = false;
+  chart.getModel().ssr = false;
+  const dif = () => chart.getViewOfSeriesModel(chart.getModel().getSeriesByName('DIF')[0])._polyline;
+  chart.dispatchAction({ type: 'dataZoom', startValue: 40, endValue: 79, animation: { duration: 100 } });
+  assert(dif().animators.some(a => a.scope === 'update'), 'zoom animation started');
+  const bars = JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'));
+  renderIntraday({ symbol: STATE.symbol, bars });
+  // 直接推进至末帧。旧动画只覆盖前 40 个点，单查分时末槽会漏报。
+  dif().stopAnimation('update', true);
+  const x = chart.convertToPixel({ xAxisIndex: 1 }, 39);
+  assert(Math.abs(dif().shape.points[39 * 2] - x) < 0.1, 'DIF stays on intraday slot 39');
+  assert.equal(STATE._chip, null);
+} finally {
+  chart.dispose();
+}
+"""
+        bars = [dict(bar, macd_dif=0.05, macd_dea=0.02) for bar in self._payload(60)]
+        run_node_json(script, bars, str(ECHARTS_JS))
 
     def test_afternoon_first_bar_lands_after_the_lunch_gap(self):
         """午休: 120 根是半场 (末槽 119), 第 121 根 (13:01) 必须是槽 120。"""

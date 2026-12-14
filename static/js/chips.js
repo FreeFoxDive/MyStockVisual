@@ -44,13 +44,14 @@
    * 按价格高低上下对称错开; 价高者画面上方 (y 更小), 故其 y 为负。
    * 价格够远/无中位价/区间非法时保持原偏移。
    */
-  function endLabelOffsets(avgCost, medianCost, min, max, pxHeight) {
+  function endLabelOffsets(avgCost, medianCost, min, max, pxHeight, logScale = false) {
     const out = { avg: LABEL_BASE_OFFSET.slice(), median: LABEL_BASE_OFFSET.slice() };
     if (avgCost == null || medianCost == null) return out;
-    const span = max - min;
-    if (!(span > 0) || !(pxHeight > 0)) return out;
-    const gapPx = Math.abs(avgCost - medianCost) * pxHeight / span;
-    if (gapPx >= LABEL_MIN_GAP_PX) return out;
+    const project = logScale ? Math.log : Number;
+    const span = project(max) - project(min);
+    if (!Number.isFinite(span) || span <= 0 || !(pxHeight > 0)) return out;
+    const gapPx = Math.abs(project(avgCost) - project(medianCost)) * pxHeight / span;
+    if (!Number.isFinite(gapPx) || gapPx >= LABEL_MIN_GAP_PX) return out;
     const push = Math.ceil((LABEL_MIN_GAP_PX - gapPx) / 2);
     const avgAbove = avgCost >= medianCost;
     out.avg[1] = avgAbove ? -push : push;
@@ -146,16 +147,19 @@
   }
 
   /**
-   * 把 150 桶分布按可见价格区间 [min,max] 重采样为 n 个等距点。
+   * 按屏幕高度等距取柱中心。对数轴先在对数空间分桶，再用实际价格插值权重。
    * 返回 [[weight, price], ...] (价格升序), 供 ECharts custom 系列使用。
    */
-  function resample(chip, min, max, n) {
+  function resample(chip, min, max, n, logScale = false) {
     n = Math.max(2, Math.min(900, Math.round(n) || 0));
-    if (!(max > min)) return [];
-    const step = (max - min) / n;
+    const project = logScale ? Math.log : Number;
+    const lo = project(min), hi = project(max);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return [];
+    const step = (hi - lo) / n;
     const data = new Array(n);
     for (let i = 0; i < n; i++) {
-      const p = min + step * (i + 0.5);
+      const center = lo + step * (i + 0.5);
+      const p = logScale ? Math.exp(center) : center;
       data[i] = [weightAt(chip.buckets, p), p];
     }
     return data;
@@ -168,7 +172,7 @@
 
   /**
    * 构建筹码叠加的 ECharts option 片段。
-   * cfg: { gi, left, right, top, height, colors, lastClose, min, max, pxHeight, n }
+   * cfg: { gi, left, right, top, height, colors, lastClose, min, max, pxHeight, n, logScale }
    * 返回 { grid, xAxis, yAxis, series:[barSeries, avgLine], n, pxHeight, barPx }
    */
   function buildOverlay(chip, cfg) {
@@ -179,10 +183,10 @@
     const pxHeight = cfg.pxHeight || 600;
     const n = cfg.n || bucketCount(pxHeight);
     const barPx = Math.max(1, pxHeight / n);
-    const data = resample(chip, min, max, n);
+    const data = resample(chip, min, max, n, cfg.logScale);
     const maxW = chip.buckets.reduce((m, b) => Math.max(m, b.weight), 0) || 1;
     const xMax = maxW * 1.08;
-    const labelOff = endLabelOffsets(chip.avgCost, chip.medianCost, min, max, pxHeight);
+    const labelOff = endLabelOffsets(chip.avgCost, chip.medianCost, min, max, pxHeight, cfg.logScale);
 
     const barSeries = {
       name: '筹码',
@@ -263,7 +267,7 @@
       },
       yAxis: {
         gridIndex: gi,
-        type: 'value',
+        type: cfg.logScale ? 'log' : 'value',
         min: min,
         max: max,
         show: false,

@@ -44,7 +44,7 @@ def _extract_fn(src: str, name: str) -> str:
 
 
 _EXTRACT = ["drawPanLocked", "applyDrawPanLock", "getSelected", "clearSelectedSegment",
-            "selectDrawing", "setDrawTool", "toggleDrawMode"]
+            "selectDrawing", "setDrawTool", "resetChartHover", "toggleDrawMode"]
 
 # 假 chart: 只记录 moveOnMouseMove 是否被写过 (以及最终值), 其余 setOption/dispatchAction 忽略。
 _HARNESS = r"""

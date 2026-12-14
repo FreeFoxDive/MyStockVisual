@@ -238,6 +238,9 @@ const layoutPriceTagSlots = () => {};
 const buildKlineMarkLines = () => ({ data: [] });
 const buildOhlcPoint = k => [k.open, k.close, k.low, k.high];
 const buildVolPoint = () => {};
+const effectiveMaBoll = () => ({ ma: [] });
+const buildKlineSignalMarks = () => [];
+const redrawDrawings = () => {};
 const patchIndicatorLastPoints = () => {};
 let hasGap = true;
 const buildGapMarkArea = () => hasGap ? {
@@ -300,10 +303,7 @@ class MarkPointTooltipTest(unittest.TestCase):
         cls.src = INDEX_HTML.read_text(encoding="utf-8")
 
     def _marks_block(self):
-        """updateChart 里构建 金叉死叉/形态 extraMarks 的那段真实源码。"""
-        start = self.src.index("金叉死叉 + K线形态 markPoint")
-        end = self.src.index("const klineMarkPoint", start)
-        return self.src[start:end]
+        return _extract_fn(self.src, "buildKlineSignalMarks")
 
     def _trade_markers_block(self):
         start = self.src.index("function buildTradeMarkers")

@@ -2649,9 +2649,11 @@ function chartModel() {
 function priceYMapper(bars) {
   const chart = STATE.chart;
   if (!chart || !chartModel() || !bars || !bars.length) return null;
-  const bar = bars[bars.length - 1];
-  const lo = Number(bar.low), hi = Number(bar.high);
-  if (STATE.logScale && Number.isFinite(lo) && lo > 0 && Number.isFinite(hi) && hi > lo) {
+  if (STATE.logScale && STATE.period !== 'intraday') {
+    // 一字板的高低价相同，也要有两个不同的正数探针，不能退回线性轴的 0。
+    const bar = bars[bars.length - 1];
+    const lo = Number.isFinite(bar.low) && bar.low > 0 ? bar.low : 1;
+    const hi = Number.isFinite(bar.high) && bar.high > lo ? bar.high : lo * 2;
     const a = chart.convertToPixel({ gridIndex: 0 }, [bars.length - 1, lo]);
     const b = chart.convertToPixel({ gridIndex: 0 }, [bars.length - 1, hi]);
     if (!a || !b || !Number.isFinite(a[1]) || !Number.isFinite(b[1]) || a[1] === b[1]) return null;
@@ -2822,12 +2824,12 @@ function sameKlineBars(current, next) {
 }
 function renderFetchedKline(data) {
   const drawn = STATE._drawnKlineWindow;
-  if (drawn?.renderKey === klineRenderKey(data) && drawn.dates.length === data.klines.length
+  // 快速切回原周期时旧图可能还在，但 leaveDrawingView 已经卸下画线和选区。
+  if (!STATE._periodSwitching && drawn?.renderKey === klineRenderKey(data) && drawn.dates.length === data.klines.length
       && sameKlineBars(drawn.klines, data.klines)) {
     // tooltip 持有建图时的 bars。等价回包复用该数组，后续实时补丁才能同步到提示框。
     data.klines = drawn.klines;
     applySidePanels(); // 标的分类可以变化，即使 K 线保持原样。
-    STATE._periodSwitching = false;
     return false;
   }
   if (!updateChart(false)) return false;
@@ -5105,6 +5107,8 @@ function applyServerBars(bars, frame) {
     }
     // d < lastDate: 过期 bar, 忽略
   }
+  // 指标尾帧可晚于同一收盘价的快照，不能继续用快照时缓存的均线和布林带。
+  if (changed) STATE._maCache = null;
   const p = STATE.premium, last = klines[klines.length - 1];
   if (changed && p && p.symbol === STATE.symbol && p.period === STATE.period
       && !Object.prototype.hasOwnProperty.call(p.map, String(last.date).slice(0, 10))) resumePremium();
@@ -5124,15 +5128,8 @@ function buildMacdHistPoint(k) {
   };
 }
 
-function patchIndicatorLastPoints(seriesPatch, k, lastIdx, seriesByName, klines) {
+function patchIndicatorLastPoints(copyLast, k, lastIdx, boll) {
   const panels = getIndicatorPanels();
-  const copyLast = (name, point) => {
-    const s = seriesByName[name];
-    if (!s || !s.data || s.data.length !== klines.length) return;
-    const arr = s.data.slice();
-    arr[lastIdx] = point;
-    seriesPatch.push({ name, data: arr });
-  };
 
   if (panels.includes('macd')) {
     copyLast('DIF', k.macd_dif);
@@ -5173,16 +5170,17 @@ function patchIndicatorLastPoints(seriesPatch, k, lastIdx, seriesByName, klines)
     copyLast('ADX', k.dmi_adx);
   }
 
-  if (STATE.channelEnabled && isElderPeriod(STATE.period) && k.ema13 != null && k.atr14 != null) {
+  if (STATE.channelEnabled && isElderPeriod(STATE.period)) {
+    const valid = k.ema13 != null && k.atr14 != null;
     [1, 2, 3].forEach((mult) => {
-      copyLast(`+${mult}ATR`, k.ema13 + mult * k.atr14);
-      copyLast(`-${mult}ATR`, k.ema13 - mult * k.atr14);
+      copyLast(`+${mult}ATR`, valid ? k.ema13 + mult * k.atr14 : null);
+      copyLast(`-${mult}ATR`, valid ? k.ema13 - mult * k.atr14 : null);
     });
   }
   if (document.getElementById('chk-boll').checked) {
-    copyLast('BOLL中轨', k.boll_mid);
-    copyLast('BOLL上轨', k.boll_up);
-    copyLast('BOLL下轨', k.boll_low);
+    copyLast('BOLL中轨', boll.mid[lastIdx]);
+    copyLast('BOLL上轨', boll.up[lastIdx]);
+    copyLast('BOLL下轨', boll.low[lastIdx]);
   }
 }
 
@@ -5223,15 +5221,19 @@ function patchLastBarOnChart() {
   layoutPriceTagSlots(klines);
   const markLine = buildKlineMarkLines(klines);
 
+  const seriesPatch = [];
   const copyLast = (name, point) => {
     const s = seriesByName[name];
     if (!s || !s.data || s.data.length !== klines.length) return null;
     const arr = s.data.slice();
     arr[lastIdx] = point;
-    return { name, data: arr };
+    const patch = { name, data: arr };
+    seriesPatch.push(patch);
+    return patch;
   };
 
-  const seriesPatch = [];
+  // 与整图和图例共用生效参数，避免实时更新后自定义曲线停在上一次收盘价。
+  const eff = effectiveMaBoll(klines);
   const pK = copyLast('K线', buildOhlcPoint(k, impulseOn));
   if (pK) {
     const dates = klines.map((x) => x.date);
@@ -5240,38 +5242,29 @@ function patchLastBarOnChart() {
     const zoneItem = buildFutureZoneMarkArea(drawn.dates, drawn.futureBars, C());
     pK.markArea = mergeFutureZone(gapMark, zoneItem);
     pK.markLine = markLine;
-    const marks = klineS.markPoint?.data;
-    if (marks?.some(m => m.tradeSide && m.coord[0] === lastIdx)) {
-      pK.markPoint = {data: marks.map(m => m.tradeSide && m.coord[0] === lastIdx
-        ? {...m, coord: [lastIdx, m.tradeSide === 'buy' ? k.low : k.high]} : m)};
+    const marks = klineS.markPoint?.data || [];
+    const signals = buildKlineSignalMarks(klines, eff, lastIdx);
+    if (signals.length || marks.some(m => m.coord[0] === lastIdx)) {
+      const kept = marks.filter(m => m.coord[0] !== lastIdx || m.tradeSide);
+      const updated = kept.map(m => m.coord[0] === lastIdx
+        ? { ...m, coord: [lastIdx, m.tradeSide === 'buy' ? k.low : k.high] } : m);
+      pK.markPoint = { data: updated.concat(signals) };
     }
-    seriesPatch.push(pK);
   }
-  const pV = copyLast('成交量', buildVolPoint(k));
-  if (pV) seriesPatch.push(pV);
-  const maMap = { MA5: 'ma5', MA10: 'ma10', MA20: 'ma20',
-    'VOL MA5': 'vol_ma5', 'VOL MA10': 'vol_ma10', 'VOL MA20': 'vol_ma20' };
-  Object.keys(maMap).forEach((name) => {
-    const s = seriesByName[name];
-    if (!s || !s.data || s.data.length !== klines.length) return;
-    const arr = s.data.slice();
-    arr[lastIdx] = k[maMap[name]];
-    seriesPatch.push({ name, data: arr });
+  copyLast('成交量', buildVolPoint(k));
+  eff.ma.forEach((values, i) => {
+    if (!isRepeatedAnnualMa(i)) copyLast(`MA${STATE.maPeriods[i]}`, values[lastIdx]);
   });
-  let pAnnual;
-  if (seriesByName[ANNUAL_MA_NAME]) {
-    const eff = effectiveMaBoll(klines);
-    const values = eff.annualMa || eff.ma[STATE.maPeriods.indexOf(ANNUAL_MA_PERIOD)];
-    pAnnual = copyLast(ANNUAL_MA_NAME, values?.[lastIdx]);
-    if (pAnnual) seriesPatch.push(pAnnual);
-  }
-  patchIndicatorLastPoints(seriesPatch, k, lastIdx, seriesByName, klines);
+  if (eff.annualMa) copyLast(ANNUAL_MA_NAME, eff.annualMa[lastIdx]);
+  for (const n of [5, 10, 20]) copyLast('VOL MA' + n, k['vol_ma' + n]);
+  patchIndicatorLastPoints(copyLast, k, lastIdx, eff.boll);
 
   if (!seriesPatch.length) return false;
+  if (opt.animation) finishKlineUpdateAnimations(chart);
   chart.setOption({ animation: false, series: seriesPatch }, patchOpts);
-  const dr = STATE.draw;
-  if (pAnnual || dr?._verticalLayer || (dr?.visible && (dr.draft?.tool === 'rect'
-      || dr.drawings.some(d => d.type === 'rect' || d.type === 'poly')))) redrawDrawings();
+  // 末根新高/低会改变整个价格轴，水平线、图例和筹码也要跟随。
+  redrawDrawings();
+  if (STATE._chip) requestAnimationFrame(syncChipAxis);
   return true;
 }
 
@@ -6205,7 +6198,7 @@ function barTooltip(bar) {
     rsi: () => oscillator(true), kdj: () => oscillator(false) };
 }
 
-function renderIntraday(data) {
+function renderIntraday(data, keepZoom = false) {
   const chart = STATE.chart;
   // 旧分时缓存可能没有 ETF 类型，等新响应后再为它设置股吧地址。
   if (data.symbol === STATE.symbol && (data.is_index || typeof data.is_etf === 'boolean')) updateSymbolLink(data);
@@ -6339,6 +6332,7 @@ function renderIntraday(data) {
     }
   });
 
+  const zoom = keepZoom && !STATE._drawnKlineWindow ? chartModel()?.getComponent('dataZoom', 0)?.option : null;
   const option = {
     backgroundColor: C().bg,
     animation: false,
@@ -6383,7 +6377,7 @@ function renderIntraday(data) {
     },
     grid: grids, xAxis: xAxes, yAxis: yAxes,
     dataZoom: [
-      { type: 'inside', xAxisIndex: zoomIndices, start: 0, end: 100 },
+      { type: 'inside', xAxisIndex: zoomIndices, start: zoom?.start ?? 0, end: zoom?.end ?? 100 },
       { type: 'slider', xAxisIndex: zoomIndices, top: 2, height: 16,
         borderColor: C().gridLine, backgroundColor: 'transparent',
         fillerColor: 'rgba(128,128,128,0.15)', handleStyle: { color: C().axisText },
@@ -6396,8 +6390,11 @@ function renderIntraday(data) {
   // notMerge 会替换上一周期的坐标轴/系列，但不先清空 canvas，切换时旧图可保留到新图就绪。
   // 同样必须同步提交 (见 updateChart 处的说明): 换 model 与跑数据管线不能跨帧, 否则旧元素会在
   // 这一帧里命中无数据的新 series, 鼠标事件一碰就抛 TypeError。
+  if (STATE._drawnKlineWindow) finishKlineUpdateAnimations(chart);
   chart.setOption(option, { notMerge: true, silent: true });
+  chart.getZr().refreshHoverImmediately();
   // 分时已替换整图。切回相同的日 K 时也要重画，且不能沿用分时轴的缩放下标。
+  STATE._chip = null;
   STATE._drawnKlineWindow = null;
   markFirstChart();
   // 面板名称标签 (VOL/MACD/KDJ/RSI/ATR): 与 K 线周期走同一条路径 ——
@@ -6918,30 +6915,27 @@ function initChart() {
   // 会改变图表可用高度, 而 window.resize 不会触发 —— 不 resize 的话 ECharts 画布与
   // overlay 画线层 (尺寸取自 chart.getWidth/Height) 会一起和容器错位。
   // 容器是 flex:1 且 overlay 是它的兄弟节点, resize 不会回改容器尺寸, 无反馈环。
-  let sizeFrame = 0;
-  if (typeof ResizeObserver !== 'undefined') {
-    new ResizeObserver(() => {
-      if (sizeFrame) return;
-      sizeFrame = requestAnimationFrame(() => {
-        sizeFrame = 0;
-        try { STATE.chart.resize({ animation: { duration: 0 } }); } catch (e) { /* ignore */ }
-        redrawDrawings();
-      });
-    }).observe(dom);
-  }
-  // resize 时重渲染 (解决全屏/窗口变化后日期被截断)
+  // 两种尺寸变化共用重排。仅 resize 画布会留下旧的图例坐标、面板命中区和筹码高度。
   let resizeTimer, resizeFrame = 0;
-  window.addEventListener('resize', () => {
-    if (!resizeFrame) resizeFrame = requestAnimationFrame(() => {
+  function resizeChart() {
+    if (resizeFrame) return;
+    resizeFrame = requestAnimationFrame(() => {
       resizeFrame = 0;
       STATE.chart.resize({ animation: { duration: 0 } });
+      redrawDrawings();
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (STATE.period === 'intraday' && STATE.intradayData) renderIntraday(STATE.intradayData, true);
+        else if (STATE.klineData) updateChart(false);
+      }, 150);
     });
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-      if (STATE.period === 'intraday' && STATE.intradayData) renderIntraday(STATE.intradayData);
-      else if (STATE.klineData) updateChart(false);
-    }, 150);
-  });
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => {
+      if (dom.clientWidth !== STATE.chart.getWidth() || dom.clientHeight !== STATE.chart.getHeight()) resizeChart();
+    }).observe(dom);
+  }
+  window.addEventListener('resize', resizeChart);
   // 用底层 zrender canvas 追踪鼠标在哪个 grid 面板上 (解决细线 mousemove 不触发问题)
   STATE.chart.getZr().on('mousemove', function(e) {
     STATE.draw._zhongshuPointer = e.event?.zrByTouch || e.event?.pointerType === 'touch' || e.event?.buttons
@@ -7120,19 +7114,23 @@ function syncChipAxis() {
   const chart = STATE.chart;
   const data = STATE.klineData;
   if (!chip || chip.gi < 0 || !chart || !chartModel() || !data || !data.klines) return;
+  const extent = resolvedKlineYExtent();
+  const axis = chart.getModel().getComponent('yAxis', chip.gi)?.option;
+  if (extent && axis?.min === extent.min && axis.max === extent.max) return;
   const opt = chart.getOption();
   const dzs = opt.dataZoom || [];
   const dz = dzs.find(z => z.type === 'inside') || dzs[0] || {};
-  const range = resolvedKlineYExtent() || klineVisibleYRange(data.klines, dz.start, dz.end);
+  const range = extent || klineVisibleYRange(data.klines, dz.start, dz.end);
   if (!range) return;
   const yAxes = (opt.yAxis || []).map((y, i) => (i === chip.gi ? { min: range.min, max: range.max } : {}));
   const patch = { yAxis: yAxes };
   if (STATE.chips && chip.n) {
-    const bars = ChipChart.resample(STATE.chips, range.min, range.max, chip.n);
+    const logScale = axis?.type === 'log';
+    const bars = ChipChart.resample(STATE.chips, range.min, range.max, chip.n, logScale);
     const seriesPatch = [{ name: '筹码', data: bars }];
     // 价格区间变了, 标签像素间距也变 → 重算避让偏移, 否则缩放后可能重新叠字
     const off = ChipChart.endLabelOffsets(
-      STATE.chips.avgCost, STATE.chips.medianCost, range.min, range.max, chip.pxHeight);
+      STATE.chips.avgCost, STATE.chips.medianCost, range.min, range.max, chip.pxHeight, logScale);
     const costColors = C();
     ['筹码均本', '筹码中位价'].forEach(function (nm) {
       const s = (opt.series || []).find(x => x.name === nm);
@@ -7300,11 +7298,11 @@ function clientBoll(values, n, k) {
 /** K线形态扫描缓存 (数据未变化时不重扫; tooltip 与 markPoint 共用) */
 function cachedPatterns(klines) {
   if (!klines || !klines.length) return [];
-  const key = STATE.symbol + ':' + STATE.period + ':' + klines.length + ':'
-    + String(klines[klines.length - 1].date) + ':' + String(klines[klines.length - 1].close);
-  if (STATE._patternCache && STATE._patternCache.key === key) return STATE._patternCache.vals;
+  const last = klines[klines.length - 1];
+  const key = [klines.length, last.date, last.open, last.high, last.low, last.close].join(':');
+  if (STATE._patternCache?.klines === klines && STATE._patternCache.key === key) return STATE._patternCache.vals;
   const vals = (typeof PatternScanner !== 'undefined') ? PatternScanner.scanPatterns(klines) : [];
-  STATE._patternCache = { key, vals };
+  STATE._patternCache = { key, klines, vals };
   return vals;
 }
 
@@ -7381,6 +7379,51 @@ function segmentZoomWindow(dates, range) {
   return [first - pad, last + pad];
 }
 
+// 整图和实时补丁使用相同的标记规则。末根未收盘，交叉或形态可能随报价出现或消失。
+function buildKlineSignalMarks(klines, eff, start = 0) {
+  const extraMarks = [];
+  if (document.getElementById('chk-cross').checked) {
+    // 短均线上/下穿长均线 (基于生效均线序列)
+    const a = eff.ma[0], longMa = eff.ma[eff.ma.length - 1];
+    for (let i = Math.max(1, start); i < klines.length; i++) {
+      if (a[i] == null || a[i - 1] == null || longMa[i] == null || longMa[i - 1] == null) continue;
+      if (a[i - 1] <= longMa[i - 1] && a[i] > longMa[i]) {
+        extraMarks.push({ coord: [i, klines[i].low], symbol: 'triangle', symbolSize: 8,
+          symbolRotate: 0, itemStyle: { color: C().up }, name: '金叉', silent: true,
+          label: { show: true, position: 'bottom', formatter: '金叉', fontSize: 9, color: C().up } });
+      } else if (a[i - 1] >= longMa[i - 1] && a[i] < longMa[i]) {
+        extraMarks.push({ coord: [i, klines[i].high], symbol: 'triangle', symbolSize: 8,
+          symbolRotate: 180, itemStyle: { color: C().down }, name: '死叉', silent: true,
+          label: { show: true, position: 'top', formatter: '死叉', fontSize: 9, color: C().down } });
+      }
+    }
+  }
+  if (document.getElementById('chk-patterns').checked && window.PatternScanner) {
+    cachedPatterns(klines).forEach(pt => {
+      if (pt.idx < start) return;
+      extraMarks.push({
+        coord: [pt.idx, pt.dir > 0 ? klines[pt.idx].low : klines[pt.idx].high],
+        symbol: 'triangle', symbolSize: 7,
+        symbolRotate: pt.dir > 0 ? 0 : 180,
+        itemStyle: { color: pt.dir > 0 ? C().up : C().down, opacity: 0.85 },
+        name: pt.name, value: pt.note, silent: true,
+        label: { show: false },   // 形态只在 axis 悬浮提示里说明, 不往图上写字; silent 以免 item tooltip 顶掉画线相交价
+      });
+    });
+  }
+  return extraMarks;
+}
+
+// ECharts 5.5 在 notMerge 时仍会复用同名曲线。关闭动画只影响下一次渲染，
+// 正在跑的缩放动画还会把旧坐标写回新曲线，导致均线伸进预测区。
+function finishKlineUpdateAnimations(chart) {
+  const zr = chart.getZr();
+  if (zr.animation.isFinished()) return;
+  zr.storage.traverse(el => {
+    if (el.animators?.length) el.stopAnimation('update', true);
+  });
+}
+
 function updateChart(reTheme) {
   const data = STATE.klineData;
   if (!data || data.symbol !== STATE.symbol || data.period !== STATE.period || !data.klines?.length) return false;
@@ -7421,36 +7464,7 @@ function updateChart(reTheme) {
 
   const series = [];
 
-  // ── 金叉死叉 + K线形态 markPoint (与交易标记合并进 K线 series) ──
-  const extraMarks = [];
-  if (document.getElementById('chk-cross').checked) {
-    // 短均线上/下穿 MA20 (基于生效均线序列)
-    const a = eff.ma[0], c20 = eff.ma[eff.ma.length - 1];
-    for (let i = 1; i < klines.length; i++) {
-      if (a[i] == null || a[i - 1] == null || c20[i] == null || c20[i - 1] == null) continue;
-      if (a[i - 1] <= c20[i - 1] && a[i] > c20[i]) {
-        extraMarks.push({ coord: [i, klines[i].low], symbol: 'triangle', symbolSize: 8,
-          symbolRotate: 0, itemStyle: { color: C().up }, name: '金叉', silent: true,
-          label: { show: true, position: 'bottom', formatter: '金叉', fontSize: 9, color: C().up } });
-      } else if (a[i - 1] >= c20[i - 1] && a[i] < c20[i]) {
-        extraMarks.push({ coord: [i, klines[i].high], symbol: 'triangle', symbolSize: 8,
-          symbolRotate: 180, itemStyle: { color: C().down }, name: '死叉', silent: true,
-          label: { show: true, position: 'top', formatter: '死叉', fontSize: 9, color: C().down } });
-      }
-    }
-  }
-  if (document.getElementById('chk-patterns').checked && window.PatternScanner) {
-    cachedPatterns(klines).forEach(pt => {
-      extraMarks.push({
-        coord: [pt.idx, pt.dir > 0 ? klines[pt.idx].low : klines[pt.idx].high],
-        symbol: pt.dir > 0 ? 'triangle' : 'triangle', symbolSize: 7,
-        symbolRotate: pt.dir > 0 ? 0 : 180,
-        itemStyle: { color: pt.dir > 0 ? C().up : C().down, opacity: 0.85 },
-        name: pt.name, value: pt.note, silent: true,
-        label: { show: false },   // 形态只在 axis 悬浮提示里说明, 不往图上写字; silent 以免 item tooltip 顶掉画线相交价
-      });
-    });
-  }
+  const extraMarks = buildKlineSignalMarks(klines, eff);
   const tradeGroups = TradeBars.group(STATE.trades, data.symbol, data.period, klines, {
     phase: data.timestamp_phase, sessionsByDay: STATE.tradeSessions,
   });
@@ -7676,7 +7690,7 @@ function updateChart(reTheme) {
       colors: C(),
       lastClose: klines[klines.length - 1].close,
       min: range.min, max: range.max,
-      pxHeight: chipPxH,
+      pxHeight: chipPxH, logScale: STATE.logScale,
     });
     grids.push(overlay.grid);
     xAxes.push(overlay.xAxis);
@@ -7819,8 +7833,8 @@ function updateChart(reTheme) {
   // ── Build option ──
   const option = {
     backgroundColor: C().bg,
-    // 刷新行情或补齐筹码时仍是同一张图，完整替换 option 也不应重播入场动画。
-    animation: !reTheme && !STATE._periodSwitching && drawn?.key !== windowKey,
+    // 画线时蜡烛与曲线要立即对齐落点。普通视图只在首次打开这个窗口时播放入场动画。
+    animation: !STATE.draw.enabled && !reTheme && !STATE._periodSwitching && drawn?.key !== windowKey,
     markLine: { animation: false }, // 全量刷新时直接显示完整参考线，避免从左往右重画。
     tooltip: tooltip,
     grid: grids,
@@ -7913,12 +7927,15 @@ function updateChart(reTheme) {
     }
   });
 
+  if (drawn && !option.animation) finishKlineUpdateAnimations(chart);
   // 保留旧 canvas 至新 option 原子替换，避免周期切换出现白屏闪烁 (防闪烁靠的是不 clear canvas,
   // 不是 lazyUpdate)。全量重建必须同步提交: notMerge 会立刻换掉 model 与全部 seriesModel, 若再
   // lazyUpdate, 数据管线要等下一帧才跑, 而画布上还是带旧 seriesIndex 的旧元素 —— 这中间移一下
   // 鼠标, ECharts 内部事件桥接就会拿旧索引去查新 series 的 getDataParams, getData() 为空直接抛
   // TypeError (getRawIndex)。增量补丁 (merge 语义, 模型实例不变) 保留 lazyUpdate 没问题。
   chart.setOption(option, { notMerge: true, silent: true });
+  // 全历史图会启用独立的悬停画布。最后一条高亮系列移除后，主画布重绘不会再清它。
+  chart.getZr().refreshHoverImmediately();
   STATE._drawnKlineWindow = { key: windowKey, zoomKey, dates, futureBars, klines, renderKey: klineRenderKey(data) };
   markFirstChart();
   if (chipOn) requestAnimationFrame(syncChipAxis); // 布局后取主图轴实际范围(nice), 校正筹码轴
@@ -8027,6 +8044,7 @@ function applyPeriodUI(period) {
     if (btn) btn.classList.toggle('active', p === period);
   });
   const isIntra = period === 'intraday';
+  if (isIntra && STATE.draw?.enabled) toggleDrawMode();
   // Show/hide impulse & channel checkboxes (日/周/月K)
   const lblImpulse = document.getElementById('lbl-impulse');
   if (lblImpulse) lblImpulse.style.display = isElderPeriod(period) ? '' : 'none';
@@ -8215,6 +8233,7 @@ function resetSymbolChart() {
     syncVerticalLines(STATE.chart, null, null);
     STATE.chart.hideLoading();
     STATE.chart.clear();
+    STATE.chart.getZr().refreshHoverImmediately();
     drawOverlayCtx();
   }
   closeInfoMore();
@@ -9886,9 +9905,12 @@ function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTi
 }
 
 function refreshAutoLines(ctx) {
-  const key = STATE.symbol + ':' + STATE.period + ':' + ctx.n + ':' + ctx.bars[ctx.n - 1].date;
-  if (STATE.draw._autoKey === key && STATE.draw._autoLines) return;
-  STATE.draw._autoKey = key;
+  // 复权切换会替换同长度的整段行情，实时快照则会原地修改末根。
+  const last = ctx.bars[ctx.n - 1];
+  const key = [ctx.n, last.date, last.high, last.low, last.close].join(':');
+  const cache = STATE.draw._autoKey;
+  if (cache?.bars === ctx.bars && cache.key === key && STATE.draw._autoLines) return;
+  STATE.draw._autoKey = { bars: ctx.bars, key };
   STATE.draw._autoLines = Drawings.detectTrendlines(ctx.bars, {});
 }
 
@@ -10747,6 +10769,12 @@ function drawUndo() {
   redrawDrawings();
 }
 
+// 画线手势可能截住鼠标移出事件。切换前分别清掉十字线联动和直接命中曲线的高亮。
+function resetChartHover() {
+  STATE.chart?.dispatchAction({ type: 'updateAxisPointer', currTrigger: 'leave' });
+  STATE.chart?.dispatchAction({ type: 'downplay' });
+}
+
 // ── 工具面板 ──
 function toggleDrawMode() {
   const dr = STATE.draw;
@@ -10759,9 +10787,12 @@ function toggleDrawMode() {
       showToast('正在读取当前图表的画线，请稍后再编辑');
       return;
     }
+  }
+  resetChartHover();
+  if (!dr.enabled) {
     dr.enabled = true;
     document.getElementById('btn-draw').classList.add('active');
-    // 已经弹出的提示框立即收掉 (重绘走 next frame, 否则会闪在画线落点上)
+    // 收掉已经弹出的提示框，避免遮挡画线落点。
     try { STATE.chart.dispatchAction({ type: 'hideTip' }); } catch (e) { /* ignore */ }
     buildPalette();
     document.getElementById('draw-palette').style.display = 'flex';
@@ -10779,9 +10810,7 @@ function toggleDrawMode() {
     document.getElementById('draw-palette').style.display = 'none';
     hideDrawMenu();
     hideSuggestBox();
-    // futureBars 归零要重建坐标轴, 且重建必须先于清选中态触发的重绘:
-    // setOption 用 lazyUpdate 提交, 坐标轴下一帧才 flush, 先重绘会拿不到投影
-    // (drawMapper → null) 并把画线层清成空白 —— 退出画线模式丢线就是这么来的。
+    // 先按新的预测区范围重建坐标轴，再清选中态，让画线重绘使用新投影。
     updateChart(false);
     selectDrawing(null);
     return;
@@ -11772,6 +11801,7 @@ function pendingDrawingWrites(symbol) {
 
 function leaveDrawingView() {
   const dr = STATE.draw;
+  if (chartModel()) resetChartHover();
   dr._closeTextInput?.();
   if (dr._zhongshuPointer) clearZhongshuTooltip();
   dr._read = null;
@@ -11787,6 +11817,7 @@ function leaveDrawingView() {
   dr.draft = null;
   cancelDrawGesture();
   dr._autoLines = null;
+  dr._autoKey = null;
   document.getElementById('btn-draw-reload').hidden = true;
   selectDrawing(null);
 }
@@ -11853,7 +11884,11 @@ async function loadDrawings(retry = false) {
   } finally {
     if (STATE.draw._read === read) STATE.draw._read = null;
   }
-  redrawDrawings();
+  // 画线可能晚于行情到达。带延伸线或未来锚点的图需要补出右侧预测区。
+  const drawn = STATE._drawnKlineWindow;
+  if (drawn && !STATE.klineData?.segment_more?.after && !!drawn.futureBars !== drawNeedsFuture()) {
+    updateChart(false);
+  } else redrawDrawings();
 }
 
 let _saveTimer = null;
