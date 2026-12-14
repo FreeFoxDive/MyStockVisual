@@ -12,6 +12,10 @@ import trades
 import weekly_store as store
 from api import api_bp
 from api.common import _error, _json, _read_json_body, _require_admin
+from weekly_errors import Reason, ValidationError
+
+# 异常仅用于选择固定文案，原文不得进入 JSON 响应。
+_VALIDATION_MESSAGES = {reason: reason.value for reason in Reason}
 
 
 def _response(result, status=200):
@@ -52,7 +56,7 @@ def _uid(value):
     if isinstance(value, str) and re.fullmatch("[0-9]{1,18}", value):
         value = int(value)
     if type(value) is not int or not 0 < value < 2**63:
-        raise ValueError("账户无效")
+        return None
     return value
 
 
@@ -67,10 +71,9 @@ def weekly_keys():
                 "FROM weekly_service_keys k JOIN users u ON u.id=k.user_id ORDER BY k.id DESC")
             return _response({"keys": [dict(row) for row in rows]})
         body = _read_json_body()
-        try:
-            user_id = _uid(body.get("user_id") if isinstance(body, dict) else None)
-        except ValueError as exc:
-            return _error(str(exc))
+        user_id = _uid(body.get("user_id") if isinstance(body, dict) else None)
+        if user_id is None:
+            return _error("账户无效")
         conn.execute("BEGIN IMMEDIATE")
         if not conn.execute("SELECT 1 FROM users WHERE id=?", (user_id,)).fetchone():
             return _error("用户不存在", 404)
@@ -110,19 +113,18 @@ def _call(func, user_id, body=None):
     try:
         return _response(func(user_id) if body is None else func(user_id, body))
     except store.ConflictError as exc:
-        return _error(str(exc), 409)
-    except ValueError as exc:
-        return _error(str(exc))
-    except (TypeError, KeyError, OverflowError, AttributeError):
+        return _error(_VALIDATION_MESSAGES.get(exc.reason, "周频数据冲突，请刷新后重试"), 409)
+    except ValidationError as exc:
+        return _error(_VALIDATION_MESSAGES.get(exc.reason, "周频数据无效"))
+    except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
         return _error("周频数据结构或数值无效")
 
 
 @api_bp.get("/api/weekly/account")
 def weekly_account():
-    try:
-        uid = _uid(request.args.get("user_id", g.user["id"]))
-    except ValueError as exc:
-        return _error(str(exc))
+    uid = _uid(request.args.get("user_id", g.user["id"]))
+    if uid is None:
+        return _error("账户无效")
     if uid != g.user["id"] and not _require_admin():
         return _error("只能查看自己的账户", 403)
     return _call(store.account_view, uid)
@@ -136,10 +138,9 @@ def weekly_setting():
     if not isinstance(body, dict):
         return _error("请求体无效")
     action = request.path.rsplit("/", 1)[-1]
-    try:
-        uid = _uid(body.pop("user_id", g.user["id"]))
-    except ValueError as exc:
-        return _error(str(exc))
+    uid = _uid(body.pop("user_id", g.user["id"]))
+    if uid is None:
+        return _error("账户无效")
     if uid != g.user["id"] and not (action == "configure" and _require_admin()):
         return _error("只能操作自己的账户", 403)
     if action == "configure" and not _require_admin():

@@ -6,9 +6,11 @@ from math import sqrt
 
 if __package__:
     from . import market_hours, trades
+    from .weekly_errors import Reason, ValidationError
 else:
     import market_hours
     import trades
+    from weekly_errors import Reason, ValidationError
 
 
 INFLOWS = {"deposit", "transfer_in"}
@@ -33,7 +35,7 @@ def cash_balance(initial, flows):
     for flow in flows:
         balance = cash_effect(balance, flow)
         if balance < 0:
-            raise ValueError("操作后现金余额不足，请核对金额及发生时间")
+            raise ValidationError(Reason.INSUFFICIENT_CASH)
     return balance
 
 

@@ -11,17 +11,19 @@ import math
 
 if __package__:
     from . import market_hours, trades, weekly_ledger as ledger
+    from .weekly_errors import Reason, ValidationError
 else:
     import market_hours
     import trades
     import weekly_ledger as ledger
+    from weekly_errors import Reason, ValidationError
 
 
 TOP = {"broad": 2, "sector": 3, "stock": 10}
 MODES = ("half_kelly", "equal_weight")
 
 
-class ConflictError(ValueError):
+class ConflictError(ValidationError):
     """A client used a stale account snapshot or reused an id for new data."""
 
 
@@ -79,14 +81,14 @@ def _digest(value):
 def _repeated(conn, user_id, operation, payload):
     key = payload.get("request_id")
     if not isinstance(key, str) or not key.strip() or len(key) > 160:
-        raise ValueError("需要有效的请求编号")
+        raise ValidationError(Reason.INVALID_REQUEST_ID)
     args = (user_id, operation, key)
     previous = conn.execute("""SELECT digest FROM weekly_requests
         WHERE user_id=? AND operation=? AND request_id=?""", args).fetchone()
     fingerprint = _digest(payload)
     if previous:
         if previous[0] != fingerprint:
-            raise ConflictError("同一请求编号的内容已改变")
+            raise ConflictError(Reason.REUSED_REQUEST_ID)
         return True
     conn.execute("""INSERT INTO weekly_requests(user_id,operation,request_id,digest)
                     VALUES(?,?,?,?)""", (*args, fingerprint))
@@ -97,18 +99,18 @@ def _money(value, zero=False):
     try:
         amount = Decimal(str(value))
         if not amount.is_finite() or amount < 0 or amount > 10**12:
-            raise ValueError("金额超出范围")
+            raise ValidationError(Reason.AMOUNT_OUT_OF_RANGE)
         cents = int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     except InvalidOperation as exc:
-        raise ValueError("金额无效") from exc
+        raise ValidationError(Reason.INVALID_AMOUNT) from exc
     if cents == 0 and not zero:
-        raise ValueError("金额必须大于零")
+        raise ValidationError(Reason.NONPOSITIVE_AMOUNT)
     return cents
 
 
 def _strategy(payload):
     if not isinstance(payload, dict) or str(payload.get("strategy")) not in TOP:
-        raise ValueError("未知周频策略")
+        raise ValidationError(Reason.UNKNOWN_STRATEGY)
     return payload["strategy"]
 
 
@@ -116,7 +118,7 @@ def _settings(data, strategy, current):
     mode = data.get("position_mode", current.get("position_mode", "half_kelly"))
     cap = data.get("max_position_weight", current.get("cap", 1 / TOP[strategy]))
     if mode not in MODES or type(cap) not in (int, float) or not 0 < cap <= 1:
-        raise ValueError("无效仓位模式或单只上限，上限范围为 (0,1]")
+        raise ValidationError(Reason.INVALID_POSITION_SETTINGS)
     return mode, cap
 
 
@@ -183,7 +185,7 @@ def _version(account, fills):
 
 def _check_version(account, fills, data):
     if _version(account, fills) != data.get("version"):
-        raise ConflictError("策略或交易数据已更新，请刷新后重试")
+        raise ConflictError(Reason.STALE_VERSION)
 
 
 def _flows(conn, uid, strategy):
@@ -205,15 +207,15 @@ def configure(user_id, payload):
     strategy = _strategy(payload)
     with _db(True) as conn:
         if not conn.execute("SELECT 1 FROM users WHERE id=?", (user_id,)).fetchone():
-            raise ValueError("账户不存在")
+            raise ValidationError(Reason.ACCOUNT_NOT_FOUND)
         a = _bound(conn, user_id, strategy)
         model = payload.get("model_id", a["model_id"] if a else None)
         if type(model) is not int or not 0 < model < 2**63 or not conn.execute(
                 "SELECT 1 FROM models WHERE active=1 AND id=?", (model,)).fetchone():
-            raise ValueError("请选择启用中的模型")
+            raise ValidationError(Reason.INACTIVE_MODEL)
         if conn.execute("""SELECT 1 FROM weekly_accounts
                 WHERE user_id=? AND model_id=? AND strategy<>?""", (user_id, model, strategy)).fetchone():
-            raise ValueError("此模型已绑定其他周频策略")
+            raise ValidationError(Reason.MODEL_ALREADY_BOUND)
         mode, cap = _settings(payload, strategy, a or {})
         if not a:
             amount = _money(payload.get("initial_capital", 200000))
@@ -229,10 +231,10 @@ def configure(user_id, payload):
             if "initial_capital" in payload:
                 amount = _money(payload["initial_capital"])
                 if amount != initial and (used or _flows(conn, user_id, strategy)):
-                    raise ValueError("运行后请在资金流水中更正本金或追加资金")
+                    raise ValidationError(Reason.CAPITAL_CHANGE_REQUIRES_FLOW)
                 initial = amount
             if model != a["model_id"] and used:
-                raise ValueError("已有交易或历史估值，不能替换绑定模型")
+                raise ValidationError(Reason.MODEL_CHANGE_BLOCKED)
             active = (a["position_mode"], a["cap"]) if used else (mode, cap)
             if {"position_mode", "max_position_weight"}.isdisjoint(payload):
                 pending = (a["pending_mode"], a["pending_cap"])
@@ -250,9 +252,9 @@ def _timestamp(value, now):
     try:
         moment = datetime.fromisoformat(str(value))
     except ValueError as exc:
-        raise ValueError("请填写有效的资金发生时间") from exc
+        raise ValidationError(Reason.INVALID_FLOW_TIME) from exc
     if moment.tzinfo is not None or moment > datetime.fromisoformat(now):
-        raise ValueError("资金发生时间请用北京时间，不能晚于当前时间")
+        raise ValidationError(Reason.FLOW_TIME_OUT_OF_RANGE)
     return moment.isoformat(timespec="seconds")
 
 
@@ -260,14 +262,14 @@ def record_flow(user_id, payload):
     strategy = _strategy(payload)
     kind = payload.get("kind")
     if kind not in ("deposit","withdraw","transfer","fee","income","reconcile","correct_initial"):
-        raise ValueError("无效资金操作")
+        raise ValidationError(Reason.INVALID_FLOW_KIND)
     cents = _money(payload.get("amount"), zero=kind == "reconcile")
     to = payload.get("to_strategy") if kind == "transfer" else None
     if kind == "transfer" and (str(to) not in TOP or to == strategy):
-        raise ValueError("请选择其他目标策略")
+        raise ValidationError(Reason.INVALID_TRANSFER_TARGET)
     note = payload.get("note") or ""
     if not isinstance(note, str) or len(note) > 500:
-        raise ValueError("备注不能超过 500 字")
+        raise ValidationError(Reason.NOTE_TOO_LONG)
     with _db(True) as conn:
         if _repeated(conn, user_id, "flow", payload):
             return {"ok": True, "duplicate": True}
@@ -278,13 +280,13 @@ def record_flow(user_id, payload):
         for owner, action, peer in legs:
             a = _bound(conn, user_id, owner)
             if not a:
-                raise ValueError("请先完成策略绑定")
+                raise ValidationError(Reason.FLOW_REQUIRES_BINDING)
             fills = _fills(conn, a)
             if owner == strategy:
                 _check_version(a, fills, payload)
             flows = _flows(conn, user_id, owner)
             if action in ledger.OUTFLOWS and not _confirmed(flows, fills):
-                raise ValueError("成交变化后，请先核对可用现金")
+                raise ValidationError(Reason.CASH_NOT_CONFIRMED)
             initial = a["initial_cents"]
             if action == "correct_initial":
                 note = f"原本金 {initial / 100:.2f} 元。{note}"
@@ -485,34 +487,34 @@ def _date(value):
     try:
         return date.fromisoformat(str(value)).isoformat()
     except ValueError as exc:
-        raise ValueError("无效估值日期") from exc
+        raise ValidationError(Reason.INVALID_MARK_DATE) from exc
 
 
 def _validated_mark(item, strategy, fills):
     rows = item.get("holdings")
     if not isinstance(rows, list):
-        raise ValueError("缺少持仓检查点")
+        raise ValidationError(Reason.MISSING_HOLDINGS)
     symbols = {}
     for h in rows:
         if not isinstance(h, dict) or h.get("strategy", strategy) != strategy:
-            raise ValueError("持仓策略不一致")
+            raise ValidationError(Reason.HOLDING_STRATEGY_MISMATCH)
         symbol, qty = h.get("symbol"), h.get("qty")
         if not isinstance(symbol, str) or symbol in symbols or type(qty) is not int or qty <= 0:
-            raise ValueError("持仓代码重复或数量无效")
+            raise ValidationError(Reason.INVALID_HOLDING)
         symbols[symbol] = qty
     if symbols != _positions(fills):
-        raise ConflictError("持仓与 Visual 实际成交不符，请核对")
+        raise ConflictError(Reason.POSITIONS_CHANGED)
     market = _money(item.get("market_value"), zero=True)
     if bool(symbols) != bool(market):
-        raise ValueError("持仓市值与数量不符")
+        raise ValidationError(Reason.MARKET_VALUE_MISMATCH)
     if rows:
         for h in rows:
             price = h.get("basis_close")
             if type(price) not in (int, float) or not math.isfinite(price) or price <= 0:
-                raise ValueError("缺少有效持仓收盘价")
+                raise ValidationError(Reason.MISSING_CLOSE)
         computed = _money(math.fsum(h["qty"] * h["basis_close"] for h in rows))
         if abs(computed - market) > 1:
-            raise ValueError("持仓市值与实际数量及收盘价不符")
+            raise ValidationError(Reason.INCORRECT_MARKET_VALUE)
     return rows, market
 
 
@@ -526,23 +528,23 @@ def _save_mark(conn, key, day, market, mode, rows, fingerprint):
 
 def _backfill(conn, key, repairs, day, fills):
     if not isinstance(repairs, list):
-        raise ValueError("历史估值须为列表")
+        raise ValidationError(Reason.INVALID_HISTORY)
     marks = {m["as_of"]: m for m in conn.execute("""SELECT as_of,mode,fill_hash FROM weekly_marks
         WHERE user_id=? AND strategy=? ORDER BY as_of""", key)}
     seen = set()
     if not marks:
-        raise ConflictError("首次收盘前不能补写历史估值")
+        raise ConflictError(Reason.BACKFILL_BEFORE_FIRST_CLOSE)
     first = min(marks)
     for item in repairs:
         d = _date(item["as_of"])
         if d in seen or not first <= d < day or not market_hours.is_trading_day(d):
-            raise ValueError("补估日期超出范围、重复或非交易日")
+            raise ValidationError(Reason.INVALID_BACKFILL_DATE)
         seen.add(d)
         past = [f for f in fills if f["date"] <= d]
         digest = _fill_hash(past)
         if d in marks:
             if marks[d]["fill_hash"] == digest:
-                raise ConflictError("不能覆盖成交未变的历史估值")
+                raise ConflictError(Reason.UNCHANGED_HISTORY)
             mode = marks[d]["mode"]
         else:
             plan = conn.execute("""SELECT plan FROM weekly_plans
@@ -558,22 +560,22 @@ def _checkpoint(conn, user_id, item, day, next_open, command):
     key = (user_id, strategy)
     a = _bound(conn, *key)
     if not a or not a["active"]:
-        raise ConflictError("策略未绑定或已停用")
+        raise ConflictError(Reason.INACTIVE_STRATEGY)
     fills = _fills(conn, a)
     _check_version(a, fills, item)
     previous = conn.execute("""SELECT as_of,mode FROM weekly_marks
         WHERE user_id=? AND strategy=? ORDER BY as_of DESC LIMIT 1""", key).fetchone()
     if previous and day < previous["as_of"]:
-        raise ConflictError("不能用过期检查点覆盖最新持仓")
+        raise ConflictError(Reason.STALE_CHECKPOINT)
     if fills and fills[-1]["date"] > day:
-        raise ConflictError("当前成交已超出检查日期")
+        raise ConflictError(Reason.LATER_TRADES)
     if item.get("reprice"):
         _backfill(conn, key, item["reprice"], day, fills)
     rows, market = _validated_mark(item, strategy, fills)
     existing = conn.execute("""SELECT 1 FROM weekly_plans
         WHERE user_id=? AND strategy=? AND as_of=?""", (*key, day)).fetchone()
     if existing and item.get("plan") is not None:
-        raise ConflictError("本期正式周选已发布")
+        raise ConflictError(Reason.PLAN_ALREADY_PUBLISHED)
     mark_mode = previous["mode"] if previous and previous["as_of"] == day else a["position_mode"]
     fingerprint = _fill_hash(fills)
     _save_mark(conn, key, day, market, mark_mode, rows, fingerprint)
@@ -586,18 +588,18 @@ def _checkpoint(conn, user_id, item, day, next_open, command):
                 or not isinstance(plan.get("orders"), list)
                 or any(not isinstance(r, dict) or not isinstance(r.get("symbol"), str)
                        for r in plan["orders"])):
-            raise ValueError("周选计划无效")
+            raise ValidationError(Reason.INVALID_PLAN)
         flows = _flows(conn, *key)
         cash = ledger.cash_balance(a["initial_cents"], flows)
         if (not _confirmed(flows, fills) or not (market + cash) or plan.get("sizing_blocked")
                 or (plan.get("coverage") or {}).get("status") == "insufficient_data"):
-            raise ConflictError("资金或信号未确认，不能发布正式周选")
+            raise ConflictError(Reason.PLAN_NOT_CONFIRMED)
         mode = a["pending_mode"] or a["position_mode"]
         cap = a["pending_cap"] or a["cap"]
         if plan.get("position_mode", mode) != mode or plan.get("max_position_weight", cap) != cap:
-            raise ConflictError("仓位模式已变化")
+            raise ConflictError(Reason.POSITION_MODE_CHANGED)
         if plan.get("capital") is not None and abs(_money(plan["capital"]) - market - cash) > 1:
-            raise ConflictError("周选资金与实际权益不符")
+            raise ConflictError(Reason.PLAN_CAPITAL_MISMATCH)
         saved = dict(plan, as_of=day, next_open=next_open, strategy=strategy,
                      position_mode=mode, max_position_weight=cap, capital=(market + cash) / 100,
                      cash=cash / 100, plan_version=item["version"], _fill_hash=fingerprint)
@@ -618,17 +620,17 @@ def apply_results(user_id, payload):
     if (command not in ("risk", "screen") or day >= next_open or
             not isinstance(items, list) or not 1 <= len(items) <= len(TOP) or
             len({_strategy(r) for r in items}) != len(items)):
-        raise ValueError("提交命令、日期或账户列表无效")
+        raise ValidationError(Reason.INVALID_SUBMISSION)
     now = trades._now()
     if (day < "1990-12-19" or day > now.date().isoformat()
             or (day == now.date().isoformat() and now.hour < 15)
             or not market_hours.is_trading_day(day)):
-        raise ValueError("只能提交已经收盘的交易日")
+        raise ValidationError(Reason.MARKET_NOT_CLOSED)
     following = market_hours.next_trading_day(day)
     if not following or following.date().isoformat() != next_open:
-        raise ValueError("下一交易日与日历不符")
+        raise ValidationError(Reason.INVALID_NEXT_OPEN)
     if command == "screen" and date.fromisoformat(day).isocalendar()[:2] == following.isocalendar()[:2]:
-        raise ValueError("周选只能在当周最后一个交易日发布")
+        raise ValidationError(Reason.NOT_WEEK_END)
     with _db(True) as conn:
         if _repeated(conn, user_id, "result", payload):
             raw = conn.execute("""SELECT reply FROM weekly_requests
@@ -648,21 +650,21 @@ def preview(user_id, payload):
     with _db() as conn:
         a = _bound(conn, user_id, strategy)
         if not a:
-            raise ValueError("请先绑定策略")
+            raise ValidationError(Reason.PREVIEW_REQUIRES_BINDING)
         fees = _fees(conn, user_id)
         account = _account(conn, a, fees)
         _check_version(a, account["trades"], payload)
     if not account["plans"]:
-        raise ValueError("暂无有效周选名单")
+        raise ValidationError(Reason.NO_PLAN)
     if not account["cash_confirmed"] or account["holdings_stale"] or account["equity"] is None:
-        raise ValueError("请先核对现金并更新收盘估值")
+        raise ValidationError(Reason.PREVIEW_REQUIRES_MARK)
     mode, cap = _settings(payload, strategy, a)
     plan = account["plans"][-1]
     weight = min(cap, 1 / TOP[strategy])
     if mode == "half_kelly":
         sample = plan.get("half_kelly") or {}
         if sample.get("status") != "ok":
-            raise ValueError("没有有效半凯利样本")
+            raise ValidationError(Reason.NO_KELLY_SAMPLE)
         weight = min(weight, float(sample["fraction"]))
     targets = {r["symbol"]: r for r in plan["orders"] if
                r.get("strategy_weight", r.get("weight")) and r.get("reason") != "invalid_atr"}
@@ -679,7 +681,7 @@ def preview(user_id, payload):
         h = held.get(symbol, {})
         price = h.get("basis_close") or prices.get(symbol)
         if type(price) not in (int,float) or price <= 0:
-            raise ValueError(f"{symbol} 缺少参考价格")
+            raise ValidationError(Reason.MISSING_REFERENCE_PRICE)
         qty = h.get("qty", 0)
         selected = symbol in targets and h.get("pending_reason") not in ("stop", "trail")
         value = min(weight, targets[symbol].get("strategy_weight", weight)) * account["equity"] if selected else 0.

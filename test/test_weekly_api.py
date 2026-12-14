@@ -8,7 +8,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import trades
+import weekly_store as store
 from app import create_app
+from weekly_errors import ValidationError
 
 
 class WeeklyApiTests(unittest.TestCase):
@@ -83,8 +85,42 @@ class WeeklyApiTests(unittest.TestCase):
         current = self.owner.get(self.base + "account").json["accounts"][0]
         change = dict(strategy="stock", version=current["version"], position_mode="equal_weight")
         self.assertEqual(self.owner.post(self.base + "configure", headers=self.csrf, json=change).status_code, 200)
-        self.assertEqual(self.owner.post(self.base + "configure", headers=self.csrf, json=change).status_code, 409)
+        stale = self.owner.post(self.base + "configure", headers=self.csrf, json=change)
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.json, {"error": "策略或交易数据已更新，请刷新后重试"})
         self.assertEqual(self.admin.get(self.base + "account").json["accounts"], [])
+
+    def test_internal_errors_never_reach_weekly_responses(self):
+        detail = "Traceback: /private/weekly.db token=secret-47"
+        for error, status, message in (
+            (ValueError(detail), 400, "周频数据结构或数值无效"),
+            (ValidationError(detail), 400, "周频数据无效"),
+            (store.ConflictError(detail), 409, "周频数据冲突，请刷新后重试"),
+        ):
+            with self.subTest(error=type(error)), patch.object(store, "account_view", side_effect=error):
+                response = self.owner.get(self.base + "account")
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(response.json, {"error": message})
+
+    def test_invalid_user_id_returns_fixed_message(self):
+        for response in (
+            self.admin.post(self.base + "keys", headers=self.csrf, json={"user_id": False}),
+            self.owner.get(self.base + "account?user_id=bad"),
+            self.owner.post(self.base + "flow", headers=self.csrf, json={"user_id": -1}),
+        ):
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.json, {"error": "账户无效"})
+
+    def test_flow_keeps_actionable_validation_messages(self):
+        account = self.owner.get(self.base + "account").json["accounts"][0]
+        flow = dict(strategy="stock", version=account["version"], request_id="withdraw",
+                    kind="withdraw", amount=200001)
+        for data, message in ((dict(flow, at="invalid"), "请填写有效的资金发生时间"),
+                              (flow, "操作后现金余额不足，请核对金额及发生时间")):
+            with self.subTest(message=message):
+                response = self.owner.post(self.base + "flow", headers=self.csrf, json=data)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json, {"error": message})
 
     def test_service_result_retries_and_rejects_stale_snapshot(self):
         _, token = self.key()
