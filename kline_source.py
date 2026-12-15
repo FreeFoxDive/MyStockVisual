@@ -345,18 +345,21 @@ class AkshareSource(KlineSource):
                 code = symbol.split(".")[0]
                 if category == "hk":
                     code = code.zfill(5)
-                    df = ak.stock_hk_hist(symbol=code, period=self._AK_PERIOD[period],
-                                          start_date=start, end_date="20991231", adjust=ak_adj)
+                    df = ak.stock_hk_hist_em(symbol=code, period=self._AK_PERIOD[period],
+                                             start_date=start, end_date="20991231", adjust=ak_adj)
                 else:
-                    df = ak.stock_us_hist(symbol=code, period=self._AK_PERIOD[period],
-                                          start_date=start, end_date="20991231", adjust=ak_adj)
+                    secid = market._resolve_us_secid(symbol)
+                    if not secid:
+                        return None
+                    df = ak.stock_us_hist_em(symbol=secid, period=self._AK_PERIOD[period],
+                                             start_date=start, end_date="20991231", adjust=ak_adj)
             elif market._is_index_symbol(symbol):
                 # 指数接口无复权参数
-                df = ak.index_zh_a_hist(symbol=code, period=self._AK_PERIOD[period],
-                                        start_date=start, end_date="20991231")
+                df = ak.index_zh_hist_em(symbol=code, period=self._AK_PERIOD[period],
+                                         start_date=start, end_date="20991231")
             else:
-                df = ak.stock_zh_a_hist(symbol=code, period=self._AK_PERIOD[period],
-                                        start_date=start, end_date="20991231", adjust=ak_adj)
+                df = ak.stock_zh_a_hist_em(symbol=code, period=self._AK_PERIOD[period],
+                                           start_date=start, end_date="20991231", adjust=ak_adj)
         except Exception as e:
             log.warning(f"akshare 获取 {symbol} {period} 失败: {market._sanitize_error(e)}")
             return None
@@ -383,9 +386,15 @@ class AkshareSource(KlineSource):
                 if category == "hk":
                     df = ak.stock_hk_hist_min_em(symbol=code.zfill(5), period=minutes, adjust=ak_adj)
                 else:
-                    df = ak.stock_us_hist_min_em(symbol=code)
+                    # AKShare 美股 trends2 只有 1m，且按前两段拼 secid，不能截断类别股代码。
+                    if period != "1m":
+                        return None
+                    secid = market._resolve_us_secid(symbol)
+                    if not secid or secid.count(".") != 1:
+                        return None
+                    df = ak.stock_us_hist_min_em(symbol=secid)
             elif market._is_index_symbol(symbol):
-                df = ak.index_zh_a_hist_min_em(symbol=code, period=minutes)
+                df = ak.index_zh_hist_min_em(symbol=code, period=minutes)
             else:
                 df = ak.stock_zh_a_hist_min_em(symbol=code, period=minutes, adjust=ak_adj)
         except Exception as e:
@@ -436,7 +445,7 @@ DEFAULT_CHAINS = {
     # 承接麦蕊失败 / 指数 hfq (麦蕊 supports 会跳过 hfq)。
     "index": "mairui,alphafeed,akshare",
     "fund": "alphafeed,akshare",
-    # 港/美股: AlphaFeed 优先，akshare 日/周/月及分钟兜底
+    # 港/美股: AlphaFeed 优先，akshare 日/周/月及分钟兜底（美股分钟仅 1m）
     "hk": "alphafeed,akshare",
     "us": "alphafeed,akshare",
 }

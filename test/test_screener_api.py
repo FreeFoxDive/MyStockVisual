@@ -667,7 +667,24 @@ class ScreenerScanTest(ScreenerTestBase):
         titles = [n[0] for n in notes]
         self.assertIn("选股开始", titles)
         self.assertIn("选股完成: 命中 1 只", titles[-1])
+        self.assertIn("浦发银行（600000.SH）", notes[-1][1])
         self.assertIn("2026-09-18", notes[0][1])
+
+    def test_cached_results_use_directory_and_show_code_once_on_failure(self):
+        from api import screener as scr
+        run = dict(user_id=self.uid["scr_bob"], conditions=[])
+        rows = [dict(symbol="510300.SH", name="510300"), dict(symbol="600000.SH", name="600000.SH"),
+                dict(symbol="300750.SZ", name="https://private.invalid/secret")]
+        with mock.patch.object(scr, "_notify") as send, mock.patch.object(scr, "_alert"), \
+             mock.patch("market._lookup_name", side_effect=["沪深300ETF", RuntimeError(), "宁德时代"]):
+            scr._notify_done(run, rows, False, 3, 1, "and", from_cache=True)
+        text = send.call_args.args[1]
+        self.assertIn("沪深300ETF（510300.SH）", text)
+        self.assertIn("宁德时代（300750.SZ）", text)
+        self.assertIn("- 600000.SH", text)
+        self.assertEqual(text.count("600000"), 1)
+        self.assertNotIn("secret", text)
+        self.assertEqual(rows[0]["name"], "510300")
 
     def test_scan_results_are_json_native_with_numpy_columns(self):
         """itertuples 逐行: 整数/布尔列是 numpy 标量, 结果必须能 json.dumps 落库。"""

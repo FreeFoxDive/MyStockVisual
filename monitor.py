@@ -29,7 +29,7 @@ import feed as feed_mod  # noqa: E402
 import market_hours  # noqa: E402
 import trades  # noqa: E402
 from monitor_format import (  # noqa: E402
-    display_price as _display_price, md_text as _md_text,
+    display_price as _display_price, md_text as _md_text, public_name,
     AMBER, BLUE, GREEN, PURPLE, RED, card, field, notification_pages, paired, strong,
 )
 
@@ -496,11 +496,11 @@ def with_symbol_name(row, quotes=None, *, key="name"):
     """为监控卡片和站内记录补标的名，不改动持仓、预警规则或画线。"""
     symbol = row.get("symbol") or ""
     quote = (quotes or {}).get(symbol) or {}
-    name = feed_mod.first_symbol_name(symbol, row.get(key), quote.get("name"))
+    name = feed_mod.first_symbol_name(symbol, public_name(row.get(key)), public_name(quote.get("name")))
     if symbol and not name:
         try:
             import market
-            name = feed_mod.first_symbol_name(symbol, market._lookup_name(symbol))
+            name = feed_mod.first_symbol_name(symbol, public_name(market._lookup_name(symbol)))
         except Exception as exc:
             # 名称缺失不应阻断本条或同批其他已触发的通知。
             log.warning("补全监控标的名称失败 %s (%s)", symbol, type(exc).__name__)

@@ -142,12 +142,12 @@ def _fsjy_rows(n=8):
 def _fake_akshare(stock_daily=None, fund_daily=None, index_daily=None,
                   stock_min=None, fund_min=None, index_min=None):
     mod = types.ModuleType("akshare")
-    mod.stock_zh_a_hist = mock.Mock(return_value=stock_daily)
+    mod.stock_zh_a_hist_em = mock.Mock(return_value=stock_daily)
     mod.fund_etf_hist_em = mock.Mock(return_value=fund_daily)
-    mod.index_zh_a_hist = mock.Mock(return_value=index_daily)
+    mod.index_zh_hist_em = mock.Mock(return_value=index_daily)
     mod.stock_zh_a_hist_min_em = mock.Mock(return_value=stock_min)
     mod.fund_etf_hist_min_em = mock.Mock(return_value=fund_min)
-    mod.index_zh_a_hist_min_em = mock.Mock(return_value=index_min)
+    mod.index_zh_hist_min_em = mock.Mock(return_value=index_min)
     return mod
 
 
@@ -297,14 +297,14 @@ class TestAdjustRouting(KlineSourceTestBase):
         with _no_kline_env(KLINE_SOURCE_STOCK="akshare"), \
              mock.patch.dict(sys.modules, {"akshare": fake}):
             kline_source.fetch_kline_df("stock", "600519.SH", "1d", 10, adjust="forward")
-        self.assertEqual(fake.stock_zh_a_hist.call_args.kwargs["adjust"], "qfq")
+        self.assertEqual(fake.stock_zh_a_hist_em.call_args.kwargs["adjust"], "qfq")
 
     def test_akshare_passes_empty_for_none(self):
         fake = _fake_akshare(stock_daily=_cn_daily_df())
         with _no_kline_env(KLINE_SOURCE_STOCK="akshare"), \
              mock.patch.dict(sys.modules, {"akshare": fake}):
             kline_source.fetch_kline_df("stock", "600519.SH", "1d", 10, adjust="none")
-        self.assertEqual(fake.stock_zh_a_hist.call_args.kwargs["adjust"], "")
+        self.assertEqual(fake.stock_zh_a_hist_em.call_args.kwargs["adjust"], "")
 
 
 class TestEnvSwitch(KlineSourceTestBase):
@@ -317,8 +317,8 @@ class TestEnvSwitch(KlineSourceTestBase):
         self.assertIsInstance(df.index, pd.DatetimeIndex)
         for col in ("open", "high", "low", "close", "volume", "amount"):
             self.assertIn(col, df.columns)
-        fake.stock_zh_a_hist.assert_called_once()
-        self.assertEqual(fake.stock_zh_a_hist.call_args.kwargs["period"], "daily")
+        fake.stock_zh_a_hist_em.assert_called_once()
+        self.assertEqual(fake.stock_zh_a_hist_em.call_args.kwargs["period"], "daily")
         # tail(count) 生效
         self.assertEqual(len(df), 10)
 
@@ -687,6 +687,62 @@ class TestMinuteStalenessGuard(KlineSourceTestBase):
 
 
 class TestAkshareAdapter(KlineSourceTestBase):
+    def test_akshare_history_signatures(self):
+        import akshare as ak
+
+        source = kline_source.AkshareSource()
+        rows = [{"symbol": "MSFT", "em_secid": "105.MSFT"}]
+        self.enterContext(mock.patch.object(market._us_cache, "_cached", return_value=(rows, 0)))
+        market._is_index_symbol.side_effect = lambda symbol: symbol == "000001.SH"
+        for symbol, period, method in (
+            ("600519.SH", "1d", "stock_zh_a_hist_em"),
+            ("00700.HK", "1d", "stock_hk_hist_em"),
+            ("MSFT", "1d", "stock_us_hist_em"),
+            ("000001.SH", "1d", "index_zh_hist_em"),
+            ("000001.SH", "5m", "index_zh_hist_min_em"),
+        ):
+            frame = _cn_daily_df() if period == "1d" else _cn_minute_df()
+            with self.subTest(method=method), \
+                 mock.patch.object(ak, method, autospec=True, return_value=frame) as fetch:
+                self.assertEqual(len(source.fetch(symbol, period, 5)), 5)
+                fetch.assert_called_once()
+                if symbol == "MSFT":
+                    self.assertEqual(fetch.call_args.kwargs["symbol"], "105.MSFT")
+
+    def test_us_secid_reaches_real_akshare_http_parameters(self):
+        from akshare.utils import http
+
+        source = kline_source.AkshareSource()
+        rows = [{"symbol": "IBM", "em_secid": "106.IBM"}, {"symbol": "MSFT", "em_secid": "105.MSFT"}]
+        with mock.patch.object(market._us_cache, "_cached", return_value=(rows, 0)), \
+             mock.patch("requests.get") as lookup, mock.patch.object(http, "get") as get:
+            get.return_value.json.return_value = {"data": {"klines": [], "trends": []}}
+            for ticker, prefix in (("IBM.US", "106.IBM"), ("MSFT", "105.MSFT")):
+                for period in ("1d", "1m"):
+                    get.reset_mock()
+                    source.fetch(ticker, period, 10)
+                    get.assert_called_once()
+                    self.assertEqual(get.call_args.kwargs["params"]["secid"], prefix)
+                    self.assertIn("/trends2/" if period == "1m" else "/kline/", get.call_args.args[0])
+            lookup.assert_not_called()
+
+    def test_us_unsupported_intervals_and_unresolved_market_skip_akshare(self):
+        import akshare as ak
+
+        source = kline_source.AkshareSource()
+        with mock.patch.object(market, "_resolve_us_secid", return_value=None) as resolve, \
+             mock.patch.object(ak, "stock_us_hist_em") as daily, \
+             mock.patch.object(ak, "stock_us_hist_min_em") as minute:
+            for period in ("5m", "15m", "30m", "60m"):
+                self.assertIsNone(source.fetch("MSFT", period, 10))
+            resolve.assert_not_called()
+            for period in ("1m", "1d"):
+                self.assertIsNone(source.fetch("MSFT", period, 10))
+            resolve.return_value = "106.BRK.B"
+            self.assertIsNone(source.fetch("BRK.B", "1m", 10))
+            minute.assert_not_called()
+            daily.assert_not_called()
+
     def test_fund_daily_volume_stays_shou(self):
         # 基金默认 AF/东财同为「手」, 不再 ×100
         fake = _fake_akshare(fund_daily=_cn_daily_df())
@@ -707,7 +763,7 @@ class TestAkshareAdapter(KlineSourceTestBase):
 
     def test_akshare_failure_returns_none(self):
         fake = _fake_akshare()
-        fake.stock_zh_a_hist.side_effect = RuntimeError("限流")
+        fake.stock_zh_a_hist_em.side_effect = RuntimeError("限流")
         with _no_kline_env(KLINE_SOURCE_STOCK="akshare"), \
              mock.patch.dict(sys.modules, {"akshare": fake}):
             df, _src = kline_source.fetch_kline_df("stock", "600519.SH", "1d", 10)

@@ -21,6 +21,16 @@ def md_text(value):
     return re.sub(r"([\\*_\x60\[\]])", r"\\\1", html.escape(text, quote=False))
 
 
+def public_name(value):
+    """Reject missing or private text before trying the next public name source."""
+    if not isinstance(value, str) or value.strip().casefold() in {"", "none", "null", "nan", "nat", "<na>", "-", "—"}:
+        return None
+    if (redact_message(value) != value or re.search(r"[\x00-\x1f\x7f/\\:<>\[\]@=\u2028-\u202e\u2066-\u2069]", value)
+            or re.fullmatch(r"(?i)(?:SH|SZ|BJ)?\d{6}(?:\.(?:SH|SZ|BJ))?", value.strip())):
+        return None
+    return value.strip()
+
+
 def md_symbol(pos):
     name, symbol = md_text(pos.get("name")), md_text(pos["symbol"])
     return f"{name}（{symbol}）" if name and name != symbol else symbol

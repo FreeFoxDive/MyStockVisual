@@ -53,6 +53,55 @@ class IndexCacheTest(unittest.TestCase):
         market._index_cache = market._StaticListCache(
             "指数列表", self._path, lambda: market.get_mr().index_list())
 
+    def test_partial_refresh_keeps_complete_cache_and_backs_off_on_either_failure(self):
+        import akshare as ak
+
+        old = [{"dm": "000001.SH", "mc": "上证指数"}, {"dm": "HSI.HK", "mc": "恒生指数"}]
+        before = json.dumps({"rows": old, "ts": 1})
+        self._path.write_text(before, encoding="utf-8")
+        for failed in ("hk", "cn"):
+            cache = market._StaticListCache("指数列表", self._path, market._fetch_index_list,
+                                            is_complete=market._index_list_complete)
+            with self.subTest(failed=failed), mock.patch.object(market, "get_mr") as mr, \
+                 mock.patch.object(ak, "index_hk_spot_em") as hk:
+                if failed == "hk":
+                    hk.side_effect = ak.RateLimitError("限流")
+                    mr.return_value.index_list.return_value = [{"dm": "399001.SZ", "mc": "深证成指"}]
+                else:
+                    hk.return_value = pd.DataFrame({"代码": ["HSCEI"], "名称": ["国企指数"]})
+                    mr.return_value.index_list.side_effect = TimeoutError()
+                self.assertEqual(cache._refresh(), old)
+                self.assertEqual(cache.get_snapshot(), (old, 1))
+                self.assertEqual(cache._refresh(), old)
+                self.assertEqual(self._path.read_text(encoding="utf-8"), before)
+                self.assertGreater(cache._fail_at, 0)
+                hk.assert_called_once()
+                mr.return_value.index_list.assert_called_once()
+
+    def test_partial_cold_start_is_usable_until_successful_retry(self):
+        cn = [{"dm": "000001.SH", "mc": "上证指数"}]
+        full = cn + [{"dm": "HSI.HK", "mc": "恒生指数"}]
+        fetch = mock.Mock(side_effect=[cn, full])
+        market._index_cache = cache = market._StaticListCache(
+            "指数列表", self._path, fetch, is_complete=market._index_list_complete)
+        self.assertEqual(market._load_index_cache(), {"000001.SH"})
+        self.assertEqual(market._load_index_cache(), {"000001.SH"})
+        fetch.assert_called_once()
+        self.assertFalse(self._path.exists())
+        cache._fail_at -= cache.retry_delay + 1
+        cache._refresh()
+        self.assertEqual(market._load_index_cache(), {"000001.SH", "HSI.HK"})
+        self.assertEqual(json.loads(self._path.read_text(encoding="utf-8"))["rows"], full)
+
+    def test_legacy_partial_snapshot_does_not_block_repair_for_a_day(self):
+        hk = [{"dm": "HSI.HK", "mc": "恒生指数"}]
+        self._path.write_text(json.dumps({"rows": hk, "ts": time.time()}), encoding="utf-8")
+        full = hk + [{"dm": "000001.SH", "mc": "上证指数"}]
+        cache = market._StaticListCache("指数列表", self._path, lambda: full,
+                                        is_complete=market._index_list_complete)
+        self.assertEqual(cache._cached(), (hk, 0))
+        self.assertEqual(cache._refresh(), full)
+
     def test_disk_hit_needs_no_network(self):
         rows = [{"dm": "000001.sh", "mc": "上证指数"}]
         self._path.write_text(json.dumps({"rows": rows, "ts": time.time()}),

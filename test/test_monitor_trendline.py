@@ -513,7 +513,7 @@ class LineMonitorEvalTest(unittest.TestCase):
             notify.flush(5.0)
             self.card.assert_not_called()
             fired = self.mon._evaluate_trendline_monitors(
-                mons, {self.SYM: _quote(now, 102.0, name=self.SYM)}, now)
+                mons, {self.SYM: _quote(now, 102.0, name="NaN")}, now)
             notify.flush(5.0)
             self.assertEqual(len(fired), 1)
             self.assertIn("往上突破", fired[0]["detail"])

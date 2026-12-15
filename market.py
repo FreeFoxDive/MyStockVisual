@@ -219,16 +219,17 @@ STATIC_LIST_RETRY_DELAY = 300.0
 class _StaticListCache:
     """静态列表的 内存+磁盘 缓存 (24h TTL, 旧版可用时后台刷新)。
 
-    fetcher() 返回非空 list 视为成功; 空/异常视为失败 (保留旧数据)。
+    fetcher() 返回非空 list 且通过可选完整性检查才落盘；部分结果仅供冷启动临时使用。
     磁盘格式 {"rows": [...], "ts": ...}, 原子写 (临时文件 + replace)。
     读侧直接读取快照引用; 写侧独立串行刷新, 完成后一次替换快照。
     """
 
     def __init__(self, name, path, fetcher, ttl=STATIC_LIST_TTL,
-                 retry_delay=STATIC_LIST_RETRY_DELAY):
+                 retry_delay=STATIC_LIST_RETRY_DELAY, *, is_complete=None):
         self.name = name
         self.path = path
         self.fetcher = fetcher
+        self.is_complete = is_complete
         self.ttl = ttl
         self.retry_delay = retry_delay
         self._lock = threading.Lock()          # 仅发布快照; 不做网络/磁盘 I/O
@@ -247,6 +248,8 @@ class _StaticListCache:
             if self.path.exists():
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict) and raw.get("rows"):
+                    if self.is_complete and not self.is_complete(raw["rows"]):
+                        return raw["rows"], 0  # 旧版可能把部分目录作为 24 小时完整缓存落盘
                     return raw["rows"], raw.get("ts", 0)
         except Exception as e:
             log.warning(f"读取{self.name}缓存失败: {redact_message(e)}")
@@ -285,7 +288,7 @@ class _StaticListCache:
     def get_snapshot(self, nonblocking=False):
         """读侧不获取刷新锁; rows 与版本时间戳来自同一个快照。"""
         rows, ts = self._cached()
-        if rows and time.time() - ts < self.ttl:
+        if rows and ts and time.time() - ts < self.ttl:
             return rows, ts
 
         # 旧目录仍可用于搜索；刷新决不能卡在用户请求上。
@@ -299,7 +302,7 @@ class _StaticListCache:
     def _schedule_refresh(self):
         rows, ts = self._snapshot
         now = time.time()
-        if (rows and now - ts < self.ttl) or (self._fail_at and now - self._fail_at < self.retry_delay):
+        if (rows and ts and now - ts < self.ttl) or (self._fail_at and now - self._fail_at < self.retry_delay):
             return
         if not self._refresh_lock.acquire(blocking=False):
             return
@@ -324,7 +327,7 @@ class _StaticListCache:
         """写侧串行取数/落盘; 网络与磁盘慢操作不持快照发布锁。"""
         rows, ts = self._cached()
         now = time.time()
-        if rows and now - ts < self.ttl:
+        if rows and ts and now - ts < self.ttl:
             return rows
         if self._fail_at and now - self._fail_at < self.retry_delay:
             return rows or []
@@ -333,8 +336,12 @@ class _StaticListCache:
         except Exception as e:
             log.warning(f"刷新{self.name}失败: {redact_message(e)}")
             fresh = None
-        if not fresh:
+        if not fresh or (self.is_complete and not self.is_complete(fresh)):
             self._fail_at = time.time()
+            if fresh and not rows:
+                # 一侧上游不可用时，冷启动仍能搜索另一侧。版本 0 使退避后可立即刷新。
+                with self._lock:
+                    self._snapshot = (fresh, 0.0)
             return self._snapshot[0] or []
         ts = time.time()
         self._write_disk(fresh, ts)
@@ -435,10 +442,10 @@ def _fetch_index_list():
         log.warning("麦蕊指数列表失败，继续尝试 akshare 港股指数: %s", _sanitize_error(e))
     try:
         import akshare as ak
-        df = _fetch_akshare_with_retry("港股指数", ak.stock_hk_index_spot_em)
-        for _, row in df.iterrows():
-            code = str(row.get("代码", "")).strip()
-            name = str(row.get("名称", "")).strip()
+        df = _fetch_akshare_with_retry("港股指数", ak.index_hk_spot_em)
+        for code, name in df[["代码", "名称"]].dropna().itertuples(index=False, name=None):
+            code = str(code).strip()
+            name = str(name).strip()
             if code and name:
                 rows.append({"dm": f"{code}.HK", "mc": name})
     except Exception as e:
@@ -446,7 +453,15 @@ def _fetch_index_list():
     return rows
 
 
-_index_cache = _StaticListCache("指数列表", INDEX_LIST_FILE, _fetch_index_list)
+def _index_list_complete(rows):
+    """沪深和港股目录独立返回；任一侧缺失都不能覆盖旧的完整快照。"""
+    markets = {str(row.get("dm", "")).upper().rpartition(".")[2]
+               for row in rows if isinstance(row, dict) and row.get("mc")}
+    return "HK" in markets and bool(markets & {"SH", "SZ"})
+
+
+_index_cache = _StaticListCache("指数列表", INDEX_LIST_FILE, _fetch_index_list,
+                                is_complete=_index_list_complete)
 
 
 def _index_rows_to_cache(rows):
@@ -2629,6 +2644,8 @@ AKSHARE_HKUS_LIST_ENABLED = os.environ.get("AKSHARE_HKUS_LIST_ENABLED", "0").low
 
 def _fetch_akshare_with_retry(label, fetcher, attempts=3):
     """Fetch a full-market list with bounded retry and source-specific logging."""
+    import akshare as ak
+
     last = None
     for attempt in range(1, attempts + 1):
         try:
@@ -2637,6 +2654,9 @@ def _fetch_akshare_with_retry(label, fetcher, attempts=3):
                 raise RuntimeError("返回空数据")
             log.info("akshare %s 列表加载成功: %s 条", label, len(result))
             return result
+        except ak.RateLimitError:
+            # push2 限流期间连续请求会延长封禁，交给列表缓存退避。
+            raise
         except Exception as e:
             last = e
             log.warning("akshare %s 列表失败 (%d/%d): %s", label, attempt, attempts, _sanitize_error(e))
@@ -2671,16 +2691,23 @@ def _fetch_us_list():
         return []
     rows = _fetch_universe_rows(AF_UNIVERSE_US, "us", "stock")
     if rows:
+        # AF 股票池不带东财市场号。已有匹配项随新目录一起保留，不额外拉全市场。
+        known = _cached_us_secids()
+        for row in rows:
+            ticker = row["symbol"].removesuffix(".US")
+            if ticker in known:
+                row["em_secid"] = known[ticker]
         return rows
     import akshare as ak
     df = _fetch_akshare_with_retry("美股", ak.stock_us_spot_em)
     out = []
     for _, row in df.iterrows():
-        raw = str(row.get("代码", "")).strip()
-        ticker = raw.split(".")[-1].strip().upper()
+        raw = str(row.get("代码", "")).strip().upper()
+        prefix, _, ticker = raw.partition(".")
         name = str(row.get("名称", "")).strip()
-        if ticker and name:
-            out.append({"symbol": ticker, "name": name, "code": ticker, "type": "us"})
+        if prefix in _US_EM_MARKETS and ticker and name:
+            out.append({"symbol": ticker, "name": name, "code": ticker, "type": "us",
+                        "em_secid": raw})
     return out
 
 
@@ -2728,6 +2755,63 @@ def _fetch_universe_rows(universe, market_tag, default_type):
 
 _hk_cache = _StaticListCache("港股列表", _HK_LIST_FILE, lambda: _fetch_hk_list())
 _us_cache = _StaticListCache("美股列表", _US_LIST_FILE, lambda: _fetch_us_list())
+
+
+_US_EM_MARKETS = {"105", "106", "107"}  # 与 stock_us_spot_em 的市场范围相同
+_us_secid_snapshot = (None, {})
+_us_secid_cache = TTLCache(ttl_seconds=STATIC_LIST_TTL)
+_us_secid_failures = TTLCache(ttl_seconds=STATIC_LIST_RETRY_DELAY)
+
+
+def _cached_us_secids():
+    """只读已存在的美股目录，绝不从 K 线请求触发全市场刷新。"""
+    global _us_secid_snapshot
+    rows, _ = _us_cache._cached()
+    cached_rows, mapping = _us_secid_snapshot
+    if cached_rows is rows:
+        return mapping
+    known = {}
+    for row in rows or ():
+        secid = str(row.get("em_secid") or "")
+        prefix, _, ticker = secid.partition(".")
+        if prefix in _US_EM_MARKETS and ticker == str(row.get("symbol") or "").removesuffix(".US"):
+            known[ticker] = secid
+    _us_secid_snapshot = (rows, known)
+    return known
+
+
+def _resolve_us_secid(symbol):
+    """AKShare 美股历史接口要求东财市场号。旧目录或 AF 裸代码按需查单票。"""
+    ticker = symbol.strip().upper().removesuffix(".US")
+    if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,19}", ticker):
+        return None
+    known = _cached_us_secids().get(ticker) or _us_secid_cache.get(ticker)
+    if known:
+        return known
+    if _us_secid_failures.get(ticker) or _us_secid_failures.get("*"):
+        return None
+    import requests
+    try:
+        response = requests.get("https://searchapi.eastmoney.com/api/suggest/get",
+                                params={"input": ticker, "type": "14", "count": "10"},
+                                timeout=(2, 3), allow_redirects=False)
+        if response.status_code in (403, 429):
+            _us_secid_failures.set("*", True)
+        response.raise_for_status()
+        # 同名英股、德股等也可能排在前面，必须精确核对美股市场与完整代码。
+        candidates = response.json()["QuotationCodeTable"]["Data"] or []
+        valid = {f"{n}.{ticker}" for n in _US_EM_MARKETS}
+        matches = {item.get("QuoteID") for item in candidates
+                   if item.get("Classify") == "UsStock" and item.get("Code") == ticker
+                   and item.get("QuoteID") in valid}
+        if len(matches) == 1:
+            secid = matches.pop()
+            _us_secid_cache.set(ticker, secid)
+            return secid
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as e:
+        log.warning("美股 %s 东财市场号查询失败: %s", ticker, _sanitize_error(e))
+    _us_secid_failures.set(ticker, True)
+    return None
 
 
 def _load_universe(attr, nonblocking=False):
@@ -3039,6 +3123,8 @@ def normalize_symbol(raw):
         if ex == "US":
             return body
         return body if body.endswith("." + ex) else f"{body}.{ex}"
+    if re.fullmatch(r"[A-Z]{1,6}\.[A-Z]", raw):
+        return raw  # 美股类别股的后缀是代码的一部分，例如 BRK.B
     code0 = raw.split(".")[0]
     if code0.isalpha() and 1 <= len(code0) <= 6:
         return code0  # 美股字母代码

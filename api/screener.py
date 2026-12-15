@@ -195,12 +195,15 @@ def _notify_done(run, results, stopped, total, n_cond, mode, truncated=False, fr
         lines.append("")
         lines.append("（同日同条件已扫过, 本次直接复用其结果, 未重复扫描）")
     if results:
+        from monitor import with_symbol_name
+        from monitor_format import md_symbol
+
         lines.append("")
         for r in results[:5]:
             chg = r.get("change_pct")
             chg_txt = f" {chg:+.2f}%" if isinstance(chg, (int, float)) else ""
             hit = f" [{r.get('hit_count')}/{n_cond}]" if mode == "or" else ""
-            lines.append(f"- {r.get('symbol')} {r.get('name') or ''}{chg_txt}{hit}")
+            lines.append(f"- {md_symbol(with_symbol_name(r))}{chg_txt}{hit}")
         if n > 5:
             lines.append(f"- … 其余 {n - 5} 只见选股页")
     _notify(f"选股{head}: 命中 {n} 只", "\n".join(lines), user_id=run["user_id"])

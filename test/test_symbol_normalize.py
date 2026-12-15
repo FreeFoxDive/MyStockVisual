@@ -39,6 +39,7 @@ class NormalizeSymbolTest(unittest.TestCase):
             "00700": "00700.HK",
             "AAPL": "AAPL",
             "BRK": "BRK",
+            "brk.b": "BRK.B",
         })
 
     def test_suffix_forms(self):

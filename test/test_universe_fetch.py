@@ -4,7 +4,7 @@
 覆盖:
 - _fetch_universe_rows: ext.type 映射 / 缺列回退 default_type / 空行跳过 / to_dataframe 传参
 - AF 套餐无 universe 权限 (403 / not available): 熔断置位, 后续调用不再触碰 AF
-- akshare 回退: _fetch_hk_list / _fetch_us_list 代码归一 (港股 zfill(5)+.HK, 美股取末段大写)
+- akshare 回退: 港股 zfill(5)+.HK，美股大写并保留东财市场号
 - _load_universe: 24h 磁盘缓存命中零联网; 过期后台刷新并落盘; 失败保留旧数据并退避
 
 运行:
@@ -146,6 +146,33 @@ class UniverseFetchTest(unittest.TestCase):
         self.assertFalse(market._hkus_universe_perm_denied)
 
     # ── akshare 回退 ──
+    def test_hk_index_uses_akshare(self):
+        import akshare as ak
+
+        frame = pd.DataFrame({"代码": ["HSI"], "名称": ["恒生指数"]})
+        with mock.patch.object(market, "get_mr") as mr, \
+             mock.patch.object(ak, "index_hk_spot_em", autospec=True, return_value=frame) as fetch:
+            mr.return_value.index_list.return_value = []
+            self.assertEqual(market._fetch_index_list(), [{"dm": "HSI.HK", "mc": "恒生指数"}])
+            fetch.assert_called_once()
+
+    def test_akshare_rate_limit_skips_immediate_retries(self):
+        import akshare as ak
+
+        fetch = mock.Mock(side_effect=ak.RateLimitError("push2 限流"))
+        with mock.patch.object(market.time, "sleep") as sleep, self.assertRaises(ak.RateLimitError):
+            market._fetch_akshare_with_retry("港股", fetch)
+        fetch.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_akshare_transient_failure_still_retries(self):
+        frame = pd.DataFrame({"代码": ["00700"]})
+        fetch = mock.Mock(side_effect=[TimeoutError(), frame])
+        with mock.patch.object(market.time, "sleep") as sleep:
+            self.assertIs(market._fetch_akshare_with_retry("港股", fetch), frame)
+        self.assertEqual(fetch.call_count, 2)
+        sleep.assert_called_once_with(1)
+
     def test_hk_falls_back_to_akshare(self):
         hk_df = pd.DataFrame({"代码": ["700", "9988"], "名称": ["腾讯控股", "阿里巴巴-W"]})
         fake_ak = types.SimpleNamespace(stock_hk_spot_em=lambda: hk_df)
@@ -157,14 +184,58 @@ class UniverseFetchTest(unittest.TestCase):
         self.assertEqual(rows[1]["symbol"], "09988.HK")
 
     def test_us_falls_back_to_akshare(self):
-        us_df = pd.DataFrame({"代码": ["105.AAPL", "106.tsla"], "名称": ["苹果", "特斯拉"]})
+        us_df = pd.DataFrame({"代码": ["105.AAPL", "106.ibm", "106.BRK.B"], "名称": ["苹果", "IBM", "伯克希尔"]})
         fake_ak = types.SimpleNamespace(stock_us_spot_em=lambda: us_df)
         with mock.patch.object(market, "_fetch_universe_rows", return_value=[]), \
              mock.patch.dict(sys.modules, {"akshare": fake_ak}):
             rows = market._fetch_us_list()
         self.assertEqual(rows[0], {"symbol": "AAPL", "name": "苹果",
-                                   "code": "AAPL", "type": "us"})
-        self.assertEqual(rows[1]["symbol"], "TSLA")
+                                   "code": "AAPL", "type": "us", "em_secid": "105.AAPL"})
+        self.assertEqual(rows[1]["symbol"], "IBM")
+        self.assertEqual(rows[1]["em_secid"], "106.IBM")
+        self.assertEqual(rows[2]["symbol"], "BRK.B")
+
+    def test_af_refresh_keeps_cached_em_secid_without_market_request(self):
+        old = [{"symbol": "IBM", "em_secid": "106.IBM"}]
+        market._US_LIST_FILE.write_text(json.dumps({"rows": old, "ts": 0}), encoding="utf-8")
+        af_rows = [{"symbol": "IBM.US", "name": "IBM"}, {"symbol": "XYZ", "name": "未知"}]
+        with mock.patch.object(market, "_fetch_universe_rows", return_value=af_rows), \
+             mock.patch("requests.get") as get:
+            rows = market._fetch_us_list()
+        self.assertEqual(rows[0]["em_secid"], "106.IBM")
+        self.assertNotIn("em_secid", rows[1])
+        get.assert_not_called()
+
+    def test_unprefixed_us_cache_looks_up_exact_ticker_once(self):
+        market._us_cache._snapshot = ([{"symbol": "MSFT", "code": "MSFT"}], 0)
+        candidates = [{"Classify": "LSE", "Code": "MSFT", "QuoteID": "155.MSFT"},
+                      {"Classify": "UsStock", "Code": "MSFTX", "QuoteID": "105.MSFTX"},
+                      {"Classify": "UsStock", "Code": "MSFT", "QuoteID": "105.MSFT"}]
+        with mock.patch.object(market, "_fetch_us_list") as bulk, \
+             mock.patch.object(market, "_us_secid_cache", market.TTLCache()), \
+             mock.patch.object(market, "_us_secid_failures", market.TTLCache()), \
+             mock.patch("requests.get") as get:
+            get.return_value.json.return_value = {"QuotationCodeTable": {"Data": candidates}}
+            self.assertEqual(market._resolve_us_secid("MSFT.US"), "105.MSFT")
+            self.assertEqual(market._resolve_us_secid("msft"), "105.MSFT")
+            get.assert_called_once()
+            self.assertEqual(get.call_args.kwargs["params"]["input"], "MSFT")
+            bulk.assert_not_called()
+
+    def test_us_unknown_and_rate_limit_back_off_without_guessing(self):
+        import requests
+        with mock.patch.object(market, "_us_secid_cache", market.TTLCache()), \
+             mock.patch.object(market, "_us_secid_failures", market.TTLCache()), \
+             mock.patch("requests.get") as get:
+            get.return_value.json.return_value = {"QuotationCodeTable": {"Data": []}}
+            self.assertIsNone(market._resolve_us_secid("UNKNOWN"))
+            self.assertIsNone(market._resolve_us_secid("UNKNOWN"))
+            get.assert_called_once()
+            get.return_value.status_code = 429
+            get.return_value.raise_for_status.side_effect = requests.HTTPError("429")
+            self.assertIsNone(market._resolve_us_secid("MSFT"))
+            self.assertIsNone(market._resolve_us_secid("IBM"))
+            self.assertEqual(get.call_count, 2)
 
     # ── _load_universe (24h 磁盘缓存, 用到时刷新) ──
     def test_disk_hit_needs_no_network(self):

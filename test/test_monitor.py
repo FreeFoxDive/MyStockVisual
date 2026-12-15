@@ -671,11 +671,12 @@ class TestMonitorPagination(unittest.TestCase):
                      for i in range(1, 26)]
         bars = [dict(date=day, volume=100, high=10.5, low=9, close=10)]
         positions[0]["name"] = positions[0]["symbol"]
+        positions[1]["name"] = "000002"
         with mock.patch.object(trades, "list_chandelier_positions", return_value=positions), \
              mock.patch("market._lookup_name", return_value="模拟持仓") as lookup, \
              mock.patch.object(notify, "notify") as send:
             result = monitor.check_chandelier_morning(self.now, lambda *_: bars, persist=False)
-        lookup.assert_called_once_with("000001.SZ")
+        self.assertEqual(lookup.call_args_list, [mock.call("000001.SZ"), mock.call("000002.SZ")])
         self.assertEqual(len(result), 25)
         self.assert_pages(send.call_args_list, "吊灯早盘 · 价位更新 2026-11-18 09:05")
         records = []
@@ -871,6 +872,7 @@ class TestBuildMessage(unittest.TestCase):
         self.assertEqual(monitor._alert_title(cleared, "吊灯收盘核对"), "吊灯收盘核对 · 预警解除")
 
     def test_account_and_symbol_are_single_line_and_detail_is_not_repeated(self):
+        self.enterContext(mock.patch("market._lookup_name", return_value="000001.SZ"))
         item = dict(username="abc\n## **伪造**", position={"symbol": "000001.SZ", "name": "A[标的](x)<b>"},
                     alert={"alert_type": "ch_stop", "summary": "盘中触发",
                            "detail": "站内详情", "highlight": "现价 **12.30**"})
@@ -953,6 +955,15 @@ class TestPollPipeline(PollPipelineTestCase):
         lookup.assert_not_called()
         self.assertIn("**#01 · 浦发银行（600000.SH）**", send.call_args.args[1])
         self.assertEqual(fired[0]["position"]["name"], symbol)
+
+    def test_unsafe_position_name_falls_through_to_quote_or_directory(self):
+        symbol = "600000.SH"
+        pos = dict(symbol=symbol, name="https://private.invalid/token")
+        with mock.patch("market._lookup_name", return_value="浦发银行") as lookup:
+            self.assertEqual(monitor.with_symbol_name(pos, {symbol: {"name": "浦发"}})["name"], "浦发")
+            self.assertEqual(monitor.with_symbol_name(pos, {symbol: {"name": "NaN"}})["name"], "浦发银行")
+            lookup.assert_called_once_with(symbol)
+        self.assertEqual(pos["name"], "https://private.invalid/token")
 
     def test_empty_watchlist_skips_feed_and_dingtalk(self):
         feed = FakeFeed()
@@ -1157,7 +1168,7 @@ class TestPollPipeline(PollPipelineTestCase):
         send.assert_called_once()
         title, text = send.call_args[0]
         self.assertTrue(title.startswith("持仓到期提醒 2026-08-21"))
-        self.assertIn("000001.SZ", text)
+        self.assertIn("平安（000001.SZ）", text)
         self.assertIn("**今日到期**", text)
         self.assertIn("推荐持仓 3 个交易日", _plain(text))
         self.assertIn("起算日期 2026-08-19", _plain(text))
@@ -1171,6 +1182,17 @@ class TestPollPipeline(PollPipelineTestCase):
             pm = monitor._check_hold_expire(now_dt=datetime(2026, 8, 21, 14, 0))
         self.assertEqual([x["alert"]["alert_type"] for x in pm], ["hold_exit_pm"])
         send3.assert_called_once()
+
+    def test_expiry_and_missing_risk_lookup_do_not_change_position(self):
+        admin = trades.create_user("admin", "secret123", is_admin=True)
+        self._open(admin, "000001.SZ", "000001", model_id=1, entry_date="2026-08-19")
+        with _notify_mocks() as send, mock.patch("market._lookup_name", return_value="平安银行"):
+            monitor._check_hold_expire(now_dt=self.now)
+            monitor.check_risk_missing(now_dt=self.now)
+        self.assertEqual(send.call_count, 2)
+        for call in send.call_args_list:
+            self.assertIn("平安银行（000001.SZ）", call.args[1])
+        self.assertEqual(trades.list_positions_missing_risk_prices()[0]["name"], "000001")
 
     def test_hold_expire_batch_uses_latest_buy(self):
         """批次按最晚买入日起算: A 模型 3 日, 08-19→08-21 上午应提醒。"""

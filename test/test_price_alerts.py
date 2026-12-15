@@ -200,7 +200,7 @@ class MonitorEvalTest(unittest.TestCase):
         now = datetime(2026, 9, 14, 10)
         rule = [{"metric": "price", "op": ">=", "value": 1}]
         alerts = [dict(symbol=self.SYM, name="  ", rule=rule, note="私人备注"),
-                  dict(symbol="510300.SH", name="510300.SH", rule=rule)]
+                  dict(symbol="510300.SH", name="510300", rule=rule)]
         quotes = {self.SYM: _quote(now, 100, name=" 贵州茅台 "),
                   "510300.SH": _quote(now, 4.2)}
         with mock.patch("market._lookup_name", return_value="沪深300ETF") as lookup:
@@ -211,7 +211,7 @@ class MonitorEvalTest(unittest.TestCase):
         self.assertIn("**#01 · 贵州茅台（600519.SH）**", msg)
         self.assertIn("**#02 · 沪深300ETF（510300.SH）**", msg)
         self.assertNotIn("私人备注", msg)
-        self.assertEqual([a["name"] for a in alerts], ["  ", "510300.SH"])
+        self.assertEqual([a["name"] for a in alerts], ["  ", "510300"])
 
     def test_missing_quote_skipped(self):
         rule = [{"metric": "price", "op": ">=", "value": 1}]
