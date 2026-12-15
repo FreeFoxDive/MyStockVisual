@@ -343,7 +343,7 @@ class RestFeed:
             fresh[sym] = {
                 "limit_up": _to_float(ext.get("limit_up")),
                 "limit_down": _to_float(ext.get("limit_down")),
-                "name": ext.get("name") or item.get("name"),
+                "name": first_symbol_name(sym, ext.get("name"), item.get("name")),
             }
         with self._limit_lock:
             if day not in self._limit_cache:
@@ -498,6 +498,19 @@ def _to_int(v):
             return 0
 
 
+def first_symbol_name(symbol, *candidates):
+    """跳过行情缺失值（含 DataFrame 的 NaN/NA）和用代码占位的名称。"""
+    code = str(symbol).strip().upper()
+    placeholders = (code, code.partition(".")[0])
+    for value in candidates:
+        if not isinstance(value, str):
+            continue
+        name = value.strip()
+        if name and name.upper() not in placeholders:
+            return name
+    return None
+
+
 def _row_to_quote(row):
     """把 quotes.get DataFrame 的一行转成标准 dict。timestamp 统一为 epoch 秒。"""
     try:
@@ -512,7 +525,7 @@ def _row_to_quote(row):
         v = data.get(f"ext.{key}")
         return ext.get(key) if v is None else v
 
-    name = _ext("name")
+    name = first_symbol_name(data.get("symbol"), data.get("ext.name"), ext.get("name"), data.get("name"))
     # ext.change_pct 官方是小数 (0.01 表示 1%); 在唯一出口统一转百分数,
     # 与麦蕊 pc 口径一致, 消费方 (monitor 涨跌幅预警 / 前端) 不再区分数据源。
     change_pct = _to_float(_ext("change_pct"))

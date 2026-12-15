@@ -299,6 +299,22 @@ class MonitorApiTest(unittest.TestCase):
         finally:
             trades.delete_chart_drawings(self.alice_id, self.TL_SYM, "1d")
 
+    def test_recent_alerts_resolve_each_symbol_independently(self):
+        c = self._client("alice")
+        alerts = [{"symbol": self.TL_SYM}, {"symbol": self.PA_SYM}, {"symbol": ""}]
+
+        def lookup(symbol):
+            if symbol == self.TL_SYM:
+                raise RuntimeError("单条目录记录损坏")
+            return "测试标的"
+
+        with mock.patch.object(trades, "list_monitor_alerts", return_value=alerts), \
+             mock.patch("market._lookup_name", side_effect=lookup):
+            for endpoint in ("/api/monitor/status", "/api/monitor/overview"):
+                with self.subTest(endpoint=endpoint):
+                    rows = c.get(endpoint).get_json()["alerts"]
+                    self.assertEqual([r["name"] for r in rows], [self.TL_SYM, "测试标的", ""])
+
     def test_trendline_disable_endpoint(self):
         c = self._client("alice")
         trades.save_chart_drawings(self.alice_id, self.TL_SYM, "1d",

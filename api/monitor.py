@@ -5,7 +5,6 @@ import logging
 
 from flask import request
 
-import market
 import market_hours
 import monitor
 import trades
@@ -16,27 +15,8 @@ log = logging.getLogger("api")
 
 
 def _with_name(rows, key="name"):
-    """给每条挂上标的名称 —— 监控页的「标的」列统一只显示名称, 每条都要有标的名称。
-
-    趋势线监控与告警流水落库时只存 symbol, 这里用 24h 刷新的名称映射补齐
-    (market._lookup_name: 指数→指数名, 股票/ETF→列表名, 查不到回落 symbol 本身,
-    与 quote/kline 同一口径)。
-
-    key 可指定: 趋势线监控载荷里的 name 是**监控线自己的名字** (用户在画线上起的,
-    如"上升支撑线"), 不是标的名称 —— 那张表必须用 symbol_name, 否则标的列会显示
-    线名。两家共用一个键正是最容易出错的点。
-    """
-    try:
-        for r in rows:
-            if not str(r.get(key) or "").strip():   # 空白串也算没名称
-                r[key] = market._lookup_name(r.get("symbol"))
-    except Exception as e:
-        # 名称只是显示用: 查不到就回落代码, 绝不能因此把整页数据打空
-        log.warning("补全标的名称失败: %s", e)
-        for r in rows:
-            if not str(r.get(key) or "").strip():
-                r[key] = r.get("symbol") or ""
-    return rows
+    """监控页与推送共用补名逻辑。趋势线用 symbol_name，保留用户填写的线名。"""
+    return [monitor.with_symbol_name(row, key=key) for row in rows]
 
 
 def _merge_positions(user):

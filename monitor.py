@@ -492,6 +492,21 @@ def chandelier_locked(metrics, limits=None, symbol=""):
                for k in ("open", "high", "low"))
 
 
+def with_symbol_name(row, quotes=None, *, key="name"):
+    """为监控卡片和站内记录补标的名，不改动持仓、预警规则或画线。"""
+    symbol = row.get("symbol") or ""
+    quote = (quotes or {}).get(symbol) or {}
+    name = feed_mod.first_symbol_name(symbol, row.get(key), quote.get("name"))
+    if symbol and not name:
+        try:
+            import market
+            name = feed_mod.first_symbol_name(symbol, market._lookup_name(symbol))
+        except Exception as exc:
+            # 名称缺失不应阻断本条或同批其他已触发的通知。
+            log.warning("补全监控标的名称失败 %s (%s)", symbol, type(exc).__name__)
+    return {**row, key: name or symbol}
+
+
 def _notify_monitor(title, markdown, now_dt=None, *, has_intro=False):
     """同一轮监控先排好各页，再依次交给异步钉钉队列。"""
     if now_dt:
@@ -1009,7 +1024,7 @@ def _position_lines(items):
     return lines
 
 
-def _build_message(fired, now_dt, *, heading=None, intro=None):
+def _build_message(fired, now_dt, *, heading=None, intro=None, quotes=None):
     """同一账户、同一持仓、同一核对日合并。没有持仓 ID 时不能凭代码猜测。"""
     accounts = defaultdict(lambda: defaultdict(list))
     for index, item in enumerate(fired):
@@ -1037,7 +1052,7 @@ def _build_message(fired, now_dt, *, heading=None, intro=None):
     for (user, _), positions in sorted(accounts.items(), key=account_order):
         for items in sorted(positions.values(), key=position_priority):
             items.sort(key=priority)
-            entries.append((user, items[0]["position"], _position_lines(items)))
+            entries.append((user, with_symbol_name(items[0]["position"], quotes), _position_lines(items)))
             if any(a["alert"]["alert_type"] in {"sl_breached", "ch_stop"}
                    and not a["position"].get("ch_pending") for a in items):
                 stops += 1
@@ -1267,7 +1282,7 @@ def _price_message(fired, quotes, now_dt, heading):
                         field("涨跌幅", f"{change:+.2f}%" if change is not None else "—"))
         checks = [_price_rule_text([cond], private=False) for cond in alert["rule"]]
         lines = [strong(label + "触发", AMBER), *fields, "", checks[0], *("且 " + c for c in checks[1:])]
-        entries.append(("", alert, lines))
+        entries.append(("", with_symbol_name(alert, quotes), lines))
     return card(heading, now_dt.strftime("%Y-%m-%d %H:%M"), entries, icon="📈")
 
 
@@ -1648,7 +1663,9 @@ def _evaluate_trendline_monitors(monitors, quotes, now_dt, persist=True, notify=
             batch = buckets[key]
             if not batch:
                 continue
-            entries = [("", {"symbol": f["monitor"]["symbol"]}, f["card_lines"]) for f in batch]
+            # monitor.name 是私人线名，只按代码从公开行情补标的名。
+            entries = [("", with_symbol_name({"symbol": f["monitor"]["symbol"]}, quotes), f["card_lines"])
+                       for f in batch]
             md = card(titles[key], now_str, entries, icon="📈" if key == "up" else "📉")
             _notify_monitor(titles[key], md, now_dt)
     return fired
@@ -1757,6 +1774,10 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
     quotes = {sym: q for sym, q in quotes.items() if _live_alert_quote(q, now_dt)}
     _set_status(n_fresh_quotes=len(quotes))
     for sym, q in quotes.items():
+        # 快照不一定带名称，复用本轮取涨跌停价时已有的证券资料。
+        instrument = limits_map.get(sym)
+        if instrument and not feed_mod.first_symbol_name(sym, q.get("name")):
+            quotes[sym] = {**q, "name": instrument.get("name")}
         append_sample(sym, q["timestamp"], q["last_price"], q["volume"])
 
     # 任意条件预警 (价格/涨跌幅, AND 组合, 30 分钟冷却)
@@ -1874,12 +1895,13 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
             if levels is not None:
                 item["confirmed_levels"] = levels
         heading = _alert_title(fired)
-        _notify_monitor(heading, _build_message(fired, now_dt, heading=heading), now_dt)
+        _notify_monitor(heading, _build_message(fired, now_dt, heading=heading, quotes=quotes), now_dt)
     if confirmed:
         import chandelier
 
         heading = "吊灯监控 · 价位已确认"
-        md = chandelier.morning_lines(list(confirmed.values()), now_dt.strftime("%Y-%m-%d %H:%M"),
+        md = chandelier.morning_lines([with_symbol_name(row, quotes) for row in confirmed.values()],
+                                      now_dt.strftime("%Y-%m-%d %H:%M"),
                                       heading=heading, confirmed=True)
         _notify_monitor(heading, md, now_dt, has_intro=True)
     return fired
@@ -2081,7 +2103,7 @@ def _refresh_chandelier(now_dt, fetch_bars, persist, notify, heading, throttle):
     if updated and notify:
         heading += " · 价位更新"
         md = chandelier.morning_lines(
-            updated, now_dt.strftime("%Y-%m-%d %H:%M"), heading=heading,
+            [with_symbol_name(row) for row in updated], now_dt.strftime("%Y-%m-%d %H:%M"), heading=heading,
         )
         _notify_monitor(heading, md, now_dt, has_intro=True)
     return updated

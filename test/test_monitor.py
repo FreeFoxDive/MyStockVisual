@@ -670,9 +670,12 @@ class TestMonitorPagination(unittest.TestCase):
                               dict(date=day, side="buy", price=10.1, quantity=100)])
                      for i in range(1, 26)]
         bars = [dict(date=day, volume=100, high=10.5, low=9, close=10)]
+        positions[0]["name"] = positions[0]["symbol"]
         with mock.patch.object(trades, "list_chandelier_positions", return_value=positions), \
+             mock.patch("market._lookup_name", return_value="模拟持仓") as lookup, \
              mock.patch.object(notify, "notify") as send:
             result = monitor.check_chandelier_morning(self.now, lambda *_: bars, persist=False)
+        lookup.assert_called_once_with("000001.SZ")
         self.assertEqual(len(result), 25)
         self.assert_pages(send.call_args_list, "吊灯早盘 · 价位更新 2026-11-18 09:05")
         records = []
@@ -839,7 +842,9 @@ class TestBuildMessage(unittest.TestCase):
 
         fired = [item("alice", "ch_close_clear"), item("zoe", "ch_close_final"),
                  item("bob", "ch_close_final")]
-        md = monitor._build_message(fired, datetime(2026, 12, 14, 15, 25))
+        with mock.patch("market._lookup_name", return_value="青岛啤酒"):
+            md = monitor._build_message(fired, datetime(2026, 12, 14, 15, 25))
+        self.assertEqual(md.count("青岛啤酒（600600.SH）"), 3)
         self.assertEqual(re.findall(r"#### 账户 · (\w+)", md), ["bob", "zoe", "alice"])
 
     def test_warning_trigger_and_recovery_remain_distinct(self):
@@ -938,6 +943,17 @@ class PollPipelineTestCase(unittest.TestCase):
 
 
 class TestPollPipeline(PollPipelineTestCase):
+    def test_placeholder_position_name_uses_quote_for_notification_only(self):
+        uid = trades.create_user("admin", "secret123", is_admin=True)
+        symbol = "600000.SH"
+        self._open(uid, symbol, symbol, take_profit=12.0, breakeven=10.5, stop_loss=9.5)
+        feed = FakeFeed(quotes={symbol: dict(self._quote(9.0, self.now_ts), name="浦发银行")})
+        with _notify_mocks() as send, mock.patch("market._lookup_name") as lookup:
+            fired = monitor._poll_once(feed, now_dt=self.now)
+        lookup.assert_not_called()
+        self.assertIn("**#01 · 浦发银行（600000.SH）**", send.call_args.args[1])
+        self.assertEqual(fired[0]["position"]["name"], symbol)
+
     def test_empty_watchlist_skips_feed_and_dingtalk(self):
         feed = FakeFeed()
         with _notify_mocks() as send:
@@ -1386,9 +1402,18 @@ class TestRestFeedMock(unittest.TestCase):
         f = feed_mod.RestFeed(lambda: af)
         a = f.instruments(["600000.SH"])
         b = f.instruments(["600000.SH"])
+        self.assertEqual(a["600000.SH"]["name"], "浦发")
         self.assertEqual(a["600000.SH"]["limit_up"], 11.0)
         self.assertEqual(b["600000.SH"]["limit_down"], 9.0)
         af.instruments.batch.assert_called_once_with(["600000.SH"])
+
+    def test_quote_name_skips_missing_dataframe_cells_and_codes(self):
+        import pandas as pd
+        row = {"symbol": "600000.SH", "name": "浦发银行", "ext": {"name": "浦发"}}
+        for value in (pd.NA, float("nan"), " ", "600000", "600000.sh"):
+            with self.subTest(value=value):
+                quote = feed_mod._row_to_quote({**row, "ext.name": value})
+                self.assertEqual(quote["name"], "浦发")
 
     def test_quotes_parses_dataframe(self):
         import pandas as pd

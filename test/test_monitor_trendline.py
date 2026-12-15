@@ -219,6 +219,7 @@ class LineMonitorEvalTest(unittest.TestCase):
         # 直接 SQL 删表不经过 trades 的失效钩子, 60s 快照要手动清
         self.mon.invalidate_line_monitors()
         self.card = _mock_card(self)
+        self.lookup = self.enterContext(mock.patch("market._lookup_name", side_effect=lambda symbol: symbol))
 
     def test_line_monitors_cached_for_60s(self):
         self._save([_drawing("d1")])
@@ -423,7 +424,7 @@ class LineMonitorEvalTest(unittest.TestCase):
         self._save([_drawing("d1", name="主升浪支撑")])
         mons = self.mon._load_line_monitors()
         now = datetime(2026, 9, 14, 10, 0, 0)
-        quotes = {self.SYM: _quote(now, 20.4)}
+        quotes = {self.SYM: _quote(now, 20.4, name="贵州茅台")}
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
             fired = self.mon._evaluate_trendline_monitors(mons, quotes, now)
@@ -434,7 +435,8 @@ class LineMonitorEvalTest(unittest.TestCase):
             title, text = self.card.call_args.args
             self.assertEqual(title, "趋势线跌破预警 2026-09-14 10:00")
             self.assertTrue(text.startswith("### 📉 趋势线跌破预警\n2026-09-14 10:00\n"))
-            self.assertIn(f"**#01 · {self.SYM}**", text)
+            self.assertIn(f"**#01 · 贵州茅台（{self.SYM}）**", text)
+            self.lookup.assert_not_called()
             self.assertIn('<font color="#16a34a">**趋势线向下跌破**</font>', text)
             self.assertIn("日线 · 前复权 ｜ 向下跌破 2%", text)
             self.assertIn('现价 <font color="#2563eb">**20.40**</font>', text)
@@ -497,6 +499,7 @@ class LineMonitorEvalTest(unittest.TestCase):
         self.card.assert_not_called()
 
     def test_evaluate_upward_break(self):
+        self.lookup.side_effect = lambda symbol: "贵州茅台"
         self._save([_drawing(
             "dup", name="压力线", dtype="hline", pct=2, direction="up",
             points=[{"t": "d005", "p": 100.0, "off": 0}])])
@@ -510,13 +513,15 @@ class LineMonitorEvalTest(unittest.TestCase):
             notify.flush(5.0)
             self.card.assert_not_called()
             fired = self.mon._evaluate_trendline_monitors(
-                mons, {self.SYM: _quote(now, 102.0)}, now)
+                mons, {self.SYM: _quote(now, 102.0, name=self.SYM)}, now)
             notify.flush(5.0)
             self.assertEqual(len(fired), 1)
             self.assertIn("往上突破", fired[0]["detail"])
             self.card.assert_called_once()
             title, text = self.card.call_args.args
             self.assertEqual(title, "趋势线向上突破预警 2026-09-14 10:00")
+            self.lookup.assert_called_once_with(self.SYM)
+            self.assertIn(f"**#01 · 贵州茅台（{self.SYM}）**", text)
             self.assertTrue(text.startswith("### 📈 趋势线向上突破预警\n2026-09-14 10:00\n"))
             self.assertIn('<font color="#dc2626">**水平线往上突破**</font>', text)
             self.assertNotIn("压力线", text)
@@ -534,7 +539,8 @@ class LineMonitorEvalTest(unittest.TestCase):
             points=[{"t": "d005", "p": 100.0, "off": 0}])], symbol=other)
         mons = self.mon._load_line_monitors()
         now = datetime(2026, 9, 14, 10, 0, 0)
-        quotes = {self.SYM: _quote(now, 97.0), other: _quote(now, 103.0)}
+        quotes = {self.SYM: _quote(now, 97.0, name=float("nan")), other: _quote(now, 103.0, name="平安银行")}
+        self.lookup.side_effect = RuntimeError("名称映射暂不可用")
         with mock.patch.object(self.mon, "_load_bar_dates",
                                return_value=(_dates(120), 120)):
             fired = self.mon._evaluate_trendline_monitors(mons, quotes, now)
@@ -542,6 +548,10 @@ class LineMonitorEvalTest(unittest.TestCase):
             self.assertEqual(len(fired), 2)
             titles = [c.args[0] for c in self.card.call_args_list]
             self.assertEqual(titles, ["趋势线跌破预警 2026-09-14 10:00", "趋势线向上突破预警 2026-09-14 10:00"])
+            down, up = [c.args[1] for c in self.card.call_args_list]
+            self.assertIn(f"**#01 · {self.SYM}**", down)
+            self.assertIn(f"**#01 · 平安银行（{other}）**", up)
+            self.assertNotRegex(down + up, r"支撑|压力|nan")
         types = {a["alert_type"] for a in trades.list_monitor_alerts(self.uid)}
         self.assertEqual(types, {"trendline_break", "trendline_break_up"})
 
@@ -587,7 +597,7 @@ class PollOnceIntegrationTest(unittest.TestCase):
             [_drawing("dp1", name="上证支撑", dtype="hline", pct=3,
                       points=[{"t": "d005", "p": 3000.0, "off": 0}])])
         feed_obj = mock.MagicMock()
-        feed_obj.instruments.return_value = {}
+        feed_obj.instruments.return_value = {self.SYM: {"name": "上证指数"}}
         feed_obj.seed_intraday.return_value = {}
         now = datetime(2026, 9, 14, 10, 0, 0)
         feed_obj.quotes.return_value = {self.SYM: _quote(now, 2900.0)}
@@ -606,6 +616,8 @@ class PollOnceIntegrationTest(unittest.TestCase):
         fetched = feed_obj.quotes.call_args.args[0]
         self.assertIn(self.SYM, fetched)
         card.assert_called_once()
+        self.assertIn("**#01 · 上证指数（000001.SH）**", card.call_args.args[1])
+        self.assertNotIn("上证支撑", card.call_args.args[1])
 
 
 class FeedFallbackTest(unittest.TestCase):
@@ -641,6 +653,7 @@ class FeedFallbackTest(unittest.TestCase):
         f = RestFeed(lambda: _AF(), fallback_quotes=fallback)
         out = f.quotes(["600519.SH", "000001.SH"])
         self.assertAlmostEqual(out["600519.SH"]["last_price"], 100.0)
+        self.assertEqual(out["600519.SH"]["name"], "贵州茅台")
         self.assertAlmostEqual(out["000001.SH"]["last_price"], 3000.0)
         # 回退源 market.fetch_quotes 输出已是百分数, 直接透传 (预警依赖该值)
         self.assertAlmostEqual(out["000001.SH"]["change_pct"], 0.33)

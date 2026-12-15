@@ -77,12 +77,13 @@ def monitor_status():
     user = _require_user()
     if not user:
         return _error("未登录", 401)
+    alerts = trades.list_monitor_alerts(user["id"], limit=20)
     try:
         import monitor as _mon
+        alerts = [_mon.with_symbol_name(row) for row in alerts]
         st = _mon.get_status()
     except Exception:
         st = {"running": False, "backend": None, "last_poll": None, "n_symbols": 0}
-    alerts = trades.list_monitor_alerts(user["id"], limit=20)
     st["alerts"] = alerts
     st["monitor_enabled"] = bool(user.get("is_admin") or user.get("monitor_enabled"))
     if st.get("last_error"):
