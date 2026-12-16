@@ -1279,7 +1279,9 @@ window.addEventListener('load', async () => {
     flushPendingSave();
     await drawingWrites.get(symbol + ':1M');
     const weeklyDrawings = async () => (await (await fetch('/api/drawings?symbol=' + symbol + '&period=1w')).json()).drawings;
-    assert(!(await weeklyDrawings()).some(d => d.id === weeklyFrame.id), 'deleting the monthly parent removes the auto rectangle');
+    const orphanedWeek = (await weeklyDrawings()).find(d => d.id === weeklyFrame.id);
+    assert(orphanedWeek?.text === '原月K 第 1 段不存在' && pointDates(orphanedWeek.points) === weeklyDates,
+      'deleting the monthly parent preserves the moved rectangle and marks its title');
     key('z', document, { ctrlKey: true });
     selectSegment('mouse');
     clickDrill('2028-12-02');
@@ -1440,8 +1442,19 @@ window.addEventListener('load', async () => {
     }
     assert(painted.includes(second.text), 'source title is drawn on the chart');
 
+    const readChildren = async () => (await (await fetch('/api/drawings?symbol=' + symbol + '&period=30m')).json()).drawings;
     await changePeriod('1d');
     selectSegment('mouse', 2);
+    document.getElementById('dm-poly-insert').click();
+    flushPendingSave();
+    await drawingWrites.get(symbol + ':1d');
+    assert((await readChildren()).find(d => d.id === second.id)?.text === '原日K 第 3 段不存在',
+      'inserting a point marks the original segment missing without another drill');
+    key('z', document, { ctrlKey: true });
+    flushPendingSave();
+    await drawingWrites.get(symbol + ':1d');
+    assert((await readChildren()).find(d => d.id === second.id)?.text === second.text,
+      'undoing the insertion restores the original title');
     const source = STATE.draw.drawings[0];
     const P = drawMapper(), ctx = drawCtx();
     clickChartAt(P.x(ctx.dateMap.map[source.points[0].t]), P.y(source.points[0].p));
@@ -1455,15 +1468,19 @@ window.addEventListener('load', async () => {
     STATE.draw.magnet = magnet;
     key('Enter');
     assert(source.points[0].t === '2026-09-30', 'prepend onto source polyline');
+    await changePeriod('30m');
+    assert(rectangles().length === 2 && rectangles()[0].id === first.id && rectangles()[0].text === '日K 第 2 段'
+      && rectangles()[1].id === second.id && rectangles()[1].text === '日K 第 4 段',
+      'switching periods after prepending updates both segment numbers without re-drilling');
+    selectDrawing(first.id);
+    assert(!menuTitle.hidden && menuTitle.textContent === '日K 第 2 段' && !sourceButton.hidden,
+      'the renamed frame shows the current segment number and return action');
+    await changePeriod('1d');
     selectSegment('mouse', 3);
     clickDrill();
     await checkDestination('30m');
     assert(rectangles().length === 2 && rectangles()[1].id === second.id && rectangles()[1].text === '日K 第 4 段'
-      && rectangles()[1].sourceDrawingId === source.id, 'same interval and source update the original rectangle title');
-    await changePeriod('1d');
-    await changePeriod('30m');
-    assert(rectangles()[1].id === second.id && rectangles()[1].text === '日K 第 4 段',
-      'the new title is restored from saved drawings');
+      && rectangles()[1].sourceDrawingId === source.id, 're-drilling keeps the updated title and the original rectangle');
     await changePeriod('1d');
     selectSegment('mouse', 4);
     clickDrill();
@@ -1531,17 +1548,22 @@ window.addEventListener('load', async () => {
     }
 
     await switchDuringDrawingSave('30m', '1d', () => {});
-    const readChildren = async () => (await (await fetch('/api/drawings?symbol=' + symbol + '&period=30m')).json()).drawings;
+    function checkChildTitles(drawings, missing, label) {
+      const children = drawings.filter(d => d.type === 'rect');
+      assert(children.length === 2 && children[0].id === first.id && children[1].id === second.id,
+        label + ' preserves both frames in their original order');
+      assert(children[0].text === (missing ? '原日K 第 2 段不存在' : '日K 第 2 段')
+        && children[1].text === (missing ? '原日K 第 4 段不存在' : '日K 第 4 段'), label + ' updates both titles');
+    }
     async function checkCascade(action, label) {
       await action();
       flushPendingSave();
       await drawingWrites.get(symbol + ':1d');
-      assert(!(await readChildren()).some(d => d.type === 'rect'), label + ' removes child rectangles');
+      checkChildTitles(await readChildren(), true, label);
       key('z', document, { ctrlKey: true });
       flushPendingSave();
       await drawingWrites.get(symbol + ':1d');
-      assert((await readChildren()).filter(d => d.type === 'rect').map(d => d.id).join() === [first.id, second.id].join(),
-        'undo restores both children in their original order after ' + label);
+      checkChildTitles(await readChildren(), false, 'undo ' + label);
     }
     await checkCascade(() => {
       selectDrawing(source.id);
@@ -1569,7 +1591,10 @@ window.addEventListener('load', async () => {
       selectDrawing(source.id);
       document.getElementById('dm-delete').click();
     });
-    assert(!rectangles().length, 'switching to the child chart reflects the parent cascade immediately');
+    checkChildTitles(rectangles(), true, 'switching during parent deletion');
+    selectDrawing(first.id);
+    assert(menuTitle.getBoundingClientRect().width > 0 && menuTitle.textContent === '原日K 第 2 段不存在'
+      && sourceButton.hidden, 'the orphaned frame shows the missing segment title and hides the return action');
     const afterDelete = await (await fetch(sourceUrl)).json();
     const restoredPoint = beforeDelete.drawings.find(d => d.id === source.id).points[4];
     restoredPoint.subBar = 0.5;
@@ -1586,7 +1611,8 @@ window.addEventListener('load', async () => {
     assert(split.ok, 'split the segment that created a shared rectangle');
     await changePeriod('1d');
     await changePeriod('30m');
-    assert(rectangles().some(rect => rect.id === second.id), 'secondary link keeps the shared rectangle');
+    assert(rectangles().find(rect => rect.id === second.id)?.text === '原日K 第 4 段不存在',
+      'a secondary link does not take over the shared rectangle title');
     selectDrawing(second.id);
     assert(sourceButton.hidden, 'shared rectangle hides return when its generating segment is gone');
     const reunited = await fetch('/api/drawings', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
@@ -1596,7 +1622,7 @@ window.addEventListener('load', async () => {
     await changePeriod('1d');
     await changePeriod('30m');
     selectDrawing(second.id);
-    assert(!sourceButton.hidden, 'restored rectangle offers return');
+    assert(!sourceButton.hidden && menuTitle.textContent === '日K 第 4 段', 'restored rectangle offers return and its current title');
     const realFetch = window.fetch;
     let releaseReturn, returnSignal;
     window.fetch = async (url, options) => {

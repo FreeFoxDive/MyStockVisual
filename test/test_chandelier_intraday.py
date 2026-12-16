@@ -67,6 +67,35 @@ class IntradayTests(unittest.TestCase):
         self.assertIn("**9.10** ≤ 止损线 **9.25**", alert["highlight"])
         self.assertEqual(self.poll(sellable + timedelta(minutes=1), low=9.10), [])
 
+    def test_pool_low_triggers_between_samples_without_seeding(self):
+        worker = monitor.quote_snapshots.SnapshotWorker(mock.Mock())
+        sub = monitor._IntradaySubscription(worker)
+        now = datetime(2026, 11, 17, 10)
+        for i, low in enumerate((9.9, 9.1)):
+            instant = now + timedelta(seconds=3 * i)
+            ts = instant.replace(tzinfo=monitor._CST).timestamp()
+            worker._publish("CN_Stock", {self.symbol: dict(
+                timestamp=ts, snapshot_received_at=ts, quote_trade_date="2026-11-17",
+                quote_status="live", _revision=i + 1, last_price=10, volume=100,
+                prev_close=10, open=10, high=10, low=low)})
+            fired = monitor._poll_once(self.feed, instant, subscription=sub, sample=i == 0, notify=False)
+            self.assertEqual([r["alert"]["alert_type"] for r in fired], ["ch_stop"] if i else [])
+        self.feed.quotes.assert_not_called()
+        self.feed.seed_intraday.assert_not_called()
+        self.feed.depth.assert_not_called()
+
+    def test_legacy_tail_window_can_open_with_unchanged_trade_time(self):
+        now = datetime(2026, 11, 17, 14, 48, 40)
+        sub = monitor._IntradaySubscription(None)
+        self.feed.quotes.return_value = {self.symbol: dict(
+            timestamp=now.replace(tzinfo=monitor._CST).timestamp(), volume=100, last_price=9.7,
+            open=10, high=10, low=9.7, prev_close=10)}
+        for offset in (0, 20, 40):
+            fired = monitor._poll_once(self.feed, now + timedelta(seconds=offset),
+                                       subscription=sub, notify=False)
+            self.assertEqual([r["alert"]["alert_type"] for r in fired], ["ch_close_1449"] if offset == 20 else [])
+        self.feed.seed_intraday.assert_not_called()
+
     def test_stale_missing_and_halted_quotes_cannot_trigger(self):
         now = datetime(2026, 11, 17, 14, 49)
         prior = now.replace(tzinfo=monitor._CST).timestamp() - 86400
@@ -170,6 +199,68 @@ class IntradayTests(unittest.TestCase):
         self.assertIn(first["pending_reason"], hit["detail"])
         self.assertIsNone(trades.list_monitored_positions()[0]["ch_pending"])
         self.assertEqual(self.poll(reopen + timedelta(minutes=1), low=9.55), [])
+
+    def _pool_tick(self, sub, now, symbol, prev, down, *, sample=False, volume=100, price=None):
+        ts = now.replace(tzinfo=monitor._CST).timestamp()
+        sub.worker._publish("CN_Stock", {symbol: dict(
+            timestamp=ts, snapshot_received_at=ts, quote_trade_date=now.date().isoformat(),
+            quote_status="live", _revision=sub.worker.revision + 1, volume=volume,
+            prev_close=prev, open=down, low=down, high=price or down, last_price=price or down)})
+        fired = monitor._poll_once(self.feed, now, subscription=sub, sample=sample, notify=False)
+        return [item["alert"] for item in fired]
+
+    def test_first_trade_after_empty_sample_uses_official_limit_before_releasing_pending_exit(self):
+        pending, = self.poll(datetime(2026, 11, 17, 14, 49), open=9, low=9, high=9, last_price=9)
+        self.assertEqual(pending["alert_type"], "ch_pending")
+        sub = monitor._IntradaySubscription(monitor.quote_snapshots.SnapshotWorker(mock.Mock()))
+        now = datetime(2026, 11, 18, 9, 30)
+        # 昨收 9 元，官方跌停价 8.55，与按代码推算的 8.10 不同。
+        self.feed.instruments.reset_mock()
+        self.feed.instruments.return_value = {self.symbol: {"limit_down": 8.55}}
+        self.assertEqual(self._pool_tick(sub, now, self.symbol, 9, 8.55, sample=True, volume=0), [])
+        self.assertEqual(self._pool_tick(sub, now + timedelta(seconds=3), self.symbol, 9, 8.55), [])
+        pos, = trades.list_monitored_positions()
+        self.assertEqual((pos["ch_pending"], pos["ch_pending_day"]), (pending["pending_reason"], "2026-11-17"))
+        self.assertIsNone(trades.last_monitor_alert(pos["user_id"], self.symbol, "ch_stop", trade_id=pos["id"]))
+
+        hit, = self._pool_tick(sub, now + timedelta(seconds=6), self.symbol, 9, 8.55, price=8.56)
+        self.assertEqual(hit["alert_type"], "ch_stop")
+        self.assertIn(pending["pending_reason"], hit["detail"])
+        self.assertIsNone(trades.list_monitored_positions()[0]["ch_pending"])
+        self.feed.instruments.assert_called_once_with([self.symbol])
+
+    def test_missing_limits_retry_on_sample_only(self):
+        sub = monitor._IntradaySubscription(monitor.quote_snapshots.SnapshotWorker(mock.Mock()))
+        now = datetime(2026, 11, 17, 10)
+        self.feed.instruments.side_effect = [{}, {self.symbol: {"limit_down": 8}}]
+        for seconds in (0, 3, 6):
+            self.assertEqual(self._pool_tick(sub, now + timedelta(seconds=seconds), self.symbol,
+                                             10, 10, sample=seconds == 0), [])
+        self.feed.instruments.assert_called_once_with([self.symbol])
+        self.assertEqual(self._pool_tick(sub, now + timedelta(seconds=20), self.symbol, 10, 10, sample=True), [])
+        self.assertEqual(self.feed.instruments.call_count, 2)
+        self.assertEqual(sub.limits[self.symbol]["limit_down"], 8)
+        self.feed.quotes.assert_not_called()
+        self.feed.seed_intraday.assert_not_called()
+
+    def test_position_added_between_samples_uses_its_own_limit_on_first_event(self):
+        sub = monitor._IntradaySubscription(monitor.quote_snapshots.SnapshotWorker(mock.Mock()))
+        now = datetime(2026, 11, 17, 10)
+        symbol = "000002.SZ"
+        limits = {self.symbol: 9, symbol: 8}
+        self.feed.instruments.side_effect = lambda symbols: {s: {"limit_down": limits[s]} for s in symbols}
+        self.assertEqual(self._pool_tick(sub, now, self.symbol, 10, 10, sample=True), [])
+        with mock.patch("market.get_daily_bar", return_value={
+            "date": "2026-11-16", "open": 10, "high": 10, "low": 10, "close": 10, "volume": 1,
+        }):
+            trade = trades.create_trade(self.pos["user_id"], {
+                "symbol": symbol, "name": "测试持仓", "status": "open",
+                "entry_date": "2026-11-16", "entry_price": 10, "quantity": 100,
+                "entry_reason": "其他", "model_id": self.pos["model_id"], "atr_n": 0.5,
+            })
+        alert, = self._pool_tick(sub, now + timedelta(seconds=3), symbol, 10, 8)
+        self.assertEqual(alert["alert_type"], "ch_pending")
+        self.assertEqual(trades.get_trade(self.pos["user_id"], trade["id"])["ch_pending"], alert["pending_reason"])
 
     def test_limit_uses_official_board_and_falls_back_to_turtle_rate(self):
         one_price = dict(price=8, open=8, high=8, low=8, prev_close=10)

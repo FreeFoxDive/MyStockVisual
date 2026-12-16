@@ -1,17 +1,16 @@
-"""行情接入层: REST 轮询 + 预留 WebSocket 实现位。
+"""监控的 REST 行情接入层。
 
-监控循环只用按代码查询 quotes.get(symbols=...), 禁用 universes= 池查询,
-以免挤占选股的 20/min 额度。
-
-quotes 令牌桶硬上限 6 次/分钟 (额度 60/min 的 10%)。
+盘中价格优先复用 quote_snapshots 已发布的全池快照。缺失标的或未启用全池时，
+本模块按代码查询 quotes.get(symbols=...)，沿用监控的 6 次/分钟额度。
 盘口优先按市场走原生批量；仅明确缺少批量权益的市场当日走逐只回退（30 次/分钟）。
 429 按响应体 retry_after_ms 退避。
 """
 from __future__ import annotations
 
+import inspect
+import logging
 import threading
 import time
-import logging
 from datetime import datetime
 
 import af_intraday
@@ -178,6 +177,20 @@ def depth_batch_native(af, symbols):
     return out
 
 
+def _fallback_options(callback):
+    """兼容只收 symbols 或另收 fresh 的旧回调，避免因回调内部 TypeError 重复发请求。"""
+    try:
+        params = inspect.signature(callback).parameters
+    except (TypeError, ValueError):
+        return {}
+    # market.fetch_quotes 默认合并所有网页订阅。监控回退只应强刷本轮缺失的标的。
+    options = {"fresh": True, "only_requested": True}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return options
+    return {key: value for key, value in options.items()
+            if key in params and params[key].kind != inspect.Parameter.POSITIONAL_ONLY}
+
+
 class RestFeed:
     """AlphaFeed REST 轮询后端。判定逻辑对数据来源无感, 只消费本接口。"""
 
@@ -186,6 +199,7 @@ class RestFeed:
     def __init__(self, get_af, fallback_quotes=None):
         self._get_af = get_af
         self._fallback_quotes = fallback_quotes
+        self._fallback_kwargs = _fallback_options(fallback_quotes) if fallback_quotes else {}
         self._quotes_bucket = af_limits.shared_endpoint_budget(
             "quotes_symbol", allocation="monitor", rate=QUOTES_RATE_PER_MIN)
         self._depth_get_bucket = af_limits.shared_endpoint_budget(
@@ -270,7 +284,7 @@ class RestFeed:
 
     @staticmethod
     def _publish_snapshot(out):
-        """把 AF 快照写入 market 的盘后长 TTL 缓存 (盘中最后一次轮询即收盘价)。
+        """把按代码获取的快照写入 market 的盘后长 TTL 缓存，供页面显示最后行情。
 
         仅写快照, 不碰 1.25s 实时缓存; 任何异常都不能拖垮监控轮询。
         """
@@ -284,16 +298,10 @@ class RestFeed:
             log.warning(f"快照入缓存失败: {e}")
 
     def _fallback(self, symbols):
-        if not self._fallback_quotes:
+        if not self._fallback_quotes or not symbols:
             return {}
         try:
-            raw = self._fallback_quotes(symbols, fresh=True)
-        except TypeError:
-            try:
-                raw = self._fallback_quotes(symbols)
-            except Exception as e:
-                log.warning(f"回退快照失败: {e}")
-                return {}
+            raw = self._fallback_quotes(symbols, **self._fallback_kwargs)
         except Exception as e:
             log.warning(f"回退快照失败: {e}")
             return {}

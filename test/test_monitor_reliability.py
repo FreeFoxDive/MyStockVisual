@@ -63,6 +63,22 @@ class MonitorReliabilityTest(unittest.TestCase):
         monitor._set_status(in_backoff=False)
         self.assertFalse(monitor.get_status()["in_backoff"])
 
+    def test_close_check_runs_without_entering_subscription_after_the_bell(self):
+        now = datetime(2026, 9, 11, 15, 0, 1)
+        with (mock.patch.object(monitor.feed_mod, "RestFeed", return_value=_FakeFeed()),
+              mock.patch.object(monitor.market_hours, "now", return_value=now),
+              mock.patch.object(monitor, "check_chandelier_morning"),
+              mock.patch.object(monitor, "catch_up_chandelier"),
+              mock.patch.object(monitor, "check_chandelier_final") as final,
+              mock.patch.object(monitor, "_poll_once") as poll,
+              mock.patch.object(monitor, "_wait_for_updates", side_effect=KeyboardInterrupt) as wait,
+              mock.patch.object(monitor.time, "sleep", side_effect=KeyboardInterrupt)):
+            with self.assertRaises(KeyboardInterrupt):
+                monitor._loop(lambda: None, None)
+        final.assert_called_once_with(now)
+        poll.assert_not_called()
+        wait.assert_not_called()
+
     def test_loop_notifies_on_exception_without_blocking(self):
         calls = {"sleep": 0}
 
@@ -71,7 +87,7 @@ class MonitorReliabilityTest(unittest.TestCase):
             raise _Stop()
 
         with mock.patch.object(monitor.feed_mod, "RestFeed", lambda *a, **k: _FakeFeed()), \
-             mock.patch.object(monitor.market_hours, "in_session", lambda now: True), \
+             mock.patch.object(monitor.market_hours, "in_session", return_value=True), \
              mock.patch.object(monitor.market_hours, "now", lambda: datetime(2026, 9, 11, 10, 0, 0)), \
              mock.patch.object(monitor, "check_chandelier_morning"), \
              mock.patch.object(monitor, "catch_up_chandelier"), \

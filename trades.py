@@ -3903,7 +3903,7 @@ def list_recent_screener_runs(limit=20):
 # ── 图表画线 (主面板画线模式, 按 用户+代码+周期 整体同步) ──
 
 CHART_DRAWINGS_MAX = 500          # 单 (symbol, period) 画线数量上限
-_CHART_DRAWINGS_BYTES = 512 * 1024  # JSON 序列化大小上限
+_CHART_DRAWINGS_BYTES = 512 * 1024  # JSON 大小上限，自动框标题按一位段号计
 DRAWING_DRILL_PERIODS = {"1M": "1w", "1w": "1d", "1d": "30m", "30m": "5m", "5m": "1m"}
 DRAWING_PARENT_PERIODS = {child: parent for parent, child in DRAWING_DRILL_PERIODS.items()}
 _DRILL_LABELS = {"1M": "月K", "1w": "周K", "1d": "日K", "30m": "30 分钟", "5m": "5 分钟"}
@@ -3949,18 +3949,20 @@ def get_chart_drawing_view(user_id, symbol, period):
         return drawings, revision, sorted(sources)
 
 
-def _drawing_payload(drawings):
+def _drawing_payload(drawings, *, conn=None, scope=None, title_keys=None):
     if not isinstance(drawings, list) or any(not isinstance(d, dict) for d in drawings):
         raise ValueError("drawings 必须为对象数组")
     if len(drawings) > CHART_DRAWINGS_MAX:
         raise ValueError(f"画线数量超过上限 {CHART_DRAWINGS_MAX}")
     payload = json.dumps(drawings, ensure_ascii=False, separators=(",", ":"))
-    if len(payload.encode("utf-8")) > _CHART_DRAWINGS_BYTES:
+    excess = len(payload.encode("utf-8")) - _CHART_DRAWINGS_BYTES
+    if excess > 0 and (conn is None or excess > _drill_title_growth(conn, scope, drawings, title_keys)):
         raise ValueError("画线数据过大")
     return payload
 
 
-def _write_drawings(conn, scope, drawings, version_required):
+def _write_drawings(conn, scope, drawings, version_required, *, title_keys=None):
+    payload = _drawing_payload(drawings, conn=conn, scope=scope, title_keys=title_keys)
     # 空列表也保留版本，防止延迟写入复活已经删除的画线。
     row = conn.execute(
         """INSERT INTO chart_drawings (user_id, symbol, period, drawings, updated_at, revision, version_required)
@@ -3969,7 +3971,7 @@ def _write_drawings(conn, scope, drawings, version_required):
                updated_at=excluded.updated_at, revision=chart_drawings.revision + 1,
                version_required=MAX(chart_drawings.version_required, excluded.version_required)
            RETURNING revision""",
-        (*scope, _drawing_payload(drawings), _now_iso(), version_required),
+        (*scope, payload, _now_iso(), version_required),
     ).fetchone()
     return row["revision"]
 
@@ -3991,6 +3993,34 @@ def _poly_segments(drawings):
                 if isinstance(start, str) and isinstance(end, str):
                     segments[drawing_id, start, end] = (a, b)
     return segments
+
+
+def _poly_segment_numbers(segments, period):
+    """与 drawings.js 的 polySegmentsInTimeOrder 一致，按每条折线的时间顺序编号。"""
+    def time_key(point):
+        stamp = point.get("t")
+        if not isinstance(stamp, str) or not stamp:
+            # 无日期的预测点按相对于最新一根 K 线的偏移排序。
+            off = point.get("off")
+            return (1, "", off if type(off) in (int, float) else 0)
+        if period == "1M":
+            stamp = stamp[:7]
+        elif period == "1w":
+            try:
+                day = date.fromisoformat(stamp[:10])
+                stamp = (day - timedelta(days=day.weekday())).isoformat()
+            except ValueError:
+                pass
+        fraction = point.get("subBar")
+        return (0, stamp, fraction if type(fraction) in (int, float) and 0 < fraction < 1 else 0)
+
+    by_line = {}
+    for key, (a, b) in segments.items():
+        bounds = sorted((time_key(a), time_key(b)))
+        by_line.setdefault(key[0], []).append((bounds, key))
+    # 稳定排序，起止时间都相同时保留原折线的连接顺序。
+    return {key: rank for line in by_line.values()
+            for rank, (_, key) in enumerate(sorted(line, key=lambda item: item[0]), 1)}
 
 
 def _legacy_segment_key(segment):
@@ -4063,53 +4093,126 @@ def _migrate_parent_links(conn, scope, child_scope, segments, children):
     return migrated
 
 
+def _primary_segment_keys(links, segments, children):
+    """标题归属于生成矩形的原始线段。保留停用的主关联，其他同区间线段不能接管。"""
+    keys = {link["child_id"]: _link_key(link) for link in links
+            if link["automatic"] and link["primary_link"]}
+    linked_ids = {link["child_id"] for link in links}
+    bound_keys = {_link_key(link) for link in links}
+    for key, rectangle in _legacy_links(segments, children, linked_ids):
+        if key not in bound_keys:
+            keys[rectangle["id"]] = key
+    return keys
+
+
+def _drill_title_number(prefix, text):
+    if not isinstance(text, str):
+        return None
+    base = text[1:-3] if text.startswith("原") and text.endswith("不存在") else text
+    # 512 KiB 以内的父折线至多六位段号，不把任意长的数字串当作系统标题。
+    match = re.fullmatch(rf"{prefix}([1-9][0-9]{{0,5}}) 段", base)
+    return match[1] if match else None
+
+
+def _drill_title_growth(conn, scope, children, keys):
+    """仅在超限时核算系统生成的标题增量，手画框和用户文字仍按完整字节数计。"""
+    period = DRAWING_PARENT_PERIODS.get(scope[2])
+    if not period:
+        return 0
+    requested = _drawing_ids(children)
+    current = None
+    if keys is None:
+        # 子周期 PUT 必须和库中原框的当前展示标题一致，不能信任请求自带的来源、段号。
+        # 父周期级联和下钻写入已在本事务中按主关联生成标题，直接使用它们的 keys。
+        stored, _, _ = _read_drawings(conn, scope)
+        parents, _, _ = _read_drawings(conn, (*scope[:2], period))
+        segments = _poly_segments(parents)
+        keys = _primary_segment_keys(_child_links(conn, scope), segments, stored)
+        current = _drawing_ids(stored)
+        # 撤销手动删框时，只有原主关联还在。按父段重算恢复框的标题，不能改写用户请求。
+        for child_id, rect in requested.items():
+            if child_id in keys and child_id not in current:
+                current[child_id] = rect.copy()
+        _refresh_drill_titles(period, current.values(), keys, _poly_segment_numbers(segments, period))
+    prefix = _DRILL_LABELS[period] + " 第 "
+    base_bytes = len(f"{prefix}1 段".encode("utf-8"))
+    growth = 0
+    for child_id, rect in requested.items():
+        text = rect.get("text")
+        if child_id not in keys or rect.get("type") != "rect" or not _drill_title_number(prefix, text):
+            continue
+        if current is not None and (current[child_id].get("text") != text or not rect.get("coverBars")
+                                    or rect.get("sourceDrawingId") != keys[child_id][0]):
+            continue
+        growth += len(text.encode("utf-8")) - base_bytes
+    return growth
+
+
+def _refresh_drill_titles(period, children, keys, numbers, previous=None):
+    """只改系统生成的标题，保留手调过的范围、样式和自定义文字。"""
+    changed = False
+    prefix = _DRILL_LABELS[period] + " 第 "
+    for child_id, rectangle in _drawing_ids(children).items():
+        key = keys.get(child_id)
+        text = rectangle.get("text")
+        if not key or rectangle.get("type") != "rect":
+            continue
+        last = _drill_title_number(prefix, text)
+        if not last:
+            continue
+        number = numbers.get(key)
+        if number is None:
+            if previous:
+                last = previous.get(key, last)
+            title = f"原{prefix}{last} 段不存在"
+        else:
+            title = f"{prefix}{number} 段"
+        if text != title:
+            rectangle["text"] = title
+            changed = True
+    return changed
+
+
 def _sync_parent_links(conn, scope, child_scope, before, after, *, unversioned=False):
     children, _, _ = _read_drawings(conn, child_scope)
-    migrated = _migrate_parent_links(conn, scope, child_scope, _poly_segments(before), children)
+    old_segments = _poly_segments(before)
+    migrated = _migrate_parent_links(conn, scope, child_scope, old_segments, children)
     if migrated and unversioned:
         # 旧页面按数组位置识别节点，首端续画会让旧关联指向另一段。
         raise DrawingConflict("旧画线需要重新加载后才能保存关联")
+    links = _parent_links(conn, scope)
+    if not links:
+        return
     live_segments = _poly_segments(after)
-    changed_ids = set()
-    for link in _parent_links(conn, scope):
+    restored = {}
+    for link in links:
         active = _link_key(link) in live_segments
         if active != bool(link["active"]):
             conn.execute("UPDATE chart_drawing_links SET active=? WHERE rowid=?", (active, link["rowid"]))
-            changed_ids.add(link["child_id"])
-    if not changed_ids:
-        return
+            # 只有旧版曾级联删除的框才有快照。用户主动删除的框不能因父段恢复而复活。
+            if active and link["parked"]:
+                restored[link["child_id"]] = json.loads(link["parked"])
+    if restored:
+        present = _drawing_ids(children)
+        for child_id, (index, rectangle) in sorted(restored.items(), key=lambda item: item[1][0]):
+            if child_id not in present:
+                children.insert(index, rectangle)
+            conn.execute(
+                "UPDATE chart_drawing_links SET parked=NULL WHERE user_id=? AND symbol=? AND child_period=? AND child_id=?",
+                (*child_scope, child_id),
+            )
 
-    # 停用的父段保留关联以供 Ctrl+Z。最后一条引用停用时保存当前子框快照。
-    links = _child_links(conn, child_scope)
-    removed, restored = set(), []
-    child_positions = {d["id"]: (i, d) for i, d in enumerate(children)
-                       if isinstance(d, dict) and isinstance(d.get("id"), str)}
-    for child_id in sorted(changed_ids):
-        related = [link for link in links if link["child_id"] == child_id]
-        active = any(link["active"] for link in related)
-        position = child_positions.get(child_id)
-        if not active and position is not None and related[0]["automatic"]:
-            snapshot = json.dumps(position, ensure_ascii=False)
-            removed.add(position[0])
-        elif active and position is None and related[0]["parked"]:
-            restored.append(json.loads(related[0]["parked"]))
-            snapshot = None
-        else:
-            continue
-        conn.execute(
-            "UPDATE chart_drawing_links SET parked=? WHERE user_id=? AND symbol=? AND child_period=? AND child_id=?",
-            (snapshot, *child_scope, child_id),
-        )
-    if removed or restored:
-        children = [drawing for i, drawing in enumerate(children) if i not in removed]
-        for index, rectangle in sorted(restored, key=lambda item: item[0]):
-            children.insert(index, rectangle)
-        _write_drawings(conn, child_scope, children, True)
+    # 首端续画、拖动、加点也会使仍然有效的线段重新编号。
+    keys = _primary_segment_keys(links, live_segments, children)
+    numbers = _poly_segment_numbers(live_segments, scope[2])
+    previous = (_poly_segment_numbers(old_segments, scope[2])
+                if any(key not in numbers and key in old_segments for key in keys.values()) else None)
+    if _refresh_drill_titles(scope[2], children, keys, numbers, previous) or restored:
+        _write_drawings(conn, child_scope, children, True, title_keys=keys)
 
 
 def update_chart_drawings(user_id, symbol, period, drawings, revision=None, *, check_revision=True):
     scope = (user_id, symbol, period)
-    _drawing_payload(drawings)
     conn = get_conn()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -4119,11 +4222,11 @@ def update_chart_drawings(user_id, symbol, period, drawings, revision=None, *, c
             if revision is not None and drawings == before:
                 return current_revision
             raise DrawingConflict("画线已在其他页面更新，请重新加载")
+        new_revision = _write_drawings(conn, scope, drawings, revision is not None)
         child_period = DRAWING_DRILL_PERIODS.get(period)
         if child_period:
             _sync_parent_links(conn, scope, (user_id, symbol, child_period), before, drawings,
                                unversioned=check_revision and revision is None)
-        new_revision = _write_drawings(conn, scope, drawings, revision is not None)
         conn.commit()
     finally:
         conn.close()
@@ -4156,31 +4259,30 @@ def _drill_state(conn, scope, key, revision, *, migrate=False):
     if revision != current_revision:
         raise DrawingConflict("父周期画线已更新，请重新加载")
     segments = _poly_segments(parents)
-    segment = segments.get(key)
-    if not segment:
+    if key not in segments:
         raise DrawingConflict("父线段已不存在，请重新加载")
     child_scope = (*scope[:2], DRAWING_DRILL_PERIODS[scope[2]])
     children, _, _ = _read_drawings(conn, child_scope)
     if migrate:
         _migrate_parent_links(conn, scope, child_scope, segments, children)
     links = _child_links(conn, child_scope)
+    keys = _primary_segment_keys(links, segments, children)
     link = next((link for link in links if link["active"] and _link_key(link) == key), None)
-    if link:
-        rectangle = _drawing_ids(children).get(link["child_id"])
-        # 手动删除后保留原引用。撤销恢复同一矩形 ID 时，关联随即恢复。
-        if rectangle and rectangle.get("type") == "rect":
-            return child_scope, children, links, link, rectangle, segment
-        return child_scope, children, links, None, None, segment
-    linked_ids = {link["child_id"] for link in links}
-    legacy = None if migrate else next((rect for source, rect in _legacy_links(segments, children, linked_ids)
-                                        if source == key), None)
-    return child_scope, children, links, None, legacy, segment
+    child_id = link["child_id"] if link else next((cid for cid, source in keys.items() if source == key), None)
+    # 手动删除后保留原引用。撤销恢复同一矩形 ID 时，关联随即恢复。
+    rectangle = _drawing_ids(children).get(child_id)
+    if rectangle and rectangle.get("type") != "rect":
+        rectangle = None
+    return child_scope, children, rectangle, segments, keys
 
 
 def get_drawing_drill(user_id, symbol, source_period, key, revision):
     with closing(get_conn()) as conn:
         conn.execute("BEGIN")
-        return _drill_state(conn, (user_id, symbol, source_period), key, revision)[4]
+        _, _, rectangle, segments, keys = _drill_state(conn, (user_id, symbol, source_period), key, revision)
+        if rectangle:
+            _refresh_drill_titles(source_period, [rectangle], keys, _poly_segment_numbers(segments, source_period))
+        return rectangle
 
 
 def _drawing_sources(conn, scope, drawings):
@@ -4193,17 +4295,12 @@ def _drawing_sources(conn, scope, drawings):
     parents, revision, _ = _read_drawings(conn, parent_scope)
     segments = _poly_segments(parents)
     links = _parent_links(conn, parent_scope)
-    related = [link for link in links if link["child_period"] == scope[2] and link["child_id"] in rectangles]
-    keys = {link["child_id"]: _link_key(link) for link in related
-            if link["automatic"] and link["primary_link"] and link["active"]}
-    linked_ids = {link["child_id"] for link in related}
-    bound_keys = {_link_key(link) for link in links}
-    for key, rectangle in _legacy_links(segments, list(rectangles.values()), linked_ids):
-        if key not in bound_keys:
-            keys[rectangle["id"]] = key
+    keys = _primary_segment_keys(links, segments, rectangles.values())
+    # 旧版在再次下钻前可能仍存着续画前的段号。读取时校正视图，不写库或推进版本。
+    _refresh_drill_titles(parent_period, rectangles.values(), keys, _poly_segment_numbers(segments, parent_period))
     return {child_id: {"period": parent_period, "revision": revision, "drawing_id": key[0],
                        "start_id": key[1], "end_id": key[2], "points": segments[key]}
-            for child_id, key in keys.items() if key in segments}
+            for child_id, key in keys.items() if child_id in rectangles and key in segments}
 
 
 def get_drawing_source(user_id, symbol, child_period, rectangle_id):
@@ -4239,44 +4336,39 @@ def save_drawing_drill(user_id, symbol, source_period, key, revision, first, las
     scope = (user_id, symbol, source_period)
     with closing(get_conn()) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        child_scope, children, links, link, rectangle, segment = _drill_state(conn, scope, key, revision, migrate=True)
+        child_scope, children, rectangle, segments, keys = _drill_state(conn, scope, key, revision, migrate=True)
         if existing_id and (not rectangle or rectangle["id"] != existing_id):
             raise DrawingConflict("子周期矩形已更新，请重新下钻")
-        prefix = _DRILL_LABELS[source_period] + " 第 "
-        title = f"{prefix}{segment_number} 段"
+        numbers = _poly_segment_numbers(segments, source_period)
+        changed = _refresh_drill_titles(source_period, children, keys, numbers)
         created = False
-        changed = False
-        if not link:
-            automatic = primary = False
+        if rectangle is None:
             child_period = child_scope[2]
             window = _drill_window([first, last], child_period)
+            # 保留原段已消失的自动框，不能按时间范围把它配给新线段。
             rectangle = next((d for d in _drawing_ids(children).values()
-                              if window is not None and _rect_window(d, child_period) == window), None)
-            if rectangle:
-                automatic = any(other["automatic"] and other["child_id"] == rectangle["id"] for other in links)
+                              if window is not None and _rect_window(d, child_period) == window
+                              and (not (d.get("coverBars") and d.get("sourceDrawingId"))
+                                   or keys.get(d["id"]) in segments)), None)
             if rectangle is None and direction:
+                # 保留旧客户端的 segment_number 参数，最终段号以本事务中的父折线为准。
+                title = f"{_DRILL_LABELS[source_period]} 第 {numbers[key]} 段"
                 rectangle = {
                     "id": "d" + secrets.token_hex(12), "type": "rect", "rectKind": "normal", "coverBars": True,
                     "points": [{"t": first, "p": high}, {"t": last, "p": low}],
                     "text": title, "sourceDrawingId": key[0],
-                    "sourceSegmentKey": json.dumps(_legacy_segment_key(segment), separators=(",", ":")),
+                    "sourceSegmentKey": json.dumps(_legacy_segment_key(segments[key]), separators=(",", ":")),
                     "style": {"color": "#f56c6c" if direction > 0 else "#67c23a", "width": 2},
                     "createdAt": int(datetime.now().timestamp() * 1000),
                 }
                 children.append(rectangle)
-                created = changed = automatic = primary = True
+                keys[rectangle["id"]] = key
+                created = changed = True
             if rectangle:
-                _add_drawing_link(conn, scope, key, child_scope[2], rectangle["id"], automatic, primary)
-        else:
-            primary = bool(link["primary_link"])
-        if rectangle and primary:
-            text = rectangle.get("text", "")
-            if (isinstance(text, str) and text.startswith(prefix) and text.endswith(" 段")
-                    and text[len(prefix):-2].isdigit() and text != title):
-                rectangle["text"] = title
-                changed = True
+                automatic = rectangle["id"] in keys
+                _add_drawing_link(conn, scope, key, child_period, rectangle["id"], automatic, created)
         if changed:
-            _write_drawings(conn, child_scope, children, True)
+            _write_drawings(conn, child_scope, children, True, title_keys=keys)
         conn.commit()
         return rectangle, created
 

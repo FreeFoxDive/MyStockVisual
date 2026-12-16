@@ -246,6 +246,18 @@ const betweenWicks = placeDrillRectTitle(wideRect, { w: 60, h: 16 }, wide, wideC
 assert(betweenWicks.bottom < wideRect.y && betweenWicks.left > wide.x(2)
   && betweenWicks.right < wide.x(13), 'search along a frame edge when wicks block every usual column');
 assert(drawingLabelFits(betweenWicks, wide, wideCtx, 8, []));
+
+const frame = { rect: wideRect, title };
+c2.measureText = text => ({ width: text.length * 8 });
+for (const text of [title, '日K 第 10 段', '原日K 第 10 段不存在', title]) {
+  frame.title = text;
+  const boxes = [];
+  paintDrillRectTitles(c2, [frame], wide, wideCtx, [], boxes);
+  assert.equal(boxes.length, 1);
+  assert.equal(labels.at(-1).text, text);
+  assert.equal(boxes[0].right - boxes[0].left, text.length * 8 + 4, 'remeasure the current title on each repaint');
+  assert(drawingLabelFits(boxes[0], wide, wideCtx, 12, []));
+}
 """
         subprocess.run(["node", "-e", script], check=True)
 

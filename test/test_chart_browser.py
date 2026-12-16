@@ -426,7 +426,7 @@ class ChartBrowserTest(unittest.TestCase):
         for period, expected in (
             ("1w", [("月K 第 1 段", "#f56c6c", ("2026-09-25", "2026-10-22"), (12, 8))]),
             ("1d", [("周K 第 2 段", "#f56c6c", drill_ranges["1d"], (12, 8))]),
-            ("30m", [("日K 第 1 段", "#67c23a", drill_ranges["30m"], (12, 8)),
+            ("30m", [("日K 第 2 段", "#67c23a", drill_ranges["30m"], (12, 8)),
                      ("日K 第 4 段", "#f56c6c", second_minute_range, (11, 9))]),
             ("5m", [("30 分钟 第 2 段", "#67c23a", second_five_minute_range, (11, 8))]),
             ("1m", [("5 分钟 第 1 段", "#f56c6c", drill_ranges["1m"], (12, 8))]),

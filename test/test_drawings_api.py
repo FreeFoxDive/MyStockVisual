@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -43,6 +44,7 @@ class DrawingsApiTest(unittest.TestCase):
         import security
         import trades
         # 登录与每个用例各自使用一桶令牌。
+        cls.enterClassContext(patch.dict(os.environ, ERROR_NOTIFY_DISABLED="1"))
         cls.enterClassContext(patch.multiple(security, _rate_limit_tokens=float(security.RATE_LIMIT_PER_MIN),
                                              _rate_limit_last_refill=time.time()))
         cls._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -75,7 +77,7 @@ class DrawingsApiTest(unittest.TestCase):
 
     @staticmethod
     def _csrf(client):
-        client.get("/login.html")
+        client.get("/login.html").close()
         headers = {}
         c = client.get_cookie("csrf_token")
         if c is not None:
@@ -284,10 +286,8 @@ class DrawingsApiTest(unittest.TestCase):
         self.assertEqual(child_data["drawings"], [manual, moved])
         self.assertEqual(child_data["source_rectangles"], [])
         self.assertEqual(read_source().status_code, 404)  # Only the secondary link is active.
-        stale = read("30m")["revision"]
         write("1d", [split])
-        self.assertEqual(read("30m")["drawings"], [manual])
-        write("30m", [manual, moved], stale, expected=409)
+        self.assertEqual(read("30m"), child_data)  # 失去次关联仍保留自定义标题，不改子周期版本。
         stale_legacy = self.client.put("/api/drawings", headers=headers, json={
             "symbol": symbol, "period": "30m", "drawings": [manual, moved],
         })
@@ -301,7 +301,8 @@ class DrawingsApiTest(unittest.TestCase):
             "symbol": symbol, "period": "1d", "revision": read("1d")["revision"],
         })
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(read("30m")["drawings"], [manual])
+        self.assertEqual(read("30m")["drawings"], [manual, moved])
+        self.assertEqual(read_source().status_code, 404)
         write("1d", [moved_parent])
         self.assertEqual(read("30m")["drawings"], [manual, moved])
         write("30m", [manual])
@@ -326,6 +327,203 @@ class DrawingsApiTest(unittest.TestCase):
         self.assertEqual(bind(params())["rectangle"], replacement["rectangle"])
         write("30m", [moved_manual, moved, replacement["rectangle"]])
         self.assertEqual(read_source().status_code, 404)  # Old metadata cannot claim a replacement's link.
+
+    def test_parent_edits_renumber_surviving_segments_and_keep_missing_primary(self):
+        import trades
+
+        symbol = "600009.SH"
+        headers = self._csrf(self.client)
+        url = "/api/drawings"
+
+        def read(period):
+            return self.client.get(url, query_string={"symbol": symbol, "period": period}).get_json()
+
+        def write(*drawings):
+            response = self.client.put(url, headers=headers, json={**read("1d"), "drawings": drawings})
+            self.assertEqual(response.status_code, 200, response.get_json())
+
+        def bind(line, a, b):
+            parent = read("1d")
+            body = {"symbol": symbol, "source_period": "1d", "user_id": parent["user_id"],
+                    "revision": parent["revision"], "drawing_id": line["id"],
+                    "start_id": a["nodeId"], "end_id": b["nodeId"],
+                    "first": a["t"] + " 10:00", "last": b["t"] + " 15:00",
+                    "high": 19, "low": 8, "direction": 1, "segment_number": 99}
+            response = self.client.post(url + "/drill", headers=headers, json=body)
+            self.assertEqual(response.status_code, 200, response.get_json())
+            return response.get_json()["rectangle"]
+
+        z, a, b, c = [{"t": f"2026-10-{i:02d}", "p": i, "nodeId": node}
+                      for i, node in enumerate("zabc", 12)]
+        line = {"type": "poly", "id": "main", "points": [a, b, c]}
+        other = {**line, "id": "shared", "points": [a, b]}
+        write(line, other)
+        first, second = bind(line, a, b), bind(line, b, c)
+        self.assertEqual(bind(other, a, b), first)
+        self.assertEqual([first["text"], second["text"]], ["日K 第 1 段", "日K 第 2 段"])
+        # 从尾端向更早日期续画，再拖动原折点。原来的两条关联及矩形范围都要留在原位。
+        write({**line, "points": [a, b, c, z]}, other)
+        self.assertEqual(read("30m")["drawings"], [
+            {**first, "text": "日K 第 2 段"}, {**second, "text": "日K 第 3 段"}])
+        write({**line, "points": [a, b, {**c, "t": z["t"]}]}, other)
+        self.assertEqual(read("30m")["drawings"], [
+            {**first, "text": "日K 第 2 段"}, {**second, "text": "日K 第 1 段"}])
+        write(line, other)
+        stale = read("30m")
+        prepended = {**line, "points": [z, a, b, c]}
+        write(prepended, other)
+        updated = read("30m")
+        self.assertEqual(updated["revision"], stale["revision"] + 1)
+        self.assertEqual(updated["drawings"], [{**first, "text": "日K 第 2 段"}, {**second, "text": "日K 第 3 段"}])
+        self.assertEqual(self.client.put(url, headers=headers, json=stale).status_code, 409)
+
+        middle = {**a, "nodeId": "middle", "subBar": 0.5}
+        split = {**line, "points": [z, a, middle, b, c]}
+        write(split, other)
+        missing = {**first, "text": "原日K 第 2 段不存在"}
+        child = read("30m")
+        self.assertEqual(child["drawings"], [missing, {**second, "text": "日K 第 4 段"}])
+        self.assertEqual(child["source_rectangles"], [second["id"]])
+        self.assertEqual(bind(other, a, b), missing)  # 次关联仍然可下钻，但不能取代原始来源。
+        write(split, other)
+        self.assertEqual(read("30m"), child)
+        new = bind(split, middle, b)
+        self.assertNotEqual(new["id"], first["id"])  # 同区间的新段不能接管原框。
+        self.assertEqual(new["text"], "日K 第 3 段")
+
+        write()
+        stored = trades.get_chart_drawings(child["user_id"], symbol, "30m")
+        self.assertEqual(stored, [missing, {**second, "text": "原日K 第 4 段不存在"},
+                                  {**new, "text": "原日K 第 3 段不存在"}])
+        write(prepended, other)
+        restored = read("30m")
+        self.assertEqual(restored["drawings"][:2], updated["drawings"])
+        self.assertEqual(restored["drawings"][2], stored[2])
+        self.assertEqual(restored["source_rectangles"], sorted([first["id"], second["id"]]))
+
+    def test_segment_numbering_uses_chronological_bounds_and_stable_ties(self):
+        import trades
+
+        def numbers(period, points):
+            line = {"type": "poly", "id": "main", "points": points}
+            segments = trades._poly_segments([line])
+            ranks = trades._poly_segment_numbers(segments, period)
+            return [ranks[key] for key in segments]
+
+        a, b, c = [{"t": f"2026-10-{i}"} for i in (12, 13, 14)]
+        self.assertEqual(numbers("1d", [c, a, b, a, c]), [3, 1, 2, 4])
+        self.assertEqual(numbers("1d", [{**a, "subBar": 0.75}, a, {**a, "subBar": 0.5}]), [2, 1])
+        self.assertEqual(numbers("1d", [{"off": 2}, a, {"off": 1}, b]), [2, 1, 3])
+        self.assertEqual(numbers("1w", [c, a, b]), [1, 2])
+        self.assertEqual(numbers("1M", [c, a, b]), [1, 2])
+
+    def test_full_child_survives_missing_titles_renumbering_and_resave(self):
+        import trades
+
+        url = "/api/drawings"
+        headers = self._csrf(self.client)
+
+        def read(period):
+            return self.client.get(url, query_string={"symbol": symbol, "period": period}).get_json()
+
+        def write(state, expected=200):
+            response = self.client.put(url, headers=headers, json=state)
+            self.assertEqual(response.status_code, expected, response.get_json())
+
+        for symbol, old_number in (("600011.SH", 9), ("600012.SH", 10)):
+            with self.subTest(old_number=old_number):
+                # 第二个用例模拟旧版实际第 10 段，但库中仍为第 9 段。
+                points = [{"t": f"2026-10-{i:02}", "p": i, "nodeId": str(i)} for i in range(1, 12)]
+                line = {"id": "line", "type": "poly", "points": points[-old_number - 1:]}
+                write({**read("1d"), "drawings": [line]})
+                parent = read("1d")
+                uid = parent["user_id"]
+                rect, _ = trades.save_drawing_drill(uid, symbol, "1d", ("line", "10", "11"), parent["revision"],
+                                                    "2026-10-10 10:00", "2026-10-11 15:00", 13, 9, 1, None,
+                                                    segment_number=old_number)
+                rect["text"] = "日K 第 9 段"
+                label = {"type": "text", "id": "notes", "points": [points[-1]], "text": ""}
+                payload = json.dumps([rect, label], ensure_ascii=False, separators=(",", ":")).encode()
+                label["text"] = "x" * (512 * 1024 - len(payload))
+                write({**read("30m"), "drawings": [rect, label]})
+                child = read("30m")
+                self.assertEqual(child["drawings"][0]["text"], f"日K 第 {old_number} 段")
+                response = self.client.delete(url, headers=headers, query_string={
+                    "symbol": symbol, "period": "1d", "revision": parent["revision"],
+                })
+                self.assertEqual(response.status_code, 200, response.get_json())
+                missing = read("30m")
+                self.assertEqual(missing["revision"], child["revision"] + 1)
+                self.assertEqual(missing["source_rectangles"], [])
+                self.assertEqual(missing["drawings"][0]["text"], f"原日K 第 {old_number} 段不存在")
+                write(child, 409)
+                # 修改用户数据，字节数不变，保存后撤销父线删除并续画到第 10 段。
+                missing["drawings"][1]["text"] = "y" + label["text"][1:]
+                write(missing)
+                write({**read("1d"), "drawings": [{**line, "points": points}]})
+                restored = read("30m")
+                self.assertEqual(restored["revision"], missing["revision"] + 2)
+                self.assertEqual(restored["source_rectangles"], [rect["id"]])
+                self.assertEqual(restored["drawings"], [{**rect, "text": "日K 第 10 段"}, missing["drawings"][1]])
+                write(restored)
+
+                # 普通内容多 1 字节、伪造的同名框或超长段号均不能借机突破原限额。
+                saved = read("30m")
+                auto, note = saved["drawings"]
+                write({**saved, "drawings": [auto, {**note, "text": note["text"] + "x"}]}, 400)
+                write({**saved, "drawings": [{**auto, "id": "x" + auto["id"][1:]}, note]}, 400)
+                write({**saved, "drawings": [{**auto, "text": "日K 第 44 段"}, note]}, 400)
+                write({**saved, "drawings": [{**auto, "text": "日K 第 " + "1" * 100 + " 段"}, note]}, 400)
+                self.assertEqual(read("30m"), saved)
+
+                # 子周期自己删除、撤销原框时，库中尚有主关联，但已没有矩形正文可比较。
+                for active in (True, False):
+                    if not active:
+                        write({**read("1d"), "drawings": []})
+                    before = read("30m")
+                    write({**before, "drawings": [note]})
+                    write({**before, "revision": read("30m")["revision"]})
+                    self.assertEqual(read("30m")["drawings"], before["drawings"])
+
+    def test_old_titles_are_corrected_on_read_and_only_legacy_parked_frames_are_restored(self):
+        import trades
+
+        symbol = "600010.SH"
+        url = f"/api/drawings?symbol={symbol}&period=30m"
+        uid = self.client.get(url).get_json()["user_id"]
+        points = [{"t": f"2026-10-{i}", "p": i} for i in (12, 13, 14)]
+        parent = {"id": "p", "type": "poly", "points": points}
+        key = ("p", "legacy-1", "legacy-2")
+        revision = trades.update_chart_drawings(uid, symbol, "1d", [parent])
+        rectangle, _ = trades.save_drawing_drill(uid, symbol, "1d", key, revision,
+                                                 "2026-10-13 10:00", "2026-10-14 15:00", 17, 9, 1, None,
+                                                 segment_number=2)
+        # 模拟旧页面首端续画后尚未再次下钻，库内段号过期。
+        stale = {**rectangle, "text": "日K 第 1 段"}
+        with closing(trades.get_conn()) as conn:
+            old_version = trades._write_drawings(conn, (uid, symbol, "30m"), [stale], True)
+            conn.commit()
+        state = self.client.get(url).get_json()
+        self.assertEqual(state["drawings"], [rectangle])
+        self.assertEqual(trades.get_drawing_drill(uid, symbol, "1d", key, revision), rectangle)
+        self.assertEqual(trades.get_chart_drawing_snapshot(uid, symbol, "30m"), ([stale], old_version))
+        trades.delete_chart_drawings(uid, symbol, "1d")
+        self.assertEqual(trades.get_chart_drawings(uid, symbol, "30m"),
+                         [{**rectangle, "text": "原日K 第 2 段不存在"}])
+
+        # 旧版级联删除产生的是 [顺序, 自动框] 快照。只在关联恢复时回填一次。
+        trades.save_chart_drawings(uid, symbol, "30m", [])
+        with closing(trades.get_conn()) as conn:
+            conn.execute("UPDATE chart_drawing_links SET parked=? WHERE user_id=? AND symbol=?",
+                         (json.dumps([0, stale]), uid, symbol))
+            conn.commit()
+        self.assertEqual(self.client.get(url).get_json()["drawings"], [])
+        trades.save_chart_drawings(uid, symbol, "1d", [parent])
+        self.assertEqual(trades.get_chart_drawings(uid, symbol, "30m"), [rectangle])
+        trades.delete_chart_drawings(uid, symbol, "30m")
+        trades.delete_chart_drawings(uid, symbol, "1d")
+        trades.save_chart_drawings(uid, symbol, "1d", [parent])
+        self.assertEqual(trades.get_chart_drawings(uid, symbol, "30m"), [])
 
     def test_five_minute_drill_links_one_minute_rectangles(self):
         symbol = "600007.SH"
@@ -380,7 +578,8 @@ class DrawingsApiTest(unittest.TestCase):
                               "2026-10-08 10:03", "2026-10-08 10:12", 0, 1),
                          {"rectangle": moved, "created": False})
         write("5m", [{**parent, "points": parent["points"][1:]}])
-        self.assertEqual(read("1m")["drawings"], [manual])
+        self.assertEqual(read("1m")["drawings"], [manual, {**moved, "text": "原5 分钟 第 1 段不存在"}])
+        self.assertEqual(read("1m")["source_rectangles"], [])
         write("5m", [parent])
         self.assertEqual(read("1m")["drawings"], [manual, moved])
 
@@ -442,9 +641,10 @@ class DrawingsApiTest(unittest.TestCase):
         self.assertIsNone(trades.get_drawing_source(uid, legacy_symbol, child, ambiguous["id"]))
         self.assertEqual(trades.get_chart_drawing_view(uid, legacy_symbol, child)[2], [moved["id"]])
         self.assertEqual(trades.get_drawing_drill(uid, legacy_symbol, period, key, legacy_revision), moved)
-        # 未再次下钻的旧关联也随父线删除。
+        # 旧版没有标题的手调框保留原样。父线删除后不再提供返回入口。
         trades.delete_chart_drawings(uid, legacy_symbol, period)
-        self.assertEqual(trades.get_chart_drawings(uid, legacy_symbol, child), [ambiguous])
+        self.assertEqual(trades.get_chart_drawings(uid, legacy_symbol, child), [moved, ambiguous])
+        self.assertEqual(trades.get_chart_drawing_view(uid, legacy_symbol, child)[2], [])
 
         fresh_symbol = "600007.SH"
         trades.save_chart_drawings(uid, fresh_symbol, period, [parent])

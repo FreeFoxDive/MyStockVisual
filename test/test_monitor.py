@@ -944,6 +944,258 @@ class PollPipelineTestCase(unittest.TestCase):
         return {"last_price": last, "volume": volume, "timestamp": ts, "open": open_}
 
 
+class TestIntradaySubscription(PollPipelineTestCase):
+    """真实的快照发布/读取、临时 SQLite，行情和时钟使用离线样本。"""
+
+    stock = "600000.SH"
+    etf = "510300.SH"
+    index = "000001.SH"
+
+    def setUp(self):
+        super().setUp()
+        self.uid = trades.create_user("admin", "secret123", is_admin=True)
+        self.worker = monitor.quote_snapshots.SnapshotWorker(mock.Mock())
+        self.sub = monitor._IntradaySubscription(self.worker)
+        self.feed = FakeFeed()
+        self.feed.poll_interval = mock.Mock(return_value=20)
+        self.enterContext(mock.patch.dict(monitor._status))
+        self.enterContext(mock.patch.object(trades, "_now", side_effect=lambda: self.now))
+        self.enterContext(mock.patch.object(market_hours, "now", side_effect=lambda: self.now))
+        self.enterContext(mock.patch.object(monitor, "_bar_dates_cache", {}))
+        self.kline = self.enterContext(mock.patch("market.fetch_kline", return_value=(None, "")))
+        monitor.invalidate_line_monitors()
+        self.addCleanup(monitor.invalidate_line_monitors)
+
+    def publish(self, symbol, price, **fields):
+        stamp = self.now.replace(tzinfo=monitor._CST).timestamp()
+        pool = "CN_ETF" if symbol == self.etf else "CN_Stock"
+        quote = dict(self._quote(price, stamp), name="行情名称", change_pct=1.25,
+                     quote_status="live", quote_trade_date=self.now.date().isoformat(),
+                     _revision=self.worker.revision + 1, snapshot_received_at=stamp)
+        quote.update(fields)
+        self.worker._publish(pool, {**self.worker.pools[pool], symbol: quote})
+
+    def alert(self, symbol):
+        trades.create_price_alert(self.uid, symbol, "", [
+            {"metric": "price", "op": "<=", "value": 9.5},
+            {"metric": "change_pct", "op": "<=", "value": 1.5}])
+
+    def poll(self, sample=True):
+        return monitor._poll_once(self.feed, subscription=self.sub, sample=sample, notify=False)
+
+    def test_price_and_horizontal_lines_use_only_published_rows(self):
+        self.alert(self.stock)
+        self.alert(self.etf)
+        for symbol, adjust in ((self.stock, "forward"), (self.etf, "none")):
+            trades.save_chart_drawings(self.uid, symbol, "1w", [{
+                "type": "hline", "id": symbol, "points": [{"p": 10}],
+                "monitor": {"enabled": True, "pct": 2, "adjust": adjust}}])
+            self.publish(symbol, 10.5)
+        self.poll()
+        self.assertFalse(trades.list_monitor_alerts(self.uid))
+        with mock.patch.object(monitor, "_evaluate_price_alerts", wraps=monitor._evaluate_price_alerts) as evaluate:
+            for symbol in (self.stock, self.etf):
+                self.now += timedelta(seconds=1)
+                self.publish(symbol, 9)
+                self.poll(sample=False)
+                self.poll(sample=False)
+                self.assertEqual(list(evaluate.call_args.args[1]), [symbol])
+                self.assertEqual(monitor.get_status()["n_fresh_quotes"], 2)
+            self.assertEqual(evaluate.call_count, 2)
+        self.sub = monitor._IntradaySubscription(self.worker)  # 线程重启也遵守持久化冷却
+        self.poll()
+        self.assertCountEqual([a["alert_type"] for a in trades.list_monitor_alerts(self.uid)],
+                              ["price_alert", "trendline_break"] * 2)
+        self.assertFalse(self.feed.quotes_calls or self.feed.seed_calls or self.feed.instruments_calls)
+        self.kline.assert_not_called()
+        self.assertFalse(monitor.get_buffer(self.stock))
+
+    def test_published_stop_does_not_resample_or_request_depth(self):
+        self._open(self.uid, self.stock, "浦发", take_profit=12, breakeven=10.5, stop_loss=9.5)
+        self.publish(self.stock, 10)
+        self.feed.seeds_map[self.stock] = [
+            {"ts": self.now_ts + offset, "price": 20, "volume": 100} for offset in (0, 10)]
+        self.poll()
+        self.assertEqual([p["price"] for p in monitor.get_buffer(self.stock)], [10])
+        self.now += timedelta(seconds=3)
+        self.publish(self.stock, 9)
+        fired = self.poll(sample=False)
+        self.assertEqual([r["alert"]["alert_type"] for r in fired], ["sl_breached"])
+        self.assertEqual([p["price"] for p in monitor.get_buffer(self.stock)], [10])
+        self.assertFalse(self.feed.depth_calls)
+        self.now += timedelta(seconds=17)
+        self.publish(self.stock, 9)
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.feed.depth_calls, [[self.stock]])
+        self.assertEqual(self.feed.seed_calls, [[self.stock]])
+        self.assertEqual([p["price"] for p in monitor.get_buffer(self.stock)], [10, 9])
+        self.assertFalse(self.feed.quotes_calls)
+
+    def test_fast_target_keeps_quote_context_and_breakeven_waits_for_sample(self):
+        self._open(self.uid, self.stock, "浦发", take_profit=12, breakeven=10.5, stop_loss=9.5)
+        self.feed.seeds_map[self.stock] = [dict(ts=self.now_ts - 60, price=10, volume=100)]
+        self.publish(self.stock, 10)
+        self.poll()
+        self.now += timedelta(seconds=3)
+        self.publish(self.stock, 12, volume=300)
+        target, = self.poll(sample=False)
+        self.assertEqual(target["alert"]["alert_type"], "tp_reached")
+        self.assertIn("+20.00%", target["alert"]["detail"])
+        self.now += timedelta(seconds=17)
+        self.publish(self.stock, 11)
+        crossed, = self.poll()
+        self.assertEqual(crossed["alert"]["alert_type"], "breakeven_hit")
+        self.assertEqual([p["price"] for p in monitor.get_buffer(self.stock)], [10, 10, 11])
+
+    def test_rest_is_scoped_to_gaps_and_cannot_roll_back(self):
+        self.alert(self.stock)
+        self.alert(self.index)
+        self.publish(self.stock, 10)
+        self.feed.quotes_map[self.index] = self._quote(10, self.now_ts)
+        self.poll()
+        self.assertEqual(self.feed.quotes_calls, [[self.index]])
+        self.now += timedelta(seconds=3)
+        self.publish(self.stock, 10)
+        self.poll(sample=False)
+        self.assertEqual(monitor.get_status()["n_fresh_quotes"], 2)
+        self.assertEqual(len(self.feed.quotes_calls), 1)
+        self.now += timedelta(seconds=monitor.quote_snapshots.MAX_LIVE_AGE + 1)
+        self.feed.quotes_map[self.stock] = self._quote(10, self.now_ts + 10)
+        self.poll()
+        self.assertCountEqual(self.feed.quotes_calls[-1], [self.stock, self.index])
+        self.publish(self.stock, 9, timestamp=self.now_ts + 8)
+        self.poll(sample=False)
+        self.assertFalse(trades.list_monitor_alerts(self.uid))
+        self.publish(self.stock, 9)
+        self.poll(sample=False)
+        self.assertEqual(len(trades.list_monitor_alerts(self.uid)), 1)
+        self.assertEqual(len(self.feed.quotes_calls), 2)
+
+    def test_pool_hit_survives_rebound_during_rate_limited_gap_fetch(self):
+        self.alert(self.stock)
+        self.alert(self.index)
+        self.publish(self.stock, 9)
+        first_revision = self.worker.revision
+
+        def delayed_429(symbols):
+            self.now += timedelta(seconds=3)
+            self.publish(self.stock, 10)
+            raise feed_mod.RateLimited("429")
+
+        with (mock.patch.object(self.feed, "quotes", side_effect=delayed_429) as fetch,
+              mock.patch.object(self.worker, "wait") as wait,
+              mock.patch.object(monitor, "_notify_monitor") as push,
+              mock.patch.object(monitor, "_evaluate_price_alerts", wraps=monitor._evaluate_price_alerts) as evaluate):
+            monitor._poll_once(self.feed, subscription=self.sub)
+            self.assertEqual([(a["symbol"], a["price"]) for a in trades.list_monitor_alerts(self.uid)],
+                             [(self.stock, 9)])
+            monitor._wait_for_updates(self.feed, self.sub)
+            self.poll(sample=False)
+            fetch.assert_called_once_with([self.index])
+            push.assert_called_once()
+            self.assertEqual([c.args[0] for c in wait.call_args_list], [first_revision, self.worker.revision])
+            self.assertEqual([c.args[1][self.stock]["last_price"] for c in evaluate.call_args_list], [9, 10])
+        self.assertEqual(len(trades.list_monitor_alerts(self.uid)), 1)
+
+    def test_gap_recovery_keeps_first_hit_and_uses_fresher_quote_for_gap(self):
+        for symbol in (self.stock, self.etf):
+            self.alert(symbol)
+        self.publish(self.stock, 9)
+
+        def delayed_quotes(symbols):
+            self.now += timedelta(seconds=3)
+            self.publish(self.stock, 10)
+            self.publish(self.etf, 9.1)
+            return {self.etf: dict(self._quote(10, self.now_ts), change_pct=1)}
+
+        with mock.patch.object(self.feed, "quotes", side_effect=delayed_quotes) as fetch:
+            self.poll()
+            fetch.assert_called_once_with([self.etf])
+        self.assertCountEqual([(a["symbol"], a["price"]) for a in trades.list_monitor_alerts(self.uid)],
+                              [(self.stock, 9), (self.etf, 9.1)])
+        with mock.patch.object(monitor, "_evaluate_price_alerts") as evaluate:
+            self.poll(sample=False)
+            self.poll(sample=False)
+            evaluate.assert_called_once()
+            self.assertEqual(list(evaluate.call_args.args[1]), [self.stock])
+
+    def test_429_leaves_pool_live_and_recovery_clears_error(self):
+        self.alert(self.stock)
+        self.alert(self.index)
+        self.publish(self.stock, 9)
+        self.feed.quotes_exc = feed_mod.RateLimited("429")
+        self.poll()
+        self.assertEqual(self.feed.quotes_calls, [[self.index]])
+        self.assertEqual(monitor.get_status()["last_error"], "429")
+        self.assertEqual(monitor.get_status()["n_fresh_quotes"], 1)
+        self.assertEqual([r["symbol"] for r in trades.list_monitor_alerts(self.uid)], [self.stock])
+        self.feed.quotes_exc = None
+        self.feed.quotes_map[self.index] = self._quote(9, self.now_ts)
+        self.poll()
+        self.assertIsNone(monitor.get_status()["last_error"])
+        self.assertEqual(monitor.get_status()["n_fresh_quotes"], 2)
+
+    def test_worker_wait_drives_events_without_slow_poll(self):
+        self.alert(self.stock)
+        self.publish(self.stock, 10)
+        self.poll()
+        def wait(revision, timeout):
+            self.assertGreater(timeout, 0)
+            if revision == 1:
+                self.now += timedelta(seconds=3)
+                self.publish(self.stock, 9)
+        with mock.patch.object(self.worker, "wait", side_effect=wait) as waits, \
+                mock.patch.object(monitor, "_notify_monitor") as push:
+            monitor._wait_for_updates(self.feed, self.sub)
+            self.assertEqual([call.args[0] for call in waits.call_args_list], [1, 2])
+            push.assert_called_once()
+        self.assertFalse(self.feed.quotes_calls)
+        self.assertEqual(len(trades.list_monitor_alerts(self.uid)), 1)
+
+    def test_non_session_publications_and_halted_quotes_are_ignored(self):
+        self.alert(self.stock)
+        for hour, minute in ((9, 25), (11, 30), (12, 50), (15, 0), (15, 5)):
+            self.now = self.now.replace(hour=hour, minute=minute, second=1)
+            self.publish(self.stock, 9)
+            self.poll()
+        self.now = self.now.replace(hour=13, minute=0, second=1)
+        self.publish(self.stock, 9, volume=0)
+        self.poll()
+        self.assertFalse(self.feed.quotes_calls)
+        self.assertFalse(trades.list_monitor_alerts(self.uid))
+        self.publish(self.stock, 9)
+        self.poll(sample=False)
+        self.assertEqual(len(trades.list_monitor_alerts(self.uid)), 1)
+
+    def test_slow_seed_crossing_close_cannot_fire(self):
+        self._open(self.uid, self.stock, "浦发", take_profit=12, breakeven=10.5, stop_loss=9.5)
+        self.now = self.now.replace(hour=14, minute=59, second=59)
+        self.publish(self.stock, 9)
+        def slow_seed(symbols):
+            self.now += timedelta(seconds=2)
+            return {}
+        self.feed.seed_intraday = slow_seed
+        self.assertFalse(self.poll())
+        self.assertFalse(self.feed.depth_calls)
+        self.assertFalse(trades.list_monitor_alerts(self.uid))
+
+    def test_failed_bar_history_is_not_retried_on_every_publication(self):
+        trades.save_chart_drawings(self.uid, self.stock, "1w", [{
+            "type": "hline", "id": "hfq", "points": [{"p": 10}],
+            "monitor": {"enabled": True, "pct": 2, "adjust": "hfq"}}])
+        self.alert(self.etf)
+        self.publish(self.stock, 9)
+        self.publish(self.etf, 10)
+        self.poll()
+        for symbol in (self.stock, self.etf):
+            self.now += timedelta(seconds=1)
+            self.publish(symbol, 9)
+            self.poll(sample=False)
+            self.assertEqual(monitor.get_status()["n_missing_hfq_basis"], 1)
+        self.kline.assert_called_once_with(self.stock, "1d", 1006, adjust="hfq")
+        self.assertFalse(self.feed.seed_calls or self.feed.quotes_calls)
+
+
 class TestPollPipeline(PollPipelineTestCase):
     def test_placeholder_position_name_uses_quote_for_notification_only(self):
         uid = trades.create_user("admin", "secret123", is_admin=True)

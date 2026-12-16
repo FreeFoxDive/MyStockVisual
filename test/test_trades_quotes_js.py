@@ -7,8 +7,8 @@ loadTrades 不重订阅, 当前页平仓标的盘中也无现价。
 
 回归点:
   * trades.html loadTrades 必须调用 refreshQuotes (翻页/筛选后重订阅);
-  * trades.refreshQuotes / monitor.loadQuotes 必须带不受门控的 /api/quotes
-    快照兜底, 且经 liveQuotes.accept('quote', …, 'embedded') 走统一通道;
+  * trades.refreshQuotes / monitor.loadQuotes 必须带盘外 /api/quotes 快照兜底,
+    且经 liveQuotes.accept('quote', …, 'embedded') 走统一通道;
   * 两页的 active/streamActive 门控必须保留 (盘中续刷仍受控, 盘后不得持续轮询),
     且时段口径只来自共享的 market-clock.js。
 
@@ -72,7 +72,7 @@ class TradesQuotesStaticTest(unittest.TestCase):
     def test_monitor_load_quotes_has_snapshot_fallback(self):
         body = _extract_fn(self.monitor, "loadQuotes")
         self.assertIn("setSymbols", body)
-        self.assertIn("/api/quotes", body, "需要不受门控的直连快照兜底")
+        self.assertIn("/api/quotes", body, "需要盘外快照兜底")
         self.assertIn('accept("quote", s, q, "embedded")', body, "须走统一 accept 通道")
 
     def test_session_gates_kept(self):
@@ -384,6 +384,7 @@ const results = {};
   }
   // ── monitor.html loadQuotes: 持仓快照兜底 ──
   {
+    const marketClock = {live: () => false};
     const rec = { apiPaths: [], accepts: [], setSymbols: [] };
     const liveQuotes = {
       setSymbols: s => rec.setSymbols.push(s), refresh: () => {},
@@ -437,10 +438,37 @@ const results = {};
         self.assertEqual(m["setSymbols"], [["600519.SH"], []])
         self.assertEqual(m["accepts"], [["600519.SH", "embedded"]])
 
+    def test_monitor_live_overview_only_updates_subscription(self):
+        """盘中重复刷新、增减持仓只更新订阅，盘外重试跨开盘时停止。"""
+        script = _extract_fn(self.monitor, "loadQuotes") + """
+const assert = require('node:assert/strict');
+let live = true, requests = 0;
+const marketClock = {live: () => live};
+const subscriptions = [];
+const liveQuotes = {setSymbols: symbols => subscriptions.push(symbols)};
+const api = async () => { requests++; return {}; };
+global.setTimeout = fn => { live = true; fn(); };
+(async () => {
+  const positions = [{symbol: '600519.SH'}];
+  await loadQuotes(positions);
+  await loadQuotes(positions);
+  await loadQuotes([...positions, {symbol: '510300.SH'}]);
+  await loadQuotes([]);
+  assert.deepEqual(subscriptions, [['600519.SH'], ['600519.SH'], ['600519.SH','510300.SH'], []]);
+  assert.equal(requests, 0);
+  live = false;
+  await loadQuotes(positions);
+  assert.equal(requests, 1);
+  console.log('ok');
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        self.assertEqual(run_node(script), "ok")
+
     def test_monitor_load_quotes_retries_when_empty(self):
         """盘后首帧为空 (预算/锁抖动) 时短重试, 有数据即返回; 全空最多 3 次。"""
         script = """
 const results = {};
+const marketClock = {live: () => false};
 global.setTimeout = (fn) => { fn(); return 0; };
 (async () => {
   {

@@ -27,6 +27,7 @@ import error_notify  # noqa: E402
 import notify as notify_mod  # noqa: E402
 import feed as feed_mod  # noqa: E402
 import market_hours  # noqa: E402
+import quote_snapshots  # noqa: E402
 import trades  # noqa: E402
 from monitor_format import (  # noqa: E402
     display_price as _display_price, md_text as _md_text, public_name,
@@ -747,7 +748,13 @@ def _eta_hint(target, minutes):
     return f"按当前速度{duration}触及{target}"
 
 
-def evaluate_alerts(position, metrics, limits=None, depth=None, now_dt=None):
+def _price_hits(position, price):
+    stop, target = position.get("stop_loss"), position.get("take_profit")
+    return (stop is not None and stop > 0 and price <= stop,
+            target is not None and target > 0 and price >= target)
+
+
+def evaluate_alerts(position, metrics, limits=None, depth=None, now_dt=None, *, price_only=False):
     """纯函数。detail 是站内纯文本，highlight 是通知中的重点与行情。"""
     if not metrics:
         return []
@@ -781,12 +788,17 @@ def evaluate_alerts(position, metrics, limits=None, depth=None, now_dt=None):
         out.append(_monitor_alert(atype, p, summary, *lines, quote_lines=quote, card_lines=fields))
 
     # 1) 止损击穿
-    if sl is not None and sl > 0 and p <= sl:
+    hit_stop, hit_target = _price_hits(position, p)
+    if hit_stop:
         add("sl_breached", f"止损价 **{_display_price(sl)}**")
 
     # 2) 止盈达成
-    if tp is not None and tp > 0 and p >= tp:
+    if hit_target:
         add("tp_reached", f"止盈价 **{_display_price(tp)}**")
+
+    if price_only:
+        # 两次定时采样之间只查现价阈值，不用高频报价改变保本穿越、加速度和盘口口径。
+        return out
 
     # 3) 保本上穿
     if be is not None and be > 0:
@@ -1484,19 +1496,6 @@ def evaluate_trendline_break(points, line_type, pct, dates, price, direction="do
         return None
     if not (LINE_MONITOR_PCT_MIN <= pct <= LINE_MONITOR_PCT_MAX):
         return None
-    n = len(dates)
-    if n < 2:
-        return None
-    date_map = {}
-    bucket_map = {} if period in ("1w", "1M") else None
-    for i, d in enumerate(dates):
-        if d not in date_map:
-            date_map[d] = i
-        if bucket_map is not None:
-            key = _period_bucket(d, period)
-            if key is not None and key not in bucket_map:
-                bucket_map[key] = i
-
     def _price(pt):
         try:
             v = float(pt.get("p"))
@@ -1507,8 +1506,17 @@ def evaluate_trendline_break(points, line_type, pct, dates, price, direction="do
     if line_type == "hline":
         value = _price(points[0])
     elif line_type in ("trend", "ray"):
-        if len(points) < 2:
+        if len(points) < 2 or not dates or len(dates) < 2:
             return None
+        n = len(dates)
+        date_map = {}
+        bucket_map = {} if period in ("1w", "1M") else None
+        for i, d in enumerate(dates):
+            date_map.setdefault(d, i)
+            if bucket_map is not None:
+                key = _period_bucket(d, period)
+                if key is not None:
+                    bucket_map.setdefault(key, i)
         p1, p2 = _price(points[0]), _price(points[1])
         if p1 is None or p2 is None:
             return None
@@ -1553,7 +1561,7 @@ def _load_bar_dates(symbol, period, adjust="forward"):
     now = time.time()
     ent = _bar_dates_cache.get(key)
     if ent:
-        dates = ent[1][0]
+        dates = ent[1] and ent[1][0]
         complete = dates and dates[-1] == day and (period != "1d" or adjust != "hfq" or ent[2])
         ttl = _BAR_DATES_TTL if complete else _BAR_DATES_TTL_PENDING
         if now - ent[0] < ttl:
@@ -1564,14 +1572,13 @@ def _load_bar_dates(symbol, period, adjust="forward"):
         df, _name = market.fetch_kline(symbol, period, count, adjust=adjust)
     except Exception as e:
         log.warning(f"趋势线监控取K线失败 {symbol} {period}: {e}")
-        return None
-    if df is None or len(df) < 2:
-        return None
-    dates = [str(d)[:10] for d in df.index]
-    result = dates, len(dates)
+        df = None
+    # 行情失败也用短 TTL，避免全池每次发布都重拉历史。
+    dates = [str(d)[:10] for d in df.index] if df is not None and len(df) >= 2 else []
+    result = (dates, len(dates)) if dates else None
     _bar_dates_cache.pop(key, None)
     ref_open = None
-    if period == "1d" and adjust == "hfq" and dates[-1] == day and "open" in getattr(df, "columns", ()):
+    if dates and period == "1d" and adjust == "hfq" and dates[-1] == day and "open" in getattr(df, "columns", ()):
         ref_open = _positive_number(df["open"].iloc[-1])
     _bar_dates_cache[key] = (now, result, ref_open)
     while len(_bar_dates_cache) > _BAR_DATES_MAX:
@@ -1590,10 +1597,12 @@ def _hfq_alert_price(symbol, quote, day):
     return None
 
 
-def _evaluate_trendline_monitors(monitors, quotes, now_dt, persist=True, notify=True):
+def _evaluate_trendline_monitors(monitors, quotes, now_dt, persist=True, notify=True, *,
+                                 missing_basis=None, clock=None):
     """趋势线跌破/往上突破: 逐条评估, 每条每日一次, 落库+钉钉 推送。"""
     fired = []
-    missing_basis = 0
+    if missing_basis is None:
+        missing_basis = set()
     bars_cache = {}   # (symbol, period) -> (dates, n) | None
     today = now_dt.strftime("%Y-%m-%d")
     for m in monitors:
@@ -1603,20 +1612,26 @@ def _evaluate_trendline_monitors(monitors, quotes, now_dt, persist=True, notify=
             continue
         price = metrics["price"]
         key = (m["symbol"], m["period"], m.get("adjust") or "forward")
-        if key not in bars_cache:
-            bars_cache[key] = _load_bar_dates(m["symbol"], m["period"], key[2])
-        bars_info = bars_cache[key]
-        if not bars_info:
-            if key[2] == "hfq":
-                missing_basis += 1
-            continue
+        line_id = (m["user_id"], m["drawing_id"])
+        missing_basis.discard(line_id)
+        dates = None
+        if m["line_type"] != "hline":
+            if key not in bars_cache:
+                bars_cache[key] = _load_bar_dates(*key)
+            if not bars_cache[key]:
+                if key[2] == "hfq":
+                    missing_basis.add(line_id)
+                continue
+            dates = bars_cache[key][0]
         up = m.get("dir") == "up"
         basis_price = _hfq_alert_price(m["symbol"], q, today) if key[2] == "hfq" else price
         if basis_price is None:
-            missing_basis += 1
+            missing_basis.add(line_id)
+            continue
+        if clock and not _live_alert_quote(q, clock()):
             continue
         r = evaluate_trendline_break(
-            m["points"], m["line_type"], m["pct"], bars_info[0], basis_price,
+            m["points"], m["line_type"], m["pct"], dates, basis_price,
             "up" if up else "down", period=m["period"])
         if not r:
             continue
@@ -1652,7 +1667,7 @@ def _evaluate_trendline_monitors(monitors, quotes, now_dt, persist=True, notify=
         checks.extend([field("线值", _display_price(r["value"]), BLUE),
                        field("触发阈值", _display_price(r["threshold"]), color)])
         fired.append({"monitor": m, "price": price, "detail": detail, "card_lines": checks})
-    _set_status(n_missing_hfq_basis=missing_basis)
+    _set_status(n_missing_hfq_basis=len(missing_basis))
     if fired and notify:
         now_str = now_dt.strftime("%Y-%m-%d %H:%M")
         titles = {"down": "趋势线跌破预警", "up": "趋势线向上突破预警"}
@@ -1725,9 +1740,135 @@ def _mark_confirmed_additions(confirmed, positions, today):
             conn.close()
 
 
-def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
-    """一轮: 取持仓 → 补种 → 快照 → 判定 → 节流 → 推送。返回 fired 列表。"""
-    started = now_dt or market_hours.now()
+class _IntradaySubscription:
+    """仅由监控线程使用。两池分别发布，按标的识别新报价，定时补足池外行情。"""
+
+    def __init__(self, worker):
+        self.worker = worker
+        self.revision = None
+        self.seen = {}
+        self.fallback = {}
+        self.limits = {}
+        self.missing_basis = set()
+        self.n_positions = 0
+        self.watching = False
+
+    def _pool(self, symbols, now):
+        if not self.worker:
+            return {}, symbols
+        quotes, gaps = {}, []
+        now_ts = now.replace(tzinfo=_CST).timestamp()
+        for symbol in symbols:
+            q, refresh = self.worker.lookup(symbol, now)
+            if refresh or not q or q.get("quote_status") != "live":
+                gaps.append(symbol)
+                continue
+            # 收包时间新不代表交易所时间新。停牌/竞价的快照直接跳过，不反复回源。
+            stamp = _positive_number(q.get("timestamp"))
+            if not _positive_number(q.get("volume")):
+                continue
+            if not stamp or now_ts - stamp > CH_QUOTE_MAX_AGE or stamp < self.seen.get(symbol, (0,))[0]:
+                gaps.append(symbol)
+                continue
+            quotes[symbol] = q
+        return quotes, gaps
+
+    def read(self, feed_obj, symbols, clock, sample):
+        now = clock()
+        if not market_hours.in_session(now, strict=True):
+            return now, {}
+        # 每轮只在初读前记录版本。补查期间发布的新行情留给 wait 唤醒下一轮。
+        if self.worker:
+            self.revision = self.worker.revision
+        pool, gaps = self._pool(symbols, now)
+        if sample:
+            self.fallback = {}
+            if gaps:
+                try:
+                    fetched = feed_obj.quotes(gaps) or {}
+                    self.fallback = {s: fetched[s] for s in gaps if s in fetched}
+                except feed_mod.RateLimited as exc:
+                    _set_status(last_error=str(exc))
+                except Exception as exc:
+                    _set_status(last_error=str(exc))
+                    log.warning("quotes 失败: %s", exc)
+                # 只重查缺口，保留初读已触线的报价。按补查结束时间复核时效和交易时段。
+                now = clock()
+                if self.worker:
+                    recovered, _ = self._pool(gaps, now)
+                    pool.update(recovered)
+
+        self.seen = {s: self.seen[s] for s in symbols if s in self.seen}
+        valid = {}
+        for symbol in symbols:
+            q = pool.get(symbol)
+            fallback = self.fallback.get(symbol)
+            if fallback and _live_alert_quote(fallback, now) and (
+                    not q or float(fallback["timestamp"]) > float(q["timestamp"])):
+                q = fallback
+            if not _live_alert_quote(q, now):
+                continue
+            if float(q["timestamp"]) >= self.seen.get(symbol, (0,))[0]:
+                valid[symbol] = q
+        return now, valid
+
+    def consume(self, valid, sample):
+        # 定时轮次仍需检查时间窗口、刚启用的规则及冷却到期，哪怕交易所时间未变。
+        # 事件轮只消费本标的的新版本，另一池发布和已用过的回退报价不会重复触发。
+        updates = {}
+        for symbol, q in valid.items():
+            stamp = float(q["timestamp"])
+            revision = q.get("_revision") or 0
+            previous = self.seen.get(symbol)
+            if not previous or (stamp, revision) > previous:
+                self.seen[symbol] = (stamp, revision)
+                updates[symbol] = q
+        return valid if sample else updates
+
+    def load_instruments(self, feed_obj, positions, valid, sample):
+        if sample:
+            self.limits.clear()
+            symbols = [p["symbol"] for p in positions]
+            symbols.extend(s for s, q in valid.items() if not feed_mod.first_symbol_name(s, q.get("name")))
+        else:
+            # 首轮无成交或采样间新增持仓时，吊灯的第一笔有效行情也需要官方跌停价。
+            symbols = [p["symbol"] for p in positions if p["symbol"] in valid
+                       and p["symbol"] not in self.limits and chandelier_position(p)]
+        if not symbols:
+            return
+        symbols = list(dict.fromkeys(symbols))
+        try:
+            info = feed_obj.instruments(symbols) or {}
+        except Exception as e:
+            log.warning("instruments 失败: %s", e)
+            info = {}
+        # 资料缺失时沿用推算逻辑，下一定时轮再试，避免每次发布都回源。
+        self.limits.update((s, info.get(s) or {}) for s in symbols)
+
+
+def _seed_classic(feed_obj, classic, valid):
+    # 只有普通持仓的穿越和加速度用到历史序列。
+    missing = [s for s in classic if s in valid and not _buffers.get(s)]
+    if missing:
+        try:
+            seeded = feed_obj.seed_intraday(missing) or {}
+            for s in missing:
+                # 分钟柱可能标为本分钟结束时间；快照必须是序列的最后一点。
+                stamp = float(valid[s]["timestamp"])
+                seed_buffer(s, [p for p in seeded.get(s, ()) if 0 < (_positive_number(p.get("ts")) or 0) < stamp])
+        except Exception as e:
+            log.warning(f"补种失败: {e}")
+
+
+def _poll_once(feed_obj, now_dt=None, persist=True, notify=True, *, subscription=None, sample=True):
+    """定时轮次采样和回退取数，快照发布只评估有更新的标的。返回持仓告警。"""
+    fixed_now = now_dt
+
+    def clock():
+        return fixed_now or market_hours.now()
+
+    started = clock()
+    sub = subscription or _IntradaySubscription(quote_snapshots.current())
     positions = trades.list_monitored_positions()
     price_alerts = trades.list_enabled_price_alerts()
     alert_symbols = {a["symbol"] for a in price_alerts}
@@ -1735,50 +1876,47 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
     line_symbols = {m["symbol"] for m in line_monitors}
     symbols = list(dict.fromkeys(
         [p["symbol"] for p in positions] + sorted(alert_symbols | line_symbols)))
-    _set_status(n_symbols=len(symbols), n_fresh_quotes=None, n_missing_hfq_basis=0,
-                last_poll=started.isoformat(timespec="seconds"),
+    sub.n_positions = len({p["symbol"] for p in positions})
+    sub.watching = bool(symbols)
+    _set_status(n_symbols=len(symbols), last_poll=started.isoformat(timespec="seconds"),
                 last_poll_ts=time.time())
-    prune_buffers(symbols)
+    classic = list(dict.fromkeys(p["symbol"] for p in positions if not chandelier_position(p)))
+    prune_buffers(classic)
     if not symbols:
+        sub.seen.clear()
+        sub.fallback.clear()
+        sub.limits.clear()
+        sub.missing_basis.clear()
+        _set_status(n_fresh_quotes=0, n_missing_hfq_basis=0, last_error=None)
         return []
 
-    # 涨跌停价每日一次
-    limits_map = {}
-    try:
-        limits_map = feed_obj.instruments(symbols) or {}
-    except Exception as e:
-        log.warning(f"instruments 失败: {e}")
-
-    # 补种空序列
-    missing = [s for s in symbols if not _buffers.get(s)]
-    if missing:
-        try:
-            seeded = feed_obj.seed_intraday(missing)
-            for s, samples in (seeded or {}).items():
-                seed_buffer(s, samples)
-        except Exception as e:
-            log.warning(f"补种失败: {e}")
-
-    try:
-        quotes = feed_obj.quotes(symbols) or {}
-    except feed_mod.RateLimited as e:
-        _set_status(last_error=str(e))
-        return []
-    except Exception as e:
-        _set_status(last_error=str(e))
-        log.warning(f"quotes 失败: {e}")
+    now_dt, valid = sub.read(feed_obj, symbols, clock, sample)
+    if valid:
+        if sample:
+            _seed_classic(feed_obj, classic, valid)
+        sub.load_instruments(feed_obj, positions, valid, sample)
+        # 补种、查询证券资料可能跨午休或收盘。不能用请求开始的时间放行迟到报价。
+        now_dt = clock()
+        valid = {s: q for s, q in valid.items() if _live_alert_quote(q, now_dt)}
+    sub.missing_basis.intersection_update(
+        (m["user_id"], m["drawing_id"]) for m in line_monitors
+        if m["symbol"] in valid and m.get("adjust") == "hfq")
+    _set_status(n_fresh_quotes=len(valid), n_missing_hfq_basis=len(sub.missing_basis))
+    if sample and len(valid) == len(symbols):
+        _set_status(last_error=None)
+    quotes = sub.consume(valid, sample)
+    if not quotes:
         return []
 
-    # 慢请求返回时，交易所的时间戳可能晚于本轮开始。用收到行情时的时钟判断新鲜度与预警窗口。
-    now_dt = now_dt or market_hours.now()
-    quotes = {sym: q for sym, q in quotes.items() if _live_alert_quote(q, now_dt)}
-    _set_status(n_fresh_quotes=len(quotes))
+    limits_map = sub.limits
     for sym, q in quotes.items():
-        # 快照不一定带名称，复用本轮取涨跌停价时已有的证券资料。
         instrument = limits_map.get(sym)
         if instrument and not feed_mod.first_symbol_name(sym, q.get("name")):
             quotes[sym] = {**q, "name": instrument.get("name")}
-        append_sample(sym, q["timestamp"], q["last_price"], q["volume"])
+    if sample:
+        for sym in classic:
+            if q := quotes.get(sym):
+                append_sample(sym, q["timestamp"], q["last_price"], q["volume"])
 
     # 任意条件预警 (价格/涨跌幅, AND 组合, 30 分钟冷却)
     if price_alerts:
@@ -1790,15 +1928,19 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
     # 趋势线跌破/往上突破监控 (每条线每日一次)
     if line_monitors:
         try:
-            _evaluate_trendline_monitors(line_monitors, quotes, now_dt, persist=persist, notify=notify)
+            _evaluate_trendline_monitors(line_monitors, quotes, now_dt, persist=persist, notify=notify,
+                                         missing_basis=sub.missing_basis, clock=clock)
         except Exception as e:
             log.warning(f"趋势线监控评估失败: {e}")
 
+    now_dt = clock()
+    if not positions or not market_hours.in_session(now_dt, strict=True):
+        return []
     elapsed = market_hours.session_elapsed_minutes(now_dt)
 
     # 按需 depth
     depth_syms = []
-    for pos in positions:
+    for pos in positions if sample else ():
         if chandelier_position(pos):
             continue
         q = quotes.get(pos["symbol"])
@@ -1821,18 +1963,18 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
         except Exception as e:
             log.warning(f"depth 失败: {e}")
 
+    now_dt = clock()
     fired = []
     confirmed = {}
     today = now_dt.strftime("%Y-%m-%d")
     for pos in positions:
         q = quotes.get(pos["symbol"])
-        if not q:
+        live = _live_alert_quote(q, now_dt)
+        if not live:
             continue
         is_chandelier = chandelier_position(pos)
         if is_chandelier:
-            metrics = chandelier_quote_metrics(q, now_dt)
-            if metrics is None:
-                continue
+            metrics = live
             # 只有成功写入当日未核验→已核验转换的轮询才补发。并发写入失败时
             # align_chandelier_quote 返回 None，重启后读取的是已核验快照。
             awaiting = (notify and persist and pos.get("ch_asof") == today
@@ -1844,16 +1986,24 @@ def _poll_once(feed_obj, now_dt=None, persist=True, notify=True):
             if awaiting and pos.get("ch_basis_verified"):
                 confirmed[pos["id"]] = _chandelier_notice_row(pos, today)
         else:
+            # 快照轮只查止盈止损。触线时用临时末点补齐通知中的短期涨幅及量比，
+            # 不把临时末点写进保本穿越和加速度使用的定时采样序列。
+            if not sample and not any(_price_hits(pos, live["price"])):
+                continue
             samples = get_buffer(pos["symbol"])
+            if not sample:
+                stamp = float(q["timestamp"])
+                samples = [p for p in samples if stamp - BUFFER_SECONDS <= p["ts"] < stamp]
+                samples.append({"ts": stamp, "price": live["price"], "volume": float(q["volume"])})
             metrics = compute_metrics(
-                samples,
-                now_ts=(q.get("timestamp") or (samples[-1]["ts"] if samples else None)),
-                session_elapsed_min=elapsed,
-                open_price=q.get("open"),
+                samples, now_ts=q["timestamp"], session_elapsed_min=elapsed, open_price=live["open"],
             )
+            # 同一交易所时间也可能发布报价修订。
+            if metrics:
+                metrics["price"] = live["price"]
         alerts = evaluate_alerts(
             pos, metrics, limits=limits_map.get(pos["symbol"]),
-            depth=_depth_for_quote(depths.get(pos["symbol"]), q), now_dt=now_dt,
+            depth=_depth_for_quote(depths.get(pos["symbol"]), q), now_dt=now_dt, price_only=not sample,
         )
         if is_chandelier and not alerts and not pos.get("ch_pending"):
             preview = evaluate_chandelier_close(pos, metrics["price"], now_dt)
@@ -2146,6 +2296,25 @@ def _wait_for_session(now):
     time.sleep(max(5.0, wait))
 
 
+def _wait_for_updates(feed_obj, sub):
+    """在下一次采样前消费池发布。采集线程只负责唤醒，绝不在发布锁里查库或推送。"""
+    interval = feed_obj.poll_interval(sub.n_positions)
+    if not sub.worker or not sub.watching:
+        time.sleep(interval)
+        return
+    deadline = time.monotonic() + interval
+    while sub.watching:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        sub.worker.wait(sub.revision, remaining)
+        if time.monotonic() >= deadline or sub.worker.revision == sub.revision:
+            return
+        if not market_hours.in_session(market_hours.now(), strict=True):
+            return
+        _poll_once(feed_obj, subscription=sub, sample=False)
+
+
 def _loop(get_af, fallback_quotes):
     global _feed
     _load_env()
@@ -2154,6 +2323,7 @@ def _loop(get_af, fallback_quotes):
     log.info("持仓监控线程已启动")
     next_close_check = None
     close_through = None
+    subscription = None
     while True:
         try:
             now = market_hours.now()
@@ -2173,21 +2343,18 @@ def _loop(get_af, fallback_quotes):
                     check_chandelier_final(now)
                 except Exception as e:
                     log.warning("吊灯收盘核对失败: %s", e)
-            if not market_hours.in_session(now):
+            if not market_hours.in_session(now, strict=True):
+                subscription = None
                 _wait_for_session(now)
                 continue
             _check_hold_expire(now_dt=now)
-            positions = trades.list_monitored_positions()
-            n = len({p["symbol"] for p in positions})
-            interval = _feed.poll_interval(n)
-            in_backoff = _feed.in_backoff()
-            _set_status(in_backoff=in_backoff)
-            if in_backoff:
-                time.sleep(5)
-                continue
-            _poll_once(_feed)
+            if subscription is None:
+                subscription = _IntradaySubscription(quote_snapshots.current())
+            # 按代码的 429 由 RestFeed 自己退避，不能挡住全池更新和定时采样。
+            _poll_once(_feed, subscription=subscription)
+            _set_status(in_backoff=_feed.in_backoff())
             _prune_alerts_daily(now)
-            time.sleep(interval)
+            _wait_for_updates(_feed, subscription)
         except Exception as e:
             _set_status(last_error=str(e))
             log.warning(f"循环异常: {e}")
