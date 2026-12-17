@@ -63,6 +63,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--btn-active); }
 .card .sub { font-size: 11px; color: var(--text-secondary); margin-top: 3px; }
 .card .sub.pos { color: var(--up-text); }
 .card .sub.neg { color: var(--down-text); }
+#trade-fees-summary { margin-top: 9px; font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+#trade-fees-summary span { display: inline-block; margin-right: 12px; }
 
 /* 图表面板 */
 .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
@@ -142,6 +144,9 @@ td.sym a.sym-link:hover, td.sym a.sym-link:hover .code { text-decoration: underl
 .badge { padding: 2px 8px; border-radius: 10px; font-size: 12px; }
 .badge.open { background: rgba(var(--up-rgb), 0.12); color: var(--up-text); }
 .badge.closed { background: rgba(var(--down-rgb), 0.12); color: var(--down-text); }
+.badge.financed { background: var(--bg-panel); color: var(--warn-text); }
+.financing-interest { display: block; margin-top: 3px; color: var(--text-secondary); font-size: 11px; font-weight: 400; }
+.financing-time-warning { display: block; margin-top: 3px; color: var(--warn-text); font-size: 12px; font-weight: 600; }
 .status-badges { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 3px; }
 td.pos { color: var(--up-text); font-weight: 600; }
 td.neg { color: var(--down-text); font-weight: 600; }
@@ -213,6 +218,10 @@ td.neg { color: var(--down-text); font-weight: 600; }
 .modal .panel { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin: 0; min-width: 0; }
 .modal .panel legend { font-size: 13px; font-weight: 600; padding: 0 6px; color: var(--text-secondary); }
 .modal .risk-panel { margin-top: 12px; }
+#trade-editor-body .financing-option { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 0; color: var(--text); font-size: 13px; cursor: pointer; }
+#trade-editor-body .financing-option input { width: auto; margin: 0; accent-color: var(--btn-active); }
+.financing-option span, .financing-note { color: var(--text-secondary); font-size: 12px; }
+#modal-mask.is-trade-view #trade-editor-body .financing-option:has(input:not(:checked)) { display: none; }
 .risk-mini { font-size: 11px; color: var(--text-secondary); line-height: 1.5; }
 .risk-mini .k { margin-right: 4px; }
 .risk-mini.warn { color: var(--warn-text); }
@@ -239,7 +248,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
 .leg-row[open] { background: var(--bg-panel); }
 .leg-head {
   display: grid; align-items: baseline; gap: 4px 10px; padding: 9px 6px;
-  grid-template-columns: 8px 4.2em 2.2em minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, .8fr);
+  grid-template-columns: 8px 4.2em max-content minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, .8fr);
   grid-template-areas: "arrow number side date price quantity";
   cursor: pointer; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
 }
@@ -336,7 +345,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
   .modal .trade-panels { grid-template-columns: 1fr; }
   #legs-list { max-height: 42dvh; }
   .leg-head {
-    grid-template-columns: 8px 4em 2.2em minmax(0, 1fr) minmax(0, 1fr); gap: 3px 6px;
+    grid-template-columns: 8px 4em max-content minmax(0, 1fr) minmax(0, 1fr); gap: 3px 6px;
     grid-template-areas: "arrow number side price quantity" ". date date date date";
   }
   .leg-row .leg-fields { grid-template-columns: 1fr 1fr; }
@@ -416,7 +425,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
 
   <div class="section-title"><span class="bar"></span>概览统计
     <span style="flex:1"></span>
-    <label class="fee-toggle" title="统计盈亏时扣除佣金/印花税/过户费"><input type="checkbox" id="deduct-fees" checked> 扣除佣金</label>
+    <label class="fee-toggle" title="统计盈亏时扣除佣金、印花税、过户费和融资利息"><input type="checkbox" id="deduct-fees" checked> 扣除手续费</label>
     <span class="btn-group">
       <button id="g-all" onclick="setStatRange('all')">全部</button>
       <button id="g-1w" onclick="setStatRange('1w')">近一周</button>
@@ -433,6 +442,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
     </span>
   </div>
   <div class="cards" id="stat-cards"></div>
+  <div id="trade-fees-summary"></div>
   <div id="trade-refresh-error" role="status" hidden>交易记录已保存，页面刷新失败。 <button type="button" onclick="refreshTradePage()">重试刷新</button></div>
 
   <div class="section-title"><span class="bar"></span>盈亏走势
@@ -572,6 +582,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
               <button type="button" class="minute-lookup trade-edit-only">按成交价找分钟</button>
             </div>
           </div>
+          <div class="full" id="t-financing-option"></div>
           <div class="full">
             <label>买入理由 <span style="color:var(--up-text)">*</span></label>
             <select id="t-entry-reason" class="trade-edit-only"></select>
@@ -723,6 +734,11 @@ td.neg { color: var(--down-text); font-weight: 600; }
         <div><label>A股/ETF 每笔最低佣金 (元)</label><input type="number" id="fee-min-comm" min="0" step="0.01"></div>
         <div><label>印花税 (%) 仅卖出</label><input type="number" id="fee-stamp" min="0" step="0.0001"></div>
         <div><label>过户费 (%) 双向</label><input type="number" id="fee-transfer" min="0" step="0.0001"></div>
+        <div>
+          <label for="fee-financing-rate">融资年利率 (%)</label>
+          <input type="number" id="fee-financing-rate" min="0" step="0.0001" required>
+        </div>
+        <div class="financing-note">仅用于新勾选的融资买入。按成交额和自然日计息，年利率除以 360，计买入日、不计卖出日。</div>
       </div>
       <div style="margin-top:14px">
         <label style="font-size:13px;font-weight:600">国债逆回购 佣金率 (十万分之)</label>
@@ -769,7 +785,7 @@ const state = {
   batchSaving: false,
   nextReviewKey: 0,
   quotes: {},             // {symbol: quote|null} 持仓股票现价 (null=超时/失败, 显示 —)
-  deductFees: true,       // 统计是否扣除佣金 (localStorage: trades-deduct-fees)
+  deductFees: true,       // 统计是否扣除手续费 (localStorage: trades-deduct-fees)
   fees: null,             // 当前用户费率配置 (来自 /api/fees)
   pnlChart: null,
   symbolChart: null,
@@ -945,6 +961,7 @@ const DEFAULT_FEES_UI = {
   min_commission: 5.0,
   stamp_duty_rate: 0.0005,
   transfer_fee_rate: 0.00001,
+  financing_rate: 0.0699,
   reverse_repo_rates: { '1': 0.00001, '2': 0.00002, '3': 0.00003, '4': 0.00004, '7': 0.00005, '14': 0.00010, '28': 0.00020, '91': 0.00030, '182': 0.00030 },
 };
 const REPO_TENORS = ['1', '2', '3', '4', '7', '14', '28', '91', '182'];
@@ -962,6 +979,7 @@ function renderFeesForm(fees) {
   document.getElementById('fee-min-comm').value = f.min_commission;
   document.getElementById('fee-stamp').value = pctToInput(f.stamp_duty_rate);
   document.getElementById('fee-transfer').value = pctToInput(f.transfer_fee_rate);
+  document.getElementById('fee-financing-rate').value = pctToInput(f.financing_rate ?? DEFAULT_FEES_UI.financing_rate);
   const repo = f.reverse_repo_rates || {};
   document.getElementById('fee-repo-grid').innerHTML = REPO_TENORS.map(t =>
     `<div><label>${t} 天</label><input type="number" id="fee-repo-${t}" min="0" step="0.01" value="${repoToInput(repo[t] || 0)}"></div>`
@@ -979,7 +997,7 @@ async function loadFees() {
 
 function openFeesModal() {
   renderFeesForm(state.fees || DEFAULT_FEES_UI);
-  document.getElementById('fee-err').textContent = '';
+  document.getElementById('fee-err').textContent = state.fees ? '' : '账户费率未加载，当前显示默认值。请确认各项费率后保存。';
   VisualDialog.open('fee-modal-mask', closeFeesModal);
 }
 
@@ -995,6 +1013,7 @@ function readFeesForm() {
     min_commission: Number(document.getElementById('fee-min-comm').value),
     stamp_duty_rate: inputToPct(document.getElementById('fee-stamp').value),
     transfer_fee_rate: inputToPct(document.getElementById('fee-transfer').value),
+    financing_rate: document.getElementById('fee-financing-rate').valueAsNumber / 100,
     reverse_repo_rates: Object.fromEntries(REPO_TENORS.map(t =>
       [t, inputToRepo(document.getElementById('fee-repo-' + t).value)]
     )),
@@ -1009,7 +1028,7 @@ function saveFees() {
       for (const t in body[k]) {
         if (!(body[k][t] >= 0)) { document.getElementById('fee-err').textContent = '逆回购费率必须 ≥ 0'; return; }
       }
-    } else if (!(body[k] >= 0)) {
+    } else if (!Number.isFinite(body[k]) || body[k] < 0) {
       document.getElementById('fee-err').textContent = '费率必须 ≥ 0'; return;
     }
   }
@@ -1032,10 +1051,7 @@ async function persistFees(body) {
     return;
   }
   closeFeesModal();
-  if (state.deductFees) {
-    try { await loadStats(); }
-    catch (e) { await VisualDialog.error('费率已保存，刷新统计失败', e.message); }
-  }
+  if (state.deductFees) await refreshTradePage();
 }
 
 // ═══════════════ 理由与统计 ═══════════════
@@ -1199,7 +1215,12 @@ function showStats(data) {
 const marketClock = new VisualMarketClock.MarketClock({
   onChange: (state, kind) => {
     if (kind === 'resume') liveQuotes.refresh();
+    if (kind === 'change' || kind === 'resume') refreshTradeMetrics();
   },
+});
+// 跨日后回到前台时，两个时刻可能同为休市，时钟不一定发出 change。
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshTradeMetrics();
 });
 /** 该不该自动刷新现价 (时段口径来自时钟; 标签页隐藏时停机)。 */
 function canAutoRefresh() {
@@ -1230,27 +1251,30 @@ VisualMarketStore.watch(() => VisualMarketStore.store.last, (change) => {
     if (!state.stats) return;
     renderStatCards(state.stats.summary);
     renderTable();
-    refreshChandelierPrices();
+    refreshTradeMetrics();
     renderHoldChart();
     renderHoldModelTable();
   });
 });
-// 开盘后只重读待核验的交易列表，不重新订阅或请求行情。
-async function refreshChandelierPrices() {
+// 跨日重算持仓融资利息，开盘后更新待核验的吊灯价格。只读交易列表，不重新订阅或请求行情。
+async function refreshTradeMetrics() {
   const rows = state.trades;
-  if (!rows?.length || document.hidden || state.editingId || !canAutoRefresh()
-      || Date.now() - (state.lastChPriceCheck || 0) < 60000) return;
+  if (!rows?.length || document.hidden || state.editingId
+      || Date.now() - (state.lastTradeCheck || 0) < 60000) return;
   const today = todayISO();
-  if (!rows.some(t => t.status === 'open' && t.exit_mode === 'chandelier' && t.atr_n > 0
+  const newInterest = state.deductFees && state.tradesAsOf !== today
+    && rows.some(t => t.status === 'open' && hasFinancing(t));
+  const pendingPrices = canAutoRefresh() && rows.some(t => t.status === 'open' && t.exit_mode === 'chandelier' && t.atr_n > 0
       && (t.ch_entry_date || t.entry_date) < today && t.ch_asof
-      && t.ch_basis_verified !== undefined && !t.ch_basis_verified)) return;
+      && t.ch_basis_verified !== undefined && !t.ch_basis_verified);
+  if (!newInterest && !pendingPrices) return;
   const query = listQuery(), seq = state.tradesRequest;
-  state.lastChPriceCheck = Date.now();
+  state.lastTradeCheck = Date.now();
   try {
     const data = await api('/api/trades' + query, { cache: 'no-store' });
     if (state.trades !== rows || state.tradesRequest !== seq || state.editingId || listQuery() !== query) return;
     showTrades(data);
-  } catch { /* 继续显示待核验，待后续行情到来再试。 */ }
+  } catch { /* 保留当前数据，下一次时钟或行情更新时重试。 */ }
 }
 
 async function refreshQuotes(fresh) {
@@ -1273,7 +1297,12 @@ async function fetchQuoteSnapshot(symbols) {
 }
 
 
-// 持仓聚合 (仅未平仓): 市值 = Σ现价×数量, 浮盈亏 = Σ(现价-买入价)×数量
+// 老接口只有均价。新批次直接使用剩余持仓总成本，避免均价舍入误差随股数放大。
+function positionCost(position) {
+  return position.position_cost ?? position.entry_price * position.quantity;
+}
+
+// 持仓聚合只计未平仓部分的市值和未扣费浮盈。
 function openPositionAggregates() {
   const positions = (state.stats && state.stats.open_positions) || [];
   let marketValue = 0, cost = 0, floatPnl = 0, missing = 0;
@@ -1281,9 +1310,11 @@ function openPositionAggregates() {
     const q = state.quotes[p.symbol];
     const price = (q && q.last_price != null) ? q.last_price : null;
     if (price == null) { missing++; continue; }
-    marketValue += price * p.quantity;
-    cost += p.entry_price * p.quantity;
-    floatPnl += (price - p.entry_price) * p.quantity;
+    const value = price * p.quantity;
+    const remainingCost = positionCost(p);
+    marketValue += value;
+    cost += remainingCost;
+    floatPnl += value - remainingCost;
   }
   const floatPct = cost ? (floatPnl / cost * 100) : 0;
   return { marketValue, cost, floatPnl, floatPct, missing, priced: positions.length - missing };
@@ -1293,6 +1324,10 @@ function fmtMoney(v, signed = false) {
   if (v === null || v === undefined) return '—';
   const sign = signed && v > 0 ? '+' : '';
   return sign + Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+}
+
+function fmtFee(v) {
+  return v == null ? '—' : Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 // 股价：最多三位小数，去掉尾部无意义 0（1.760 → 1.76）
@@ -1513,18 +1548,31 @@ function validateRiskPrices(risk) {
   return null;
 }
 
+function hasFinancing(t) {
+  return t.type === 'batch'
+    ? t.legs?.some(leg => leg.side === 'buy' && leg.financing_rate != null)
+    : t.type !== 'reverse_repo' && t.financing_rate != null;
+}
+
+// 展示采用服务端按分舍入的金额，盈亏仍按原始精度计算。
+function financingInterestForDisplay(fb) {
+  return fb?.financing_interest_display ?? fb?.financing_interest;
+}
+
 function buildPnlTip(t, gross, fees, netPnl, pct) {
   const fb = t.fee_breakdown;
   let feeRows = '';
-  if (fb) {
+  if (fb && state.deductFees) {
     const items = [
-      ['buy_comm', '买入佣金'],
-      ['sell_comm', '卖出佣金'],
-      ['stamp', '印花税'],
-      ['transfer', '过户费'],
-    ].filter(([k]) => (fb[k] || 0) > 0)
-      .map(([k, label]) => `<div class="tip-row"><span class="tip-k">${label}</span><span class="tip-v">−${fmtMoney(fb[k])}</span></div>`);
-    feeRows = items.join('') + `<div class="tip-row"><span class="tip-k">费用合计</span><span class="tip-v">−${fmtMoney(fees)}</span></div>`;
+      [fb.buy_comm, '买入佣金'],
+      [fb.sell_comm, '卖出佣金'],
+      [fb.stamp, '印花税'],
+      [fb.transfer, '过户费'],
+      [financingInterestForDisplay(fb), '融资利息', hasFinancing(t)],
+      [fb.total_display ?? fb.total ?? fees, '费用合计', true],
+    ].filter(([amount, , showZero]) => amount > 0 || showZero)
+      .map(([amount, label]) => `<div class="tip-row"><span class="tip-k">${label}</span><span class="tip-v">${amount > 0 ? '−' : ''}${fmtFee(amount)}</span></div>`);
+    feeRows = items.join('');
   } else {
     feeRows = `<div class="tip-row"><span class="tip-k">费用</span><span class="tip-v">未扣除</span></div>`;
   }
@@ -1589,7 +1637,7 @@ function renderStatCards(s) {
   const cards = [
     { label: '总盈亏', value: fmtMoney(s.total_pnl, true), cls: pnlClass(s.total_pnl), sub: (s.total_return_pct === null ? '—' : (s.total_return_pct > 0 ? '+' : '') + s.total_return_pct + '%'), subCls: pnlClass(s.total_pnl) },
     { label: '持仓金额', value: showAmount ? fmtAmount(agg.marketValue) : '—', cls: '', sub: `已计价成本 ${showAmount ? fmtAmount(agg.cost) : '—'}${pending}` },
-    { label: '持仓浮盈亏', value: showAmount ? fmtMoney(agg.floatPnl, true) : '—', cls: pnlClass(agg.floatPnl), sub: (showAmount ? floatPctStr : '—') + pending, subCls: pnlClass(agg.floatPnl) },
+    { label: '持仓浮盈亏（未扣费）', value: showAmount ? fmtMoney(agg.floatPnl, true) : '—', cls: pnlClass(agg.floatPnl), sub: (showAmount ? floatPctStr : '—') + pending, subCls: pnlClass(agg.floatPnl) },
     { label: '胜率', value: s.win_rate === null ? '—' : s.win_rate + '%', cls: s.win_rate === null ? '' : pnlClass(s.win_rate - 50), sub: `${s.win_count}胜 / ${s.loss_count}负 / ${s.break_even_count}平` },
     { label: '盈亏比', value: s.profit_factor === null ? '∞' : s.profit_factor, cls: '', sub: s.avg_win === null ? '' : `均盈 ${fmtMoney(s.avg_win)} / 均亏 ${fmtMoney(s.avg_loss)}` },
     { label: '最大单笔盈利', value: s.max_win ? fmtMoney(s.max_win.pnl, true) : '—', cls: 'pos', sub: s.max_win ? `${s.max_win.name} +${s.max_win.return_pct}%` : '', subCls: 'pos' },
@@ -1615,6 +1663,9 @@ function renderStatCards(s) {
       <div class="sub ${c.subCls || ''}">${c.sub}</div>
     </div>`;
   }).join('');
+  document.getElementById('trade-fees-summary').innerHTML = s.deduct_fees
+    ? `<span>已平仓手续费合计 ${fmtFee(s.total_fees)} 元</span><span>其中融资利息 ${fmtFee(s.total_financing_interest)} 元</span>`
+    : '未扣除手续费（含融资利息）';
 }
 
 function chartTheme() {
@@ -1792,7 +1843,7 @@ function buildOpenPositionRows() {
     if (!(p.quantity > 0)) continue;
     const q = state.quotes[p.symbol];
     const price = (q && q.last_price != null) ? q.last_price : null;
-    const cost = p.entry_price * p.quantity;
+    const cost = positionCost(p);
     const mv = price != null ? price * p.quantity : cost;
     if (mv <= 0) continue;
     rows.push({
@@ -1803,7 +1854,7 @@ function buildOpenPositionRows() {
       qty: p.quantity,
       mv,
       cost,
-      floatPnl: price != null ? (price - p.entry_price) * p.quantity : null,
+      floatPnl: price != null ? mv - cost : null,
     });
   }
   return rows;
@@ -2170,6 +2221,7 @@ async function loadTrades() {
 function showTrades(data) {
   state.trades = data.trades;
   state.total = data.total;
+  state.tradesAsOf = todayISO();
   renderTable();
 }
 
@@ -2195,6 +2247,24 @@ async function refreshTradePage(afterWrite = false) {
   }
 }
 
+function batchPnlAtPrice(t, price) {
+  const realized = t.pnl ?? 0;
+  const gross = t.gross_pnl ?? (realized + (t.fees || 0));
+  if (t.status !== 'open' || price == null) return {gross, netPnl: realized};
+  const value = price * t.quantity;
+  const floating = value - positionCost(t);
+  if (!t.valuation) return {gross: gross + floating, netPnl: realized + floating};
+
+  // 与盯市相同，先将本轮净盈亏按四位金额取到分，再加已结清各轮的盈亏。
+  const {settled_pnl, net_outlay} = t.valuation;
+  const units = Math.round((value - net_outlay) * 10000);
+  const cents = Math.sign(units) * Math.round(Math.abs(units) / 100);
+  return {
+    gross: Math.round((gross + floating) * 10000) / 10000,
+    netPnl: (Math.round(settled_pnl * 100) + cents) / 100,
+  };
+}
+
 function renderTable() {
   const tbody = document.getElementById('trade-tbody');
   const tips = {};
@@ -2211,12 +2281,7 @@ function renderTable() {
       let gross = null, netPnl = null, pct = null;
       let pnlHtml, pnlCls;
       if (isBatch) {
-        // 批次: pnl 为已实现盈亏(扣费后); 持仓中再叠加未实现浮盈亏
-        const realized = t.pnl || 0;
-        const floating = (t.status === 'open' && curPrice != null)
-          ? (curPrice - t.entry_price) * t.quantity : 0;
-        gross = realized + fees + floating;
-        netPnl = realized + floating;
+        ({gross, netPnl} = batchPnlAtPrice(t, curPrice));
         if (t.status === 'closed') {
           pct = t.return_pct;
         } else if (curPrice != null) {
@@ -2259,12 +2324,21 @@ function renderTable() {
           curCls = pnlClass(curPrice - t.entry_price);
         }
       }
-      if (gross != null) tips[t.id] = buildPnlTip(t, gross, fees, netPnl, pct);
+      const financed = hasFinancing(t);
+      if (financed) {
+        const amount = state.deductFees ? fmtFee(financingInterestForDisplay(t.fee_breakdown)) + ' 元' : '未扣除';
+        pnlHtml += `<span class="financing-interest">融资利息 ${amount}</span>`;
+        if (t.financing_time_warning) {
+          pnlHtml += '<span class="financing-time-warning">⚠ 成交时间待补</span>';
+        }
+      }
+      if (gross != null || financed) tips[t.id] = buildPnlTip(t, gross, fees, netPnl, pct);
       const badge = '<span class="status-badges">'
         + (t.status === 'closed'
           ? '<span class="badge closed">已平仓</span>'
           : '<span class="badge open">持仓中</span>')
         + (isBatch ? '<span class="badge batch">批次</span>' : '')
+        + (financed ? '<span class="badge financed">融资</span>' : '')
         + '</span>';
       let entryReasonHtml;
       let exitReasonHtml;
@@ -2421,6 +2495,23 @@ async function unlockTradeEditing() {
   document.getElementById('modal-title').focus({ preventScroll: true });
 }
 
+// 复选框的值保留该笔原年利率，防止修改其他字段时被账户的新默认值覆盖。
+function financingOption(trade, idx) {
+  const original = trade?.financing_rate ?? trade?._originalFinancingRate;
+  const rate = original ?? (state.fees ? state.fees.financing_rate ?? DEFAULT_FEES_UI.financing_rate : null);
+  const attrs = idx == null ? 'id="t-financed"'
+    : `data-leg-field="financing_rate" oninput="setLegField(${idx},'financing_rate',readFinancingRate(this))"`;
+  const hint = rate == null ? '费率未加载，请刷新页面' : `年利率 ${pctToInput(rate)}%`;
+  return `<label class="full financing-option" title="按买入成交额和实际占用自然日计息，卖出时优先偿还最早的融资买入">
+    <input type="checkbox" ${attrs} value="${Number(rate)}" ${trade?.financing_rate != null ? 'checked' : ''} ${rate == null ? 'disabled' : ''}>
+    融资买入 <span>${hint}</span>
+  </label>`;
+}
+
+function readFinancingRate(input) {
+  return input.checked ? Number(input.value) : null;
+}
+
 function openModal(id) {
   if (state.batchSaving) return;
   tradeTimePicker.reset();
@@ -2429,10 +2520,10 @@ function openModal(id) {
   state.batchReviewedBody = null;
   state.nextReviewKey = 0;
   state.selectedSymbol = null;
-  document.getElementById('modal-err').textContent = '';
   setTradeDateMaxs();
 
   const t = id ? state.trades.find(x => x.id === id) : null;
+  document.getElementById('modal-err').textContent = t?.financing_time_warning || '';
   const readOnly = !!t && isFinishedTrade(t);
   setTradeViewMode(readOnly);
   if (readOnly) {
@@ -2448,6 +2539,7 @@ function openModal(id) {
   document.getElementById('t-entry-price').value = t ? t.entry_price : '';
   document.getElementById('t-entry-date').value = t ? t.entry_date : '';
   document.getElementById('t-entry-time').value = t?.entry_time || '';
+  document.getElementById('t-financing-option').innerHTML = financingOption(t);
   document.getElementById('t-exit-price').value = t && t.exit_price !== null ? t.exit_price : '';
   document.getElementById('t-exit-date').value = t ? (t.exit_date || '') : '';
   document.getElementById('t-exit-time').value = t?.exit_time || '';
@@ -2473,6 +2565,7 @@ function openModal(id) {
   state.legs = isBatch && Array.isArray(t.legs)
     ? t.legs.map(l => ({
         id: l.id, side: l.side, price: l.price, quantity: l.quantity, date: l.date,
+        financing_rate: l.financing_rate, _originalFinancingRate: l.financing_rate,
         time: l.time || '', reason: l.reason || '', note: l.note || '',
       })).reverse()  // API 笔数序第1…第N → 编辑器从上到下第N…第1
     : [];
@@ -2637,7 +2730,8 @@ function seedLegsFromSimple() {
   if (state.legs.length) return;
   const entryPrice = document.getElementById('t-entry-price').value;
   const entryDate = document.getElementById('t-entry-date').value;
-  if (!entryPrice && !entryDate) return;   // 新增记录, 无旧内容可带
+  const financingRate = readFinancingRate(document.getElementById('t-financed'));
+  if (!entryPrice && !entryDate && financingRate == null) return;   // 新增记录, 无旧内容可带
   const qty = document.getElementById('t-quantity').value;
   const timeValue = id => {
     const raw = document.getElementById(id).value;
@@ -2645,6 +2739,7 @@ function seedLegsFromSimple() {
   };
   const legs = [{
     side: 'buy',
+    financing_rate: financingRate, _originalFinancingRate: financingRate,
     price: entryPrice,
     quantity: qty,
     date: entryDate,
@@ -2673,16 +2768,16 @@ function seedLegsFromSimple() {
 
 // ═══════════════ 批次腿编辑器 ═══════════════
 function newLeg(side) {
-  return { side, price: '', quantity: '', date: '', time: '', reason: '', note: '', expanded: true };
+  return { side, price: '', quantity: '', financing_rate: null, date: '', time: '', reason: '', note: '', expanded: true };
 }
 
 function setLegField(idx, field, value) {
   const leg = state.legs[idx];
   leg[field] = value;
-  if (['price', 'quantity', 'date', 'time'].includes(field)) {
+  if (['price', 'quantity', 'date', 'time', 'financing_rate'].includes(field)) {
     const summary = document.querySelector(`#legs-list [data-leg-index="${idx}"] > summary`);
     summary.innerHTML = legSummaryHtml(leg, idx);
-    refreshChandelierPreview();
+    if (field !== 'financing_rate') refreshChandelierPreview();
   }
   if (field === 'quantity') updateLegsSummary();
 }
@@ -2735,14 +2830,16 @@ function setLegSide(idx, side) {
     leg.reason = '';
   }
   leg.side = side;
+  if (side === 'sell') leg.financing_rate = null;
   renderLegs();
 }
 
 function legSummaryHtml(leg, idx) {
   const isBuy = leg.side === 'buy';
+  const label = isBuy ? (leg.financing_rate != null ? '融资买入' : '买入') : '卖出';
   const when = [leg.date, leg.time].filter(Boolean).join(' ') || '日期待填';
   return `<span class="leg-no">第 ${state.legs.length - idx} 笔</span>
-    <span class="leg-side ${isBuy ? 'buy' : 'sell'}">${isBuy ? '买入' : '卖出'}</span>
+    <span class="leg-side ${isBuy ? 'buy' : 'sell'}">${label}</span>
     <time>${escHtml(when)}</time>
     <span class="leg-price">价 ${escHtml(leg.price || '—')}</span>
     <span class="leg-qty">${escHtml(leg.quantity || '—')} 股</span>`;
@@ -2770,6 +2867,7 @@ function legRowHtml(leg, idx) {
         <label>数量 <span style="color:var(--up-text)">*</span></label>
         <input type="number" min="1" step="1" data-leg-field="quantity" value="${leg.quantity}" placeholder="如 100" oninput="setLegField(${idx},'quantity',this.value)">
       </div>
+      ${side === 'buy' ? financingOption(leg, idx) : ''}
       <div class="col-3">
         <label>日期 <span style="color:var(--up-text)">*</span></label>
         <input type="date" data-leg-field="date" value="${leg.date}" max="${todayISO()}" oninput="setLegField(${idx},'date',this.value)">
@@ -2821,6 +2919,7 @@ function collectLegs() {
     const get = f => row.querySelector(`[data-leg-field="${f}"]`).value;
     legs.push({
       side: state.legs[idx].side,
+      financing_rate: state.legs[idx].side === 'buy' ? state.legs[idx].financing_rate ?? null : null,
       price: parseFloat(get('price')),
       quantity: parseInt(get('quantity'), 10),
       date: get('date'),
@@ -3037,6 +3136,14 @@ async function saveTrade() {
       const fut = rejectFutureLocal(body.legs[i].date, `第${legNo}笔日期`);
       if (fut) { err(fut); return; }
     }
+    const issue = BatchTradeReview.financingTimeIssue(body.legs);
+    if (issue) {
+      err(issue.message);
+      const input = document.getElementById('t-leg-time-' + issue.index);
+      input.closest('.leg-row').open = true;
+      input.focus();
+      return;
+    }
   } else {
     const status = document.getElementById('t-status').value;
     const quantity = document.getElementById('t-quantity').value;
@@ -3051,6 +3158,7 @@ async function saveTrade() {
       status,
       quantity: parseInt(quantity, 10),
       entry_price: parseFloat(entryPrice),
+      financing_rate: readFinancingRate(document.getElementById('t-financed')),
       entry_date: entryDate,
       entry_time: document.getElementById('t-entry-time').value || null,
       entry_reason: entryReason,
@@ -3093,7 +3201,7 @@ VisualTheme.init({ buttonId: 'btn-theme' });
   };
 })();
 
-// 初始化佣金扣除开关 (默认勾选, localStorage 持久化)
+// 初始化手续费扣除开关 (默认勾选, localStorage 持久化)
 try {
   if (localStorage.getItem('trades-deduct-fees') === '0') state.deductFees = false;
 } catch (e) {}

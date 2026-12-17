@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from flask import Flask, jsonify, request, send_file
 from werkzeug.serving import make_server
@@ -14,6 +15,8 @@ from werkzeug.serving import make_server
 TEST_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TEST_DIR))
 from test_chart_browser import QuietHandler, chrome_binary, wait_for_browser
+import trades
+from trades import DEFAULT_FEES
 
 BROWSER_TIMEOUT_SECONDS = 45
 
@@ -77,6 +80,76 @@ class BatchTradeBrowserTest(unittest.TestCase):
             "search": {"results": [{"name": batch["name"], "symbol": batch["symbol"]}]},
         }, scenario="chandelier")
 
+    def test_financing(self):
+        simple = {
+            "id": 74, "type": "simple", "symbol": "600000.SH", "name": "离线样本", "status": "open",
+            "entry_price": 10, "quantity": 3600, "entry_date": "2024-03-01", "entry_reason": "加仓",
+            "financing_rate": 0.0699, "fees": 26.33, "fee_breakdown": {"financing_interest": 20.97},
+        }
+        first = {"side": "buy", "price": 10, "quantity": 3600, "date": simple["entry_date"]}
+        legs = [
+            {**first, "id": 101, "financing_rate": 0.0699},
+            {**first, "id": 102, "date": "2024-03-04"},
+            {**first, "id": 103, "side": "sell", "date": "2024-03-04"},
+        ]
+        batch = {**simple, "id": 73, "type": "batch", "financing_rate": None,
+                 "fees": 55.05, "pnl": -55.05, "legs": legs}
+        records = [
+            batch,
+            simple,
+            {**simple, "id": 75, "status": "closed", "exit_date": "2024-03-04", "exit_price": 10,
+             "exit_reason": "减仓", "fees": 49.69, "pnl": -49.69, "return_pct": -0.14},
+            {**batch, "id": 76, "financing_time_warning": "历史融资记录需要补齐 2024-03-04 的成交时间。",
+             "legs": [legs[0], {**legs[1], "financing_rate": 0.07, "time": "10:04"}, legs[2]]},
+            {**batch, "id": 77, "status": "closed", "quantity": 0, "exit_date": "2024-03-05", "exit_price": 10,
+             "legs": [{**legs[0], "quantity": 1100}, {**legs[1], "side": "sell", "quantity": 200},
+                      {**legs[2], "date": "2024-03-05", "quantity": 900}],
+             "gross_pnl": 0, "pnl": -28.88, "fees": 28.875, "return_pct": -0.26,
+             "fee_breakdown": {"financing_interest": 8.155, "financing_interest_display": 8.16,
+                               "total": 28.875, "total_display": 28.88}},
+            {**batch, "id": 78, "quantity": 5400, "legs": [
+                {**first, "id": 105, "quantity": 1800},
+                {**legs[0], "id": 106, "quantity": 1800},
+                {**legs[0], "id": 107, "quantity": 1800, "time": "13:20"},
+            ]},
+        ]
+        self.run_page("batch_trade_browser.js", {
+            "auth/me": {"username": "offline"}, "models": [],
+            "fees": {"fees": {**DEFAULT_FEES, "financing_rate": 0.07}},
+            "trade-reasons": {"entry": ["加仓"], "exit": ["减仓"]},
+            "trades/stats": {"summary": {"total_fees": 78.57, "total_financing_interest": 29.13},
+                             "series": {}, "open_positions": [r for r in records if r["status"] == "open"]},
+            "trades": {"trades": records, "total": len(records)},
+        }, scenario="financing")
+
+    def test_mixed_batch_valuation(self):
+        day = "2025-12-05"
+        mixed = [
+            dict(side="buy", date="2025-12-04", price=10, quantity=1000),
+            dict(side="buy", date=day, price=10.50, quantity=1000, financing_rate=0.0699),
+            dict(side="buy", date=day, price=10.11, quantity=1000),
+            dict(side="sell", date=day, price=10.30, quantity=500),
+        ]
+        reopened = [
+            dict(side="buy", date=day, price=2.50, quantity=400, financing_rate=0.0699),
+            dict(side="sell", date=day, price=2.50, quantity=400),
+            dict(side="buy", date=day, price=2.50, quantity=200),
+        ]
+        with mock.patch.object(trades, "_today_iso", return_value="2025-12-08"):
+            records = []
+            for tid, symbol, legs in ((1, "000001.SZ", mixed), (2, "513100.SH", reopened)):
+                qty, avg, _ = trades.batch_position(legs)
+                row = dict(id=tid, symbol=symbol, name=symbol, type="batch", status="open", legs=legs,
+                           entry_date=legs[0]["date"], entry_price=avg, quantity=qty)
+                records.append(trades._row_to_dict(row, DEFAULT_FEES))
+        self.run_page("batch_trade_browser.js", {
+            "auth/me": {"username": "offline"}, "models": [], "fees": {"fees": DEFAULT_FEES},
+            "trade-reasons": {"entry": [], "exit": []},
+            "trades/stats": {"summary": {}, "series": {}, "open_positions": records},
+            "trades": {"trades": records, "total": len(records)},
+            "quotes": {"000001.SZ": {"last_price": 10.30}, "513100.SH": {"last_price": 2.50}},
+        }, scenario="valuation")
+
     def test_long_batch_review_and_save(self):
         legs = [{
             "id": i + 1000, "side": "buy" if i % 2 else "sell", "price": 10 + i / 100,
@@ -111,6 +184,7 @@ class BatchTradeBrowserTest(unittest.TestCase):
                     "model_id": None, "pnl": None, "return_pct": None}]
         data = {
             "auth/me": {"username": "offline"},
+            "fees": {"fees": DEFAULT_FEES},
             "models": [
                 {"id": 1, "name": "趋势模型", "active": True, "hold_days": 10},
                 {"id": 2, "name": "历史模型", "active": False, "hold_days": 5},
@@ -165,6 +239,10 @@ class BatchTradeBrowserTest(unittest.TestCase):
         def api(path):
             if scenario == "pages" and path == "auth/me" and request.referrer == request.host_url + "login.html":
                 return jsonify(error="未登录"), 401
+            if scenario == "financing" and path == "trades/stats":
+                deduct = request.args.get("deduct_fees") == "1"
+                summary = data[path]["summary"] if deduct else {}
+                return jsonify({**data[path], "summary": {**summary, "deduct_fees": deduct}})
             return jsonify(data.get(path, {}))
 
         @app.post("/result")

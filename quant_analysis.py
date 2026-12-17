@@ -3,10 +3,10 @@
 两条净值口径:
 
 - realized  平仓日结算。单笔在卖出日记已实现盈亏; 批次按每条卖出腿、
-  用与 ``trades._batch_metrics`` 相同的移动加权均价结算。不拉行情。
+  用与 ``trades._batch_metrics`` 相同的移动加权均价结算，扣除对应的还款利息。不拉行情。
 - mtm       逐日盯市。持仓用未复权收盘价估值; 区间开始前已有的底仓
   以起始日前一交易日收盘价 (缺失则用当时成本) 作为期初基准, 不把
-  区间前的浮盈亏算进本期。
+  区间前的浮盈亏算进本期。融资利息也只扣除期初基准之后的增量。
 
 批次交易无论当前是持仓还是已平仓, 都从第一笔腿按时间回放。起始日
 之前的腿只推进底仓, 不计入本期收益。胜率、盈亏比等「一笔策略」指标
@@ -227,8 +227,9 @@ def _analyze(
     days = _axis(start_d, end_d, preps)
     warnings = []
 
+    mtm_interest = None
     if mode == "mtm":
-        equity, pos_pct, hold_count = _mtm_curve(
+        equity, pos_pct, hold_count, mtm_interest = _mtm_curve(
             preps, days, capital, fetcher, warnings, batch_closes=batch_closes,
         )
     else:
@@ -242,11 +243,11 @@ def _analyze(
     trough_i = risk.pop("_trough_i")
     fade_i0 = risk.pop("_fade_i0")
     fade_i1 = risk.pop("_fade_i1")
-    rounds = [_round_trip(p, models, fee_config, deduct_fees) for p in preps if _closed_in(p, start_s, end_s)]
+    rounds = [_round_trip(p, models) for p in preps if _closed_in(p, start_s, end_s)]
     rounds.sort(key=lambda t: (t["exit_date"], t["id"]))
     quality = _quality(rounds, preps, days, pos_pct, hold_count, capital, start_s, end_s)
     summary = {**risk, **quality}
-    summary["total_fees"] = _window_fees(preps, start_s, end_s)
+    summary.update(_window_fees(preps, start_s, end_s, mtm_interest))
     summary["open_partial_pnl"] = round(sum(p.window_pnl for p in preps if p.raw["status"] == "open"), 2)
 
     notes = []
@@ -254,7 +255,7 @@ def _analyze(
         notes.append("所选区间没有交易日。")
     if mode == "realized" and summary["open_count"]:
         notes.append("平仓结算不含未平仓浮盈亏，可切换逐日盯市。")
-    if abs(summary["open_partial_pnl"]) >= 0.01:
+    if mode == "realized" and abs(summary["open_partial_pnl"]) >= 0.01:
         notes.append(
             "未平仓批次在区间内已实现减仓盈亏 "
             f"{summary['open_partial_pnl']:.2f} 元，已计入净值，未计入胜率。"
@@ -300,7 +301,7 @@ def _analyze(
         payload["holding_scatter"] = _scatter(rounds, capital)
         payload["rolling"] = _rolling(rounds)
         payload["by_symbol"] = _by_symbol(rounds)
-        payload["trades"] = _trade_rows(preps, models, fee_config, deduct_fees, start_s, end_s)
+        payload["trades"] = _trade_rows(preps, models, start_s, end_s)
     return payload
 
 
@@ -336,12 +337,14 @@ def _compare(rows, models, start_d, end_d, capital, mode, deduct_fees, fee_confi
 # ── 交易加载与逐腿回放 ──
 
 class _Prep:
-    def __init__(self, raw, fills, day_pnl, snaps, window_pnl):
+    def __init__(self, raw, fills, day_pnl, snaps, window_pnl, metrics, financing):
         self.raw = raw
         self.fills = fills
         self.day_pnl = day_pnl
         self.snaps = snaps
         self.window_pnl = window_pnl
+        self.metrics = metrics
+        self.financing = financing
 
 
 def _load_trades(user_id, model_key):
@@ -390,107 +393,74 @@ def _trade_as_of(row, end_s):
 
 
 def _prepare(row, fee_config, deduct_fees, start_s, end_s):
-    fills = _fills(row, fee_config, deduct_fees)
-    day_pnl, snaps = _replay(fills)
-    # 未平仓批次的官方 pnl 扣了全部买入费用 (含尚未卖出部分和之后才买的腿),
-    # 对齐过去会把未来的费用记到更早的卖出日, 所以只对已平仓交易对齐。
-    official = _official_pnl(row, fee_config, deduct_fees) if row.get("status") == "closed" else None
-    day_pnl = _align_cents(day_pnl, official)
-    window = round(sum(v for d, v in day_pnl.items() if start_s <= d <= end_s), 2)
-    return _Prep(row, fills, day_pnl, snaps, window)
-
-
-def _fills(row, fee_config, deduct_fees):
     fees = fee_config if deduct_fees else None
-    symbol = row["symbol"]
-    if row.get("type") == "batch":
-        out = []
-        for leg in trades._ordered_batch_legs(row.get("legs") or []):
-            price = float(leg["price"])
-            qty = float(leg["quantity"])
-            fee = trades._calc_side_fees(symbol, leg["side"], price, qty, fees)["total"] if fees else 0.0
-            out.append({
-                "date": leg["date"], "side": leg["side"], "price": price, "qty": qty, "fee": fee,
-            })
-        return out
-
-    qty = float(row["quantity"])
-    entry = float(row["entry_price"])
-    buy_fee = trades._calc_side_fees(symbol, "buy", entry, qty, fees)["total"] if fees else 0.0
-    out = [{"date": row["entry_date"], "side": "buy", "price": entry, "qty": qty, "fee": buy_fee}]
-    if row.get("status") == "closed" and row.get("exit_price") is not None and row.get("exit_date"):
-        exit_px = float(row["exit_price"])
-        sell_fee = trades._calc_side_fees(symbol, "sell", exit_px, qty, fees)["total"] if fees else 0.0
-        out.append({"date": row["exit_date"], "side": "sell", "price": exit_px, "qty": qty, "fee": sell_fee})
-    return out
+    # 详情、平仓统计及尾差对齐共用同一份报告截止日的整笔指标。
+    metrics = trades._trade_metrics(row, fee_config=fees, deduct_fees=deduct_fees, as_of=end_s)
+    legs = trades.trade_legs_for_calculation(row)
+    financing = None
+    if fees and any(leg.get("financing_rate") is not None for leg in legs):
+        financing = trades.FinancingSchedule(legs)
+    closed = metrics.get("closed_cycle_pnl", {})
+    if row.get("type") != "batch" and row.get("status") == "closed":
+        closed = {len(legs) - 1: metrics["pnl"]}
+    fills = []
+    cycle_financed = False
+    for index, leg in enumerate(legs):
+        # 同日还款和 0% 利率也属于融资。只从实际融资买入开始生效，清仓后重置。
+        if financing and leg.get("financing_rate") is not None:
+            cycle_financed = True
+        fee = trades._calc_side_fees(
+            row["symbol"], leg["side"], leg["price"], leg["quantity"], fees,
+        )["total"] if fees else 0.0
+        # 还款利息单列，逐日盯市已按天扣息，卖出时不再扣一次。
+        interest = financing.settled[index] if financing else 0.0
+        fill = dict(leg, fee=fee, financing_interest=interest, cycle_financed=cycle_financed)
+        if index in closed:
+            fill["closed_pnl"] = closed[index]
+            cycle_financed = False
+            if financing and row.get("type") != "batch":
+                # 单笔往返费用合计只取一次四位小数。买入侧不变，卖出侧吸收分开取整的尾差。
+                fill["fee"] = round(metrics["fees"] - fills[0]["fee"] - interest, 4)
+        fills.append(fill)
+    day_pnl, snaps = _replay(fills)
+    window = round(sum(v for d, v in day_pnl.items() if start_s <= d <= end_s), 2)
+    return _Prep(row, fills, day_pnl, snaps, window, metrics, financing)
 
 
 def _replay(fills):
-    """按日回放。卖出盈亏 = 价差 - 卖出费用 - 按剩余股数分摊的买入费用。
-
-    清仓那一笔吃掉尚未分摊的买入费用尾差, 这样各卖出日之和等于整笔净盈亏。
-    """
+    """减仓只分摊已卖部分的买入费用和结息，清仓在本周期内补齐尾差。"""
     held = 0.0
     cost_total = 0.0
     buy_fee = 0.0
+    booked = 0.0
     day_pnl = {}
     snaps = []
     by_day = defaultdict(list)
     for fill in fills:
         by_day[fill["date"]].append(fill)
-    for day in by_day:
-        pnl = 0.0
+    for day, entries in by_day.items():
+        settled = pnl = interest = 0.0
+        partial_financed = False
         sold = False
-        for fill in by_day[day]:
+        for fill in entries:
+            held, cost_total, buy_fee, amount = _apply_fill(fill, held, cost_total, buy_fee)
             if fill["side"] == "buy":
-                cost_total += fill["price"] * fill["qty"]
-                held += fill["qty"]
-                buy_fee += fill["fee"]
                 continue
-            qty = fill["qty"]
-            if qty > held:
-                qty = held
-            if qty <= 1e-9 or held <= 1e-9:
-                continue
-            avg = cost_total / held
-            gross = (fill["price"] - avg) * qty
-            portion = qty / fill["qty"] if fill["qty"] else 1.0
-            if held - qty <= 1e-6:
-                alloc = buy_fee
-                held = 0.0
-                cost_total = 0.0
-                buy_fee = 0.0
-            else:
-                alloc = buy_fee * (qty / held)
-                buy_fee -= alloc
-                held -= qty
-                cost_total = held * avg
-            pnl += gross - fill["fee"] * portion - alloc
             sold = True
+            if "closed_pnl" in fill:
+                # 当天已卖部分也在该轮净盈亏里。结清后重置，允许同日再开仓、减仓。
+                settled += fill["closed_pnl"] - booked
+                booked = pnl = interest = 0.0
+            else:
+                pnl += amount
+                interest += fill["financing_interest"]
+                partial_financed = fill["cycle_financed"]
         if sold:
-            day_pnl[day] = pnl
+            partial = trades.pnl_cents(pnl - interest, partial_financed)
+            booked = round(booked + partial, 2)
+            day_pnl[day] = round(settled + partial, 2)
         snaps.append((day, held, cost_total))
     return day_pnl, snaps
-
-
-def _official_pnl(row, fee_config, deduct_fees):
-    metrics = trades._trade_metrics(
-        row, fee_config=fee_config if deduct_fees else None, deduct_fees=deduct_fees,
-    )
-    return metrics.get("pnl")
-
-
-def _align_cents(day_pnl, official):
-    """把逐日盈亏圆到分, 尾差补在最后一笔卖出日, 与整笔官方盈亏对齐。"""
-    if not day_pnl:
-        return {}
-    keys = list(day_pnl)
-    rounded = {key: round(day_pnl[key], 2) for key in keys}
-    if official is None:
-        return rounded
-    gap = round(round(float(official), 2) - round(sum(rounded.values()), 2), 2)
-    rounded[keys[-1]] = round(rounded[keys[-1]] + gap, 2)
-    return rounded
 
 
 def _state_on(snaps, day):
@@ -532,12 +502,15 @@ def _realized_curve(preps, days, capital):
 
 def _mtm_curve(preps, days, capital, fetcher, warnings, *, batch_closes=False):
     if not days:
-        return [], [], []
+        return [], [], [], 0.0
     prev = _previous_trading_day(date.fromisoformat(days[0]))
     spans = defaultdict(set)
+    schedules = []
     for prep in preps:
         if not _held_during(prep, days[0], days[-1]):
             continue
+        if prep.financing:
+            schedules.append(prep.financing)
         first = prep.fills[0]["date"]
         last = days[-1] if prep.raw.get("status") == "open" else prep.fills[-1]["date"]
         wanted = spans[prep.raw["symbol"]]
@@ -558,27 +531,28 @@ def _mtm_curve(preps, days, capital, fetcher, warnings, *, batch_closes=False):
             source = fetcher
         closes[symbol] = _load_closes(symbol, dates, source, warnings, warned)
 
-    paths = [_mtm_path(prep.fills, days, prev, closes.get(prep.raw["symbol"], {})) for prep in preps]
+    paths = [_mtm_path(prep, days, prev, closes.get(prep.raw["symbol"], {})) for prep in preps]
     equity = []
     pos_pct = []
     hold_count = []
-    for i, _day in enumerate(days):
-        realized = 0.0
-        unreal = 0.0
+    # 与期初收盘价共用上一交易日的基准，周末利息随下一交易日计入。
+    opening_interest = sum(s.accrued(prev) for s in schedules) if prev else 0.0
+    interest = round(sum(s.accrued(days[-1]) for s in schedules) - opening_interest, 4)
+    for i in range(len(days)):
+        pnl = 0.0
         market_value = 0.0
         symbols = set()
         for prep, path in zip(preps, paths):
-            part_realized, part_unreal, part_value, held = path[i]
-            realized += part_realized
-            unreal += part_unreal
+            part_pnl, part_value, held = path[i]
+            pnl += part_pnl
             market_value += part_value
             if held > 1e-9:
                 symbols.add(prep.raw["symbol"])
-        eq = round(capital + realized + unreal, 2)
+        eq = round(capital + pnl, 2)
         equity.append(eq)
         pos_pct.append(round(market_value / eq * 100, 2) if eq > 1e-6 else 0.0)
         hold_count.append(len(symbols))
-    return equity, pos_pct, hold_count
+    return equity, pos_pct, hold_count, interest
 
 
 def _held_during(prep, start_s, end_s):
@@ -591,66 +565,84 @@ def _held_during(prep, start_s, end_s):
     return first <= end_s and last >= start_s
 
 
-def _mtm_path(fills, days, prev, closes):
+def _mtm_path(prep, days, prev, closes):
+    """每日返回本笔区间盈亏、市值和持仓量。金额逐笔取分后再与其他持仓及本金相加。"""
     start = days[0]
-    held, cost, buy_fee = _apply_fills([f for f in fills if f["date"] < start], 0.0, 0.0, 0.0)[:3]
-    if held > 1e-9:
+    financing = prep.financing
+    interest_base = financing.accrued(prev) if financing and prev else 0.0
+    financed_from = None
+    held = cost = buy_fee = 0.0
+    by_day = defaultdict(list)
+    for fill in prep.fills:
+        if financed_from is None and fill["cycle_financed"]:
+            financed_from = fill["date"]
+        if fill["date"] < start:
+            held, cost, buy_fee, _ = _apply_fill(fill, held, cost, buy_fee)
+        else:
+            by_day[fill["date"]].append(fill)
+    carried = held > 1e-9
+    if carried:
         baseline = closes.get(prev) if prev else None
         if not baseline or baseline <= 0:
             baseline = cost / held
         cost = baseline * held
         buy_fee = 0.0
-    by_day = defaultdict(list)
-    for fill in fills:
-        if fill["date"] >= start:
-            by_day[fill["date"]].append(fill)
-    realized = 0.0
+    settled = raw_settled = realized = 0.0
     last_close = closes.get(prev) if prev and closes.get(prev) else None
     out = []
     for day in days:
-        held, cost, buy_fee, pnl = _apply_fills(by_day.get(day, []), held, cost, buy_fee)
+        accrued = financing.accrued(day) if financing else 0.0
+        interest = round(accrued - interest_base, 4)
+        pnl = 0.0
+        for fill in by_day.get(day, []):
+            held, cost, buy_fee, amount = _apply_fill(fill, held, cost, buy_fee)
+            pnl += amount
+            if "closed_pnl" in fill:
+                # 融资首次发生前沿用原始价差，之后即使利息为零也按每轮官方金额结算。
+                raw_settled += realized + pnl
+                if carried:
+                    # 跨期底仓只记期初以后价差和利息。
+                    settled += trades.pnl_cents(realized + pnl - interest, fill["cycle_financed"])
+                else:
+                    settled += fill["closed_pnl"]
+                carried = False
+                interest_base = accrued
+                realized = pnl = interest = 0.0
         realized += pnl
         close = closes.get(day)
         if close is None or close <= 0:
             close = last_close if last_close else (cost / held if held > 1e-9 else None)
         else:
             last_close = close
-        if held > 1e-9 and close:
-            unreal = (close - cost / held) * held - buy_fee
-            value = close * held
-        else:
-            unreal = 0.0
-            value = 0.0
-        out.append((realized, unreal, value, held))
+        value = close * held if held > 1e-9 and close else 0.0
+        net = settled
+        if held > 1e-9:
+            current = realized + (value - cost) - buy_fee - interest
+            # 与交易列表一致：融资前按整批估值，首次融资起各轮独立取分。
+            if financed_from and day >= financed_from:
+                net = round(settled + trades.fee_cents(current), 2)
+            else:
+                net = trades.fee_cents(raw_settled + current)
+        out.append((net, value, held))
     return out
 
 
-def _apply_fills(fills, held, cost, buy_fee):
-    pnl = 0.0
-    for fill in fills:
-        if fill["side"] == "buy":
-            cost += fill["price"] * fill["qty"]
-            held += fill["qty"]
-            buy_fee += fill["fee"]
-            continue
-        qty = min(fill["qty"], held)
-        if qty <= 1e-9 or held <= 1e-9:
-            continue
-        avg = cost / held
-        gross = (fill["price"] - avg) * qty
-        portion = qty / fill["qty"] if fill["qty"] else 1.0
-        if held - qty <= 1e-6:
-            alloc = buy_fee
-            held = 0.0
-            cost = 0.0
-            buy_fee = 0.0
-        else:
-            alloc = buy_fee * (qty / held)
-            buy_fee -= alloc
-            held -= qty
-            cost = held * avg
-        pnl += gross - fill["fee"] * portion - alloc
-    return held, cost, buy_fee, pnl
+def _apply_fill(fill, held, cost, buy_fee):
+    """回放一笔普通成交，融资利息由两种净值口径分别计入。"""
+    if fill["side"] == "buy":
+        cost += fill["price"] * fill["quantity"]
+        return held + fill["quantity"], cost, buy_fee + fill["fee"], 0.0
+    qty = min(fill["quantity"], held)
+    if qty <= 1e-9:
+        return held, cost, buy_fee, 0.0
+    avg = cost / held
+    gross = (fill["price"] - avg) * qty
+    portion = qty / fill["quantity"]
+    if held - qty <= 1e-6:
+        return 0.0, 0.0, 0.0, gross - fill["fee"] * portion - buy_fee
+    alloc = buy_fee * (qty / held)
+    held -= qty
+    return held, held * avg, buy_fee - alloc, gross - fill["fee"] * portion - alloc
 
 
 def _load_closes(symbol, dates, fetcher, warnings, warned):
@@ -851,11 +843,9 @@ def _closed_in(prep, start_s, end_s):
     return bool(exit_day) and start_s <= exit_day <= end_s
 
 
-def _round_trip(prep, models, fee_config, deduct_fees):
+def _round_trip(prep, models):
     row = prep.raw
-    metrics = trades._trade_metrics(
-        row, fee_config=fee_config if deduct_fees else None, deduct_fees=deduct_fees,
-    )
+    metrics = prep.metrics
     entry = row.get("entry_date")
     exit_day = row.get("exit_date")
     held_days = None
@@ -930,7 +920,7 @@ def _quality(rounds, preps, days, pos_pct, hold_count, capital, start_s, end_s):
     for prep in preps:
         for fill in prep.fills:
             if fill["side"] == "buy" and start_s <= fill["date"] <= end_s:
-                buy_notional += fill["price"] * fill["qty"]
+                buy_notional += fill["price"] * fill["quantity"]
     return {
         "closed_count": len(rounds),
         "open_count": open_count,
@@ -1022,13 +1012,16 @@ def _t_aggregate(preps, start_s, end_s):
     }
 
 
-def _window_fees(preps, start_s, end_s):
+def _window_fees(preps, start_s, end_s, mtm_interest):
     total = 0.0
+    settled = 0.0
     for prep in preps:
         for fill in prep.fills:
             if start_s <= fill["date"] <= end_s:
                 total += fill["fee"]
-    return round(total, 2)
+                settled += fill["financing_interest"]
+    interest = settled if mtm_interest is None else mtm_interest
+    return trades.fee_summary(total + interest, interest)
 
 
 def _monthly(days, equity, nav, drawdown, rounds, capital):
@@ -1166,15 +1159,13 @@ def _by_symbol(rounds):
     return rows
 
 
-def _trade_rows(preps, models, fee_config, deduct_fees, start_s, end_s):
+def _trade_rows(preps, models, start_s, end_s):
     rows = []
     for prep in preps:
         if not _overlaps(prep, start_s, end_s):
             continue
         raw = prep.raw
-        metrics = trades._trade_metrics(
-            raw, fee_config=fee_config if deduct_fees else None, deduct_fees=deduct_fees,
-        )
+        metrics = prep.metrics
         entry = raw.get("entry_date")
         exit_day = raw.get("exit_date")
         held_days = None
@@ -1182,24 +1173,17 @@ def _trade_rows(preps, models, fee_config, deduct_fees, start_s, end_s):
             held_days = (date.fromisoformat(exit_day) - date.fromisoformat(entry)).days
         legs = None
         if raw.get("type") == "batch":
-            ordered = sorted(
-                raw.get("legs") or [],
-                key=lambda leg: (leg["date"], leg.get("time") or "", leg.get("id") or 0),
-            )
             legs = []
-            for leg in ordered:
-                price = float(leg["price"])
-                qty = float(leg["quantity"])
-                fee = 0.0
-                if deduct_fees and fee_config:
-                    fee = trades._calc_side_fees(raw["symbol"], leg["side"], price, qty, fee_config)["total"]
+            for leg in prep.fills:
                 legs.append({
                     "date": leg["date"],
                     "time": leg.get("time") or "",
                     "side": leg["side"],
-                    "price": price,
-                    "quantity": qty,
-                    "fee": round(fee, 2),
+                    "price": leg["price"],
+                    "quantity": leg["quantity"],
+                    "fee": trades.fee_cents(leg["fee"] + leg["financing_interest"]),
+                    "financing_rate": leg.get("financing_rate"),
+                    "financing_interest": trades.fee_cents(leg["financing_interest"]),
                     "reason": leg.get("reason") or "",
                     "note": leg.get("note") or "",
                 })
@@ -1219,7 +1203,9 @@ def _trade_rows(preps, models, fee_config, deduct_fees, start_s, end_s):
             "pnl": metrics.get("pnl"),
             "return_pct": metrics.get("return_pct"),
             "window_pnl": prep.window_pnl,
-            "fees": metrics.get("fees") or 0.0,
+            "fees": trades.fee_cents(metrics.get("fees") or 0.0),
+            "financing_rate": raw.get("financing_rate"),
+            "financing_interest": trades.fee_cents((metrics.get("fee_breakdown") or {}).get("financing_interest", 0.0)),
             "holding_days": held_days,
             "exit_reason": _exit_reason(raw) if raw.get("status") == "closed" else "",
             "legs": legs,

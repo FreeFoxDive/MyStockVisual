@@ -762,8 +762,304 @@ class TestReasons(TradesTestCase):
 
 
 # ---------------------------------------------------------------------------
-# 9. 批次交易 (多次买卖/加仓减仓/做T)
+# 9. 融资买入与批次交易 (多次买卖/加仓减仓/做T)
 # ---------------------------------------------------------------------------
+class TestFinancing(TradesTestCase):
+    def test_migration_keeps_old_trades_self_funded(self):
+        uid = self._make_user()
+        trades.create_trade(uid, self._closed())
+        trades.create_trade(uid, dict(type="batch", symbol="600000.SH", name="历史持仓", legs=[
+            dict(side="buy", date="2026-01-09", price=10, quantity=3600),
+        ]))
+        conn = trades.get_conn()
+        try:
+            with conn:
+                conn.execute("ALTER TABLE trades DROP COLUMN financing_rate")
+                conn.execute("ALTER TABLE trade_legs DROP COLUMN financing_rate")
+        finally:
+            conn.close()
+        trades.init_db(self.db_path)
+        trades.init_db(self.db_path)
+        rows, count = trades.list_trades(uid, fee_config=trades.get_user_fees(uid))
+        self.assertEqual(count, 2)
+        for row in rows:
+            self.assertIsNone(row["financing_rate"])
+            self.assertEqual(row["fee_breakdown"]["financing_interest"], 0)
+            for leg in row.get("legs", []):
+                self.assertIsNone(leg["financing_rate"])
+
+    def test_single_snapshot_open_close_and_disable_fees(self):
+        uid = self._make_user()
+        rate = trades.get_user_fees(uid)["financing_rate"]
+        self.assertEqual(rate, 0.0699)
+        bought = trades.create_trade(uid, self._open(symbol="600000.SH", entry=10, qty=3600,
+                                                     entry_date="2026-01-09", financing_rate=rate))
+        trades.update_user_fees(uid, {"financing_rate": 0.04})
+        fees = trades.get_user_fees(uid)
+        self.assertEqual(fees["financing_rate"], 0.04)
+        with mock.patch.object(trades, "_today_iso", return_value="2026-01-11"):
+            opened = trades.list_trades(uid, fee_config=fees)[0][0]
+            self.assertEqual(opened["fee_breakdown"]["financing_interest"], 13.98)
+            self.assertEqual(opened["fees"], 19.34)
+            self.assertIsNone(opened["pnl"])
+            summary = trades.compute_stats(uid, deduct_fees=True, fee_config=fees)["summary"]
+            self.assertEqual(summary["total_financing_interest"], 0)
+        closed = trades.update_trade(uid, bought["id"], dict(
+            status="closed", exit_price=10, exit_date="2026-01-12", exit_reason="清仓"))
+        self.assertEqual(closed["financing_rate"], rate)
+        row = trades.list_trades(uid, fee_config=fees)[0][0]
+        self.assertEqual(row["fee_breakdown"], dict(buy_comm=5, sell_comm=5, stamp=18,
+                                                     transfer=0.72, financing_interest=20.97, total=49.69,
+                                                     financing_interest_display=20.97, total_display=49.69))
+        self.assertEqual((row["fees"], row["pnl"]), (49.69, -49.69))
+        for deduct, interest, total in [(True, 20.97, 49.69), (False, 0, 0)]:
+            s = trades.compute_stats(uid, deduct_fees=deduct, fee_config=fees)["summary"]
+            self.assertEqual((s["total_financing_interest"], s["total_fees"], s["total_pnl"]),
+                             (interest, total, -total))
+        trades.update_trade(uid, bought["id"], {"financing_rate": None})
+        row = trades.list_trades(uid, fee_config=fees)[0][0]
+        self.assertIsNone(row["financing_rate"])
+        self.assertEqual((row["fees"], row["pnl"]), (28.72, -28.72))
+
+    def test_half_cent_fees_match_rows_stats_and_net_pnl(self):
+        for qty, partial, interest, fees, shown_interest, shown_fees in (
+            (1400, False, 8.155, 25.435, 8.16, 25.44),
+            (1100, True, 8.155, 28.875, 8.16, 28.88),
+            (500, True, 3.495, 21.095, 3.50, 21.10),
+        ):
+            with self.subTest(qty=qty):
+                uid = self._make_user(username=f"alice{qty}")
+                if partial:
+                    body = dict(type="batch", symbol="600000.SH", name="分批", legs=[
+                        dict(side="sell", date="2025-12-09", price=10, quantity=qty - 200),
+                        dict(side="sell", date="2025-12-08", price=10, quantity=200),
+                        dict(side="buy", date="2025-12-05", price=10, quantity=qty, financing_rate=0.0699),
+                    ])
+                else:
+                    body = self._closed(qty=qty, exit_=10, entry_date="2025-12-05",
+                                        exit_date="2025-12-08", financing_rate=0.0699)
+                trades.create_trade(uid, body)
+                row = trades.list_trades(uid, fee_config=trades.DEFAULT_FEES)[0][0]
+                detail = row["fee_breakdown"]
+                summary = trades.compute_stats(uid, deduct_fees=True, fee_config=trades.DEFAULT_FEES)["summary"]
+                self.assertEqual((detail["financing_interest"], detail["total"], row["fees"]),
+                                 (interest, fees, fees))
+                self.assertEqual((detail["financing_interest_display"], detail["total_display"]),
+                                 (shown_interest, shown_fees))
+                self.assertEqual((summary["total_financing_interest"], summary["total_fees"]),
+                                 (shown_interest, shown_fees))
+                self.assertEqual((row["pnl"], summary["total_pnl"]), (-shown_fees, -shown_fees))
+                if partial:
+                    self.assertEqual(row["gross_pnl"], 0)
+
+    def test_reentry_keeps_closed_cycle_net_and_separates_new_fees(self):
+        first = [
+            dict(side="buy", date="2025-12-05", price=10, quantity=2400, financing_rate=0.0699),
+            dict(side="sell", date="2025-12-08", price=10, quantity=100),
+            dict(side="sell", date="2025-12-09", price=10, quantity=2300),
+        ]
+        second = [
+            dict(side="buy", date="2025-12-16", price=10, quantity=500),
+            dict(side="sell", date="2025-12-17", price=10, quantity=500),
+        ]
+        for count, pnl in enumerate((-45.93, -50.98, -58.53)):
+            with self.subTest(reopened_legs=count):
+                metrics = trades._batch_metrics("600000.SH", first + second[:count], trades.DEFAULT_FEES)
+                self.assertEqual(metrics["closed_cycle_pnl"][2], -45.93)
+                self.assertEqual(metrics["pnl"], pnl)
+                self.assertEqual(metrics["fee_breakdown"]["financing_interest"], 18.4458)
+
+    def test_reentry_interest_is_independent_of_prior_sub_cent_residual(self):
+        legs = [
+            dict(side="buy", date="2025-12-01", price=10, quantity=100, financing_rate=0.0699),
+            dict(side="sell", date="2025-12-02", price=10, quantity=100),
+            dict(side="buy", date="2025-12-03", price=10.15, quantity=100, financing_rate=0.0699),
+            dict(side="sell", date="2025-12-04", price=10.15, quantity=100),
+        ]
+        schedule = trades.FinancingSchedule(legs)
+        self.assertEqual(schedule.settled, [0, 0.1942, 0, 0.1971])
+        self.assertEqual(schedule.accrued("2025-12-04"), 0.3913)
+        metrics = trades._batch_metrics("600000.SH", legs, trades.DEFAULT_FEES)
+        separate = trades._batch_metrics("600000.SH", legs[2:], trades.DEFAULT_FEES)
+        self.assertEqual(metrics["closed_cycle_pnl"], {1: -10.71, 3: -10.73})
+        self.assertEqual(metrics["closed_cycle_pnl"][3], separate["pnl"])
+        self.assertEqual(metrics["pnl"], -21.44)
+
+    def test_partial_sales_and_batch_edit_keep_snapshot(self):
+        uid = self._make_user()
+        buy = dict(side="buy", date="2026-01-09", price=10, quantity=3600, financing_rate=0.0699)
+        first = dict(side="sell", date="2026-01-12", price=10, quantity=1200)
+        last = dict(first, date="2026-01-14", quantity=2400)
+        trade = trades.create_trade(uid, dict(type="batch", symbol="000001.SZ", name="分批",
+                                              legs=[last, first, buy]))
+        trade = trades.update_trade(uid, trade["id"], {"model_id": None})
+        self.assertEqual([leg["financing_rate"] for leg in trade["legs"]], [0.0699, None, None])
+        row = trades.list_trades(uid, fee_config=trades.DEFAULT_FEES)[0][0]
+        self.assertEqual(row["fee_breakdown"]["financing_interest"], 30.29)
+        self.assertEqual(row["fees"], 64.01)
+        self.assertEqual(row["pnl"], -64.01)
+        self.assertEqual(trades.list_trades(uid)[0][0]["pnl"], 0)
+        trades.update_trade(uid, trade["id"], {"legs": [last, first, dict(buy, financing_rate=None)]})
+        row = trades.list_trades(uid, fee_config=trades.DEFAULT_FEES)[0][0]
+        self.assertEqual(row["fees"], 33.72)
+        self.assertEqual(row["fee_breakdown"]["financing_interest"], 0)
+
+    def test_mixed_funding_fifo_and_reentry(self):
+        # 先买的自有股不占还款额度。首次卖出先偿还 10 元的 1000 股，再还 20 元的 200 股。
+        legs = [
+            dict(side="buy", date="2026-01-02", price=11, quantity=800),
+            dict(side="buy", date="2026-01-05", price=10, quantity=1000, financing_rate=0.036),
+            dict(side="buy", date="2026-01-06", price=20, quantity=500, financing_rate=0.072),
+            dict(side="sell", date="2026-01-07", price=15, quantity=1200),
+            dict(side="sell", date="2026-01-09", price=9, quantity=1100),
+            dict(side="buy", date="2026-01-12", price=10, quantity=1000, financing_rate=0.036),
+            dict(side="sell", date="2026-01-12", price=11, quantity=1000),
+        ]
+        plan = trades.FinancingSchedule(legs)
+        self.assertEqual(plan.settled, [0, 0, 0, 2.8, 3.6, 0, 0])
+        self.assertEqual([plan.accrued(day) for day in ("2026-01-01", "2026-01-07", "2026-01-08",
+                                                        "2026-01-12", "2026-01-20")],
+                         [0, 4, 5.2, 6.4, 6.4])
+        # 重开时不抹去上一轮利息。核算按时间顺序，同日做 T 仍是毛价差。
+        batch = dict(type="batch", symbol="000001.SZ", legs=list(reversed(legs[:5])) + legs[5:])
+        net = trades._trade_metrics(batch, fee_config=trades.DEFAULT_FEES)
+        gross = trades._trade_metrics(batch, fee_config=trades.DEFAULT_FEES, deduct_fees=False)
+        self.assertEqual(net["fee_breakdown"]["financing_interest"], 6.4)
+        self.assertEqual(net["t_stats"], gross["t_stats"])
+        self.assertEqual(net["t_stats"]["pnl"], 1000)
+        self.assertEqual(net["cost_price"], gross["cost_price"])
+
+    def test_intraday_mixed_orders_repay_only_existing_financing(self):
+        # 周四旧融资每天每百股 0.10 元，周五新融资每天每百股 0.40 元。
+        cash = dict(side="buy", date="2025-12-04", price=11, quantity=500)
+        old = dict(cash, price=10, quantity=200, financing_rate=0.036)
+        new = dict(side="buy", date="2025-12-05", price=20, quantity=200, financing_rate=0.072)
+        timed = ("09:35", "10:00", "10:00:01")
+        # 底仓、卖出股数、周五结息、周一累计利息（先卖后融 / 先融后卖）。
+        # 无底仓时自有买入仅 100 股，不能借用后续买入的 200 股完成卖出。
+        for prior, qty, settled, sell_first, buy_first in (
+            ([], 200, 0, None, 0),
+            ([cash], 100, 0, 2.4, 1.2),
+            ([cash], 200, 0, 2.4, 0),
+            ([cash], 300, 0, 2.4, 0),
+            ([old], 100, 0.1, 2.9, 2.9),
+            ([old], 200, 0.2, 2.6, 2.6),
+            ([cash, old], 300, 0.2, 2.6, 1.4),
+            ([cash, old], 400, 0.2, 2.6, 0.2),
+            ([cash, old], 500, 0.2, 2.6, 0.2),
+        ):
+            actions = {"融": new, "自": dict(cash, date=new["date"], quantity=100),
+                       "卖": dict(side="sell", date=new["date"], price=15, quantity=qty)}
+            for order in ("融自卖", "融卖自", "自融卖", "自卖融", "卖融自", "卖自融"):
+                expected = sell_first if order.index("卖") < order.index("融") else buy_first
+                # 有时间时核算不受录入顺序影响；同刻或全部留空按原笔序。
+                for clocks, reverse in ((timed, False), (timed, True),
+                                        (("09:35", "09:35:00", "09:35"), False), ((None,) * 3, False)):
+                    with self.subTest(prior=prior, qty=qty, order=order, clocks=clocks, reverse=reverse):
+                        today = [dict(actions[a], reason=a, time=c) for a, c in zip(order, clocks)]
+                        recorded = prior + (today[::-1] if reverse else today)
+                        clean, error = trades._clean_batch(dict(symbol="000001.SZ", name="混合",
+                                                                legs=recorded[::-1]))
+                        if expected is None:
+                            self.assertEqual(error, "卖出数量超过当前持仓")
+                            continue
+                        self.assertIsNone(error)
+                        self.assertEqual(clean["status"], "open")
+                        ordered = trades._ordered_batch_legs(clean["legs"])
+                        self.assertEqual("".join(leg["reason"] for leg in ordered[-3:]), order)
+                        schedule = trades.FinancingSchedule(ordered)
+                        self.assertEqual(sum(schedule.settled), settled)
+                        self.assertEqual(schedule.accrued("2025-12-05"), 0.2 if old in prior else 0)
+                        result = trades._trade_metrics(clean, trades.DEFAULT_FEES, as_of="2025-12-08")
+                        self.assertEqual(result["fee_breakdown"]["financing_interest"], expected)
+
+    def test_intraday_missing_times_report_original_numbers_including_cash_buy(self):
+        # 第 2 笔是后补的前日底仓。报错笔号不跟随日期排序，也不按 API 数组倒序。
+        buy = dict(side="buy", date="2025-12-05", price=10, quantity=100, time="09:35")
+        recorded = [dict(buy, financing_rate=0.0699), dict(buy, date="2025-12-04", time=None),
+                    dict(buy, time="09:40"), dict(buy, side="sell", time="10:00")]
+        for missing in ((1,), (3,), (4,), (1, 3), (1, 4), (3, 4)):
+            with self.subTest(missing=missing):
+                legs = [dict(leg, time=None) if i in missing else leg for i, leg in enumerate(recorded, 1)]
+                error = trades.validate_trade(dict(type="batch", symbol="000001.SZ", name="混合", legs=legs[::-1]))
+                numbers = "、".join(map(str, missing))
+                self.assertRegex(error, rf"2025-12-05.*第{numbers}笔")
+
+    def test_same_day_sale_order_cannot_change_interest_or_net_pnl(self):
+        # 两组精确利息分别为 11.68495、19.95645，第二组的尾差还会改变净盈亏。
+        for dates, price, qty, first, second, interest, shown, pnl in (
+            (("05", "08", "09"), 10.20, 1600, 400, 100, 11.6850, 11.69, -40.17),
+            (("01", "02", "03"), 11.42, 6200, 1100, 2300, 19.9565, 19.96, -78.86),
+        ):
+            start, partial, close = ["2025-12-" + d for d in dates]
+            for q1, q2 in ((first, second), (second, first)):
+                with self.subTest(price=price, q1=q1):
+                    uid = self._make_user(f"sales{qty}_{q1}")
+                    buy = dict(side="buy", date=start, price=price, quantity=qty, financing_rate=0.0699)
+                    sell = dict(side="sell", date=partial, price=price, quantity=q1)
+                    legs = [buy, sell, dict(sell, quantity=q2), dict(sell, date=close, quantity=qty - q1 - q2)]
+                    plan = trades.FinancingSchedule(legs)
+                    self.assertEqual(plan.accrued(close), interest)
+                    self.assertEqual(trades.FinancingSchedule(legs[:-1]).accrued(close), interest)
+                    self.assertAlmostEqual(sum(plan.settled), interest)
+                    trades.create_trade(uid, dict(type="batch", symbol="000001.SZ", name="分批卖出",
+                                                  legs=legs[::-1]))
+                    summary = trades.compute_stats(uid, deduct_fees=True, fee_config=trades.DEFAULT_FEES)["summary"]
+                    self.assertEqual((summary["total_financing_interest"], summary["total_pnl"]), (shown, pnl))
+
+    def test_cash_cycle_after_financed_close_is_independent_of_first_sale_price(self):
+        cash = [
+            dict(side="buy", date="2025-12-08", time="10:05", price=9.50, quantity=100),
+            dict(side="sell", date="2025-12-09", price=9.52, quantity=100),
+        ]
+        standalone = trades._batch_metrics("000001.SZ", cash, trades.DEFAULT_FEES)
+        self.assertEqual(standalone["pnl"], -8.50)
+        for price in (10.15, 10.21):
+            with self.subTest(price=price):
+                first = [
+                    dict(side="buy", date="2025-12-05", price=10, quantity=3000, financing_rate=0.0699),
+                    dict(side="sell", date="2025-12-08", time="09:40", price=price, quantity=3000),
+                ]
+                result = trades._batch_metrics("000001.SZ", first + cash, trades.DEFAULT_FEES)
+                self.assertEqual(result["closed_cycle_pnl"][3], standalone["pnl"])
+                self.assertEqual(result["pnl"], round(result["closed_cycle_pnl"][1] - 8.50, 2))
+
+    def test_financed_zero_days_rounds_fees_and_net_consistently(self):
+        for rate in (0, 0.0699):
+            with self.subTest(rate=rate):
+                trade = self._closed(symbol="000001.SZ", qty=100, entry=7.98, exit_=7.98,
+                                     entry_date="2025-12-05", exit_date="2025-12-05", financing_rate=rate)
+                simple = trades._trade_metrics(trade, trades.DEFAULT_FEES)
+                batch = trades._batch_metrics(trade["symbol"], trades.trade_legs_for_calculation(trade),
+                                              trades.DEFAULT_FEES)
+                for result in (simple, batch):
+                    self.assertEqual(result["fee_breakdown"]["financing_interest"], 0)
+                    self.assertEqual(result["fees"], 10.415)
+                    self.assertEqual(result["pnl"], -10.42)
+
+    def test_many_small_sales_preserve_total_interest(self):
+        legs = [dict(side="buy", date="2026-01-05", price=1, quantity=1000, financing_rate=0.0699)]
+        legs.extend(dict(side="sell", date="2026-01-06", price=1, quantity=100) for _ in range(10))
+        schedule = trades.FinancingSchedule(legs)
+        self.assertEqual(schedule.accrued("2026-01-06"), 0.1942)
+        self.assertAlmostEqual(sum(schedule.settled), schedule.accrued("2026-01-06"))
+
+    def test_validate_funding_on_buys_only(self):
+        uid = self._make_user()
+        for invalid in (-0.001, True, "bad", float("nan"), float("inf")):
+            with self.subTest(rate=invalid):
+                self._assert_value_error(trades.update_user_fees, uid, {"financing_rate": invalid})
+                self._assert_value_error(trades.create_trade, uid, self._open(financing_rate=invalid),
+                                         sub="融资年利率")
+        self.assertIsNotNone(trades.create_trade(uid, self._open(financing_rate=0))["financing_rate"])
+        buy = dict(side="buy", date="2026-01-05", price=10, quantity=100)
+        for leg in (dict(buy, side="sell", financing_rate=0.0699), dict(buy, financing_rate=-1)):
+            body = dict(type="batch", symbol="000001.SZ", name="错误样例", legs=[leg, buy])
+            self._assert_value_error(trades.create_trade, uid, body, sub="第2笔")
+        self._assert_value_error(trades.create_trade, uid, dict(type="reverse_repo", financing_rate=0.0699),
+                                 sub="融资年利率")
+
+
 class TestBatchTrade(TradesTestCase):
     def test_legacy_unpadded_time_reads_with_same_precision_everywhere(self):
         uid = self._make_user()

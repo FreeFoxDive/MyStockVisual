@@ -104,6 +104,148 @@ class TradesApiTest(unittest.TestCase):
         self.assertEqual(r.get_json()["error"], "缺少股票代码")
         self._assert_no_exception_leak(r)
 
+    def test_financing_rate_snapshot_and_conversion(self):
+        headers = self._csrf(self.client)
+        initial = self.client.get("/api/fees").get_json()["fees"]
+        self.assertEqual(initial["financing_rate"], 0.0699)
+        self.addCleanup(self.client.put, "/api/fees", json=initial, headers=headers)
+        symbol = "600008.SH"
+        created = self._create(symbol=symbol, quantity=3600, entry_date="2026-01-09",
+                               financing_rate=initial["financing_rate"])
+        self.assertEqual(created.status_code, 201, created.data)
+        url = "/api/trades/" + str(created.get_json()["trade"]["id"])
+        new_fees = dict(initial, financing_rate=0.05)
+        self.assertEqual(self.client.put("/api/fees", json=new_fees, headers=headers).status_code, 200)
+        self.assertEqual(self.client.get("/api/fees").get_json()["fees"]["financing_rate"], 0.05)
+        self.assertEqual(self.client.put("/api/fees", json={"financing_rate": -1}, headers=headers).status_code, 400)
+        sale = dict(status="closed", exit_price=10, exit_date="2026-01-12", exit_reason="清仓")
+        saved = self.client.put(url, json=sale, headers=headers).get_json()["trade"]
+        self.assertEqual(saved["financing_rate"], 0.0699)
+        buy = dict(side="buy", price=10, quantity=3600, date=saved["entry_date"],
+                   financing_rate=saved["financing_rate"])
+        sell = dict(side="sell", price=10, quantity=3600, date=saved["exit_date"])
+        bars = {leg["date"]: _fake_bar(symbol, leg["date"]) for leg in (buy, sell)}
+        with mock.patch("market.get_daily_bars", return_value=bars):
+            converted = self.client.put(url, json=dict(type="batch", legs=[sell, buy]), headers=headers)
+        batch = converted.get_json()["trade"]
+        self.assertIsNone(batch["financing_rate"])
+        self.assertEqual([leg["financing_rate"] for leg in batch["legs"]], [0.0699, None])
+        for deduct, interest, fees in ((1, 20.97, 49.69), (0, 0, 0)):
+            row = self.client.get("/api/trades", query_string=dict(
+                symbol=symbol, deduct_fees=deduct)).get_json()["trades"][0]
+            self.assertEqual((row["fee_breakdown"]["financing_interest"], row["fees"], row["pnl"]),
+                             (interest, fees, -fees))
+            summary = self.client.get("/api/trades/stats", query_string={
+                "from": sell["date"], "to": sell["date"], "deduct_fees": deduct}).get_json()["summary"]
+            self.assertEqual((summary["total_financing_interest"], summary["total_fees"]), (interest, fees))
+        cleared = self.client.put(url, json=dict(type="simple", quantity=3600, entry_price=10,
+                                                 entry_reason="建仓", financing_rate=None, **sale), headers=headers)
+        self.assertEqual(cleared.status_code, 200, cleared.data)
+        self.assertIsNone(cleared.get_json()["trade"]["financing_rate"])
+
+    def test_financing_reentry_requires_unambiguous_same_day_order(self):
+        import trades
+
+        symbol = "600009.SH"
+        headers = self._csrf(self.client)
+        cash = dict(side="buy", date="2025-12-04", price=10, quantity=3600)
+        sell = dict(cash, side="sell", date="2025-12-05", time="10:00")
+        rebuy = dict(cash, date=sell["date"], financing_rate=0.0699)
+        close = dict(cash, side="sell", date="2025-12-08")
+        legs = [close, rebuy, sell, cash]
+        body = dict(type="batch", symbol=symbol, name="同日重开", legs=legs)
+        bars = {leg["date"]: _fake_bar(symbol, leg["date"]) for leg in legs}
+
+        def read(deduct=1):
+            return self.client.get("/api/trades", query_string=dict(
+                symbol=symbol, deduct_fees=deduct)).get_json()["trades"][0]
+
+        with mock.patch("market.get_daily_bars", return_value=bars) as fetch:
+            bad = self.client.post("/api/trades", json=body, headers=headers)
+            self.assertEqual(bad.status_code, 400, bad.data)
+            self.assertIn("2025-12-05", bad.get_json()["error"])
+            self.assertIn("第3笔", bad.get_json()["error"])
+            fetch.assert_not_called()
+            fixed = [close, dict(rebuy, time="10:15"), sell, cash]
+            created = self.client.post("/api/trades", json=dict(body, legs=fixed), headers=headers)
+            self.assertEqual(created.status_code, 201, created.data)
+            tid = created.get_json()["trade"]["id"]
+            url = f"/api/trades/{tid}"
+            fetch.reset_mock()
+            bad = self.client.put(url, json={"legs": legs}, headers=headers)
+            self.assertEqual(bad.status_code, 400, bad.data)
+            fetch.assert_not_called()
+            self.assertEqual(read()["fee_breakdown"]["financing_interest"], 20.97)
+
+            # 先融资再卖出会当日还款。都不填时间则按原笔序，先卖出再融资。
+            for buy_time, sell_time, expected in (("09:45", "10:00", 0), (None, None, 20.97)):
+                edited = [close, dict(rebuy, time=buy_time), dict(sell, time=sell_time), cash]
+                saved = self.client.put(url, json={"legs": edited}, headers=headers)
+                self.assertEqual(saved.status_code, 200, saved.data)
+                row = read()
+                self.assertNotIn("financing_time_warning", row)
+                self.assertEqual(row["fee_breakdown"]["financing_interest"], expected)
+
+            # 模拟旧版保存的混填记录，读时告警，改好成交时间后才消除告警。
+            conn = trades.get_conn()
+            try:
+                with conn:
+                    conn.execute("UPDATE trade_legs SET time='10:00' WHERE trade_id=? AND side='sell' AND date=?",
+                                 (tid, sell["date"]))
+            finally:
+                conn.close()
+            for deduct in (0, 1):
+                self.assertIn("第3笔", read(deduct)["financing_time_warning"])
+            self.assertEqual(self.client.put(url, json={"legs": fixed}, headers=headers).status_code, 200)
+            self.assertNotIn("financing_time_warning", read())
+            self.assertEqual(read()["fee_breakdown"]["financing_interest"], 20.97)
+
+    def test_multiple_financed_buys_require_fifo_order_even_when_selling_later(self):
+        import trades
+
+        symbol = "600019.SH"
+        headers = self._csrf(self.client)
+        first = dict(side="buy", date="2025-12-05", price=10, quantity=3600, financing_rate=0.0699, time="09:35")
+        second = dict(first, price=10.5, time=None)
+        sale = dict(side="sell", date="2025-12-08", price=10, quantity=3600)
+        legs = [dict(sale, date="2025-12-12"), sale, second, first]
+        body = dict(type="batch", symbol=symbol, name="融资买入排序", legs=legs)
+        bars = {leg["date"]: _fake_bar(symbol, leg["date"]) for leg in legs}
+
+        def read():
+            return self.client.get("/api/trades", query_string=dict(
+                symbol=symbol, deduct_fees=1)).get_json()["trades"][0]
+
+        with mock.patch("market.get_daily_bars", return_value=bars) as fetch:
+            bad = self.client.post("/api/trades", json=body, headers=headers)
+            self.assertEqual(bad.status_code, 400, bad.data)
+            self.assertRegex(bad.get_json()["error"], "2025-12-05.*多笔融资买入.*第2笔")
+            fetch.assert_not_called()
+            fixed = [*legs[:2], dict(second, time="14:00"), first]
+            created = self.client.post("/api/trades", json=dict(body, legs=fixed), headers=headers)
+            self.assertEqual(created.status_code, 201, created.data)
+            tid = created.get_json()["trade"]["id"]
+            url = f"/api/trades/{tid}"
+            bad = self.client.put(url, json={"legs": legs}, headers=headers)
+            self.assertEqual(bad.status_code, 400, bad.data)
+            self.assertEqual(read()["fee_breakdown"]["financing_interest_display"], 72.35)
+            conn = trades.get_conn()
+            try:
+                with conn:
+                    conn.execute("UPDATE trade_legs SET time=NULL WHERE trade_id=? AND price=10.5", (tid,))
+            finally:
+                conn.close()
+            self.assertRegex(read()["financing_time_warning"], "多笔融资买入.*第2笔")
+            blank = [*legs[:3], dict(first, time=None)]
+            self.assertEqual(self.client.put(url, json={"legs": blank}, headers=headers).status_code, 200)
+            row = read()
+            self.assertNotIn("financing_time_warning", row)
+            self.assertEqual(row["fee_breakdown"]["financing_interest_display"], 72.35)
+            # 无同日卖出时，自有资金的时刻不影响融资笔之间的顺序。
+            cash = dict(first, financing_rate=None, time=None)
+            self.assertIsNone(trades._financing_time_warning([cash, first, fixed[2]]))
+            self.assertIsNone(trades._financing_time_warning([dict(cash, time="10:15"), *blank[2:]]))
+
     def test_batch_chandelier_entry_edit_convert_and_close(self):
         import trades
 

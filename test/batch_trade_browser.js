@@ -36,6 +36,20 @@
     };
     assert(win.innerWidth === width && win.innerHeight === height, '测试视口尺寸');
     await waitFor(() => get('.row-actions button'), '交易列表未载入');
+    if (scenario === 'valuation') {
+      const pnl = id => get(`[data-tip-id="${id}"]`).textContent;
+      await waitFor(() => pnl(1).includes('+264.01'), '混合买卖以未舍入持仓成本估值');
+      assert(pnl(1).includes('3.06') && pnl(2).includes('-15.03'), '融资利息及清仓后普通买入的半分费用');
+      assert(get('#stat-cards').textContent.includes('+241.67'), '持仓浮盈用精确总成本且不含费用');
+      const holding = win.buildOpenPositionRows().find(row => row.symbol === '000001.SZ');
+      assert(holding.floatPnl.toFixed(2) === '241.67', '持仓分布与概览使用相同成本');
+      if (width > 640) {
+        get('[data-tip-id="1"]').dispatchEvent(new win.MouseEvent('mouseover', {bubbles: true}));
+        assert(/股价变动.*\+290.*融资利息.*3\.06.*最终盈亏.*\+264\.01/s.test(get('#pnl-tip').textContent),
+          '盈亏详情将本轮已实现和未实现价差合并计费');
+      }
+      return;
+    }
     const writes = [];
     let finishWrite;
     let refreshedTrade, releaseList;
@@ -106,6 +120,130 @@
         win.getComputedStyle(doc.documentElement).overflow === 'hidden', '只关闭最上层并保持滚动锁');
       if (!accept) assert(doc.activeElement === trigger, '取消后焦点回到切换编辑');
     }
+    async function saveReviewed(id) {
+      expectedId = id;
+      expectedMethod = id ? 'PUT' : 'POST';
+      const count = writes.length;
+      assert(visible(confirm), '必须先核对批次再保存');
+      confirm.click();
+      await waitFor(() => writes.length === count + 1, '确认提交批次');
+      finishWrite(200);
+      await waitFor(() => !visible(get('#modal-mask')), '保存成功');
+      return writes[count];
+    }
+    if (scenario === 'financing') {
+      progress('融资标识、费用及无报价的持仓');
+      const records = get('#trade-tbody').rows;
+      for (const row of records) {
+        const interest = row.querySelector('.row-pnl .financing-interest');
+        assert(visible(row.querySelector('.badge.financed')) && visible(interest) &&
+          interest.textContent.includes(row === records[4] ? '8.16' : '20.97'), '单笔、批次、缺报价持仓均显示融资利息');
+        win.scrollBy(0, interest.getBoundingClientRect().top - height / 2);
+        assert(viewportButton(interest) && interest.getBoundingClientRect().right <= width,
+          width + 'px 融资利息可见');
+      }
+      const fees = get('#trade-fees-summary');
+      assert(visible(fees) && fees.textContent.includes('78.57') && fees.textContent.includes('29.13'),
+        '手续费汇总单列融资利息');
+      if (width > 640) {
+        const pnl = records[2].querySelector('.pnl-cell');
+        pnl.dispatchEvent(new win.MouseEvent('mouseover', {bubbles: true}));
+        assert(/融资利息.*20\.97.*费用合计.*49\.69/s.test(get('#pnl-tip').textContent), '盈亏详情列出利息');
+        pnl.dispatchEvent(new win.MouseEvent('mouseout', {bubbles: true}));
+        const partial = records[4].querySelector('.pnl-cell');
+        partial.dispatchEvent(new win.MouseEvent('mouseover', {bubbles: true}));
+        assert(get('#pnl-tip .tip-row .tip-v').textContent === '0', '平价分批卖出的股价变动不含舍入尾差');
+        assert(/融资利息.*8\.16.*费用合计.*28\.88/s.test(get('#pnl-tip').textContent), '半分按展示金额取整');
+        partial.dispatchEvent(new win.MouseEvent('mouseout', {bubbles: true}));
+      }
+
+      progress('已有单笔保留原利率并可取消融资');
+      win.openModal(75);
+      const financed = get('#t-financed');
+      assert(financed.checked && financed.matches(':disabled'), '查阅已平仓记录显示融资且只读');
+      await unlock();
+      get('input[name="t-type"][value="batch"]').click();
+      assert(!field(rows()[0], 'financing_rate') && field(rows()[1], 'financing_rate').checked,
+        '单笔转批次仅买入带融资');
+      review.click();
+      const converted = await saveReviewed(75);
+      assert(converted.legs[1].financing_rate === 0.0699, '历史买入利率不随默认值改变');
+      win.openModal(74);
+      get('#t-financed').click();
+      expectedId = 74;
+      get('#trade-save').click();
+      await waitFor(() => writes.length === 2, '提交取消融资');
+      assert(writes[1].financing_rate === null, '单笔取消融资显式清除利率');
+      finishWrite(200);
+      await waitFor(() => !visible(get('#modal-mask')), '单笔保存成功');
+
+      progress('批次仅改变融资选项');
+      win.openModal(73);
+      const [sell, buy, first] = rows();
+      const box = field(buy, 'financing_rate');
+      assert(review.disabled && !field(sell, 'financing_rate') && !box.checked &&
+        field(first, 'financing_rate').checked, '混合资金逐笔回显，卖出没有融资选项');
+      header(buy).click();
+      assert(visible(box), '展开买入显示融资选项');
+      box.click();
+      assert(!review.disabled, '仅勾选融资也能核对');
+      box.click();
+      assert(review.disabled, '取消融资后恢复未改状态');
+      box.click();
+      review.click();
+      assert(/第\s*2\s*笔.*融资.*7(?:\.0+)?%/s.test(changeText()), '核对本次新增融资及账户年利率');
+      const edited = await saveReviewed(73);
+      assert(edited.legs[0].financing_rate == null && edited.legs[1].financing_rate === 0.07 &&
+        edited.legs[2].financing_rate === 0.0699, '保存时各笔沿用各自利率');
+      assert(edited.legs[0].date === edited.legs[1].date && edited.legs.every(leg => !leg.time),
+        '同日融资买卖全部留空时可按原笔序保存');
+
+      progress('同日融资买卖的成交时间');
+      assert(visible(records[3].querySelector('.financing-time-warning')), '历史融资记录显示时间待补提醒');
+      win.openModal(76);
+      const error = get('#modal-err');
+      assert(visible(error) && error.textContent.includes('历史融资记录需要补齐'), '编辑时展示后端时间提醒');
+      const [untimedSell, timedBuy] = rows();
+      header(timedBuy).click();
+      inputValue(field(timedBuy, 'time'), '10:05');
+      const count = writes.length;
+      review.click();
+      assert(!visible(confirm) && writes.length === count && /2024-03-04.*补齐.*第\s*3\s*笔.*成交时间/.test(error.textContent),
+        '混填时间时阻止进入核对并指出待补的卖出笔');
+      const sellTime = field(untimedSell, 'time');
+      await waitFor(() => visible(sellTime) && doc.activeElement === sellTime, '展开并聚焦缺失时间的卖出笔');
+      inputValue(sellTime, '14:30');
+      review.click();
+      const fixed = await saveReviewed(76);
+      assert(fixed.legs[0].time === '14:30' && fixed.legs[1].time === '10:05' && !fixed.legs[2].time,
+        '同日时间补全后可保存，其他日期无需补填');
+
+      progress('同日多笔融资买入且无卖出');
+      win.openModal(78);
+      const [lateBuy, untimedBuy] = rows();
+      header(lateBuy).click();
+      inputValue(field(lateBuy, 'time'), '13:25');
+      review.click();
+      assert(!visible(confirm) && /2024-03-01.*多笔融资买入.*第\s*2\s*笔/.test(error.textContent) &&
+        !/第\s*1\s*笔/.test(error.textContent), '仅提示缺失时间的融资买入');
+      const buyTime = field(untimedBuy, 'time');
+      await waitFor(() => visible(buyTime) && doc.activeElement === buyTime, '聚焦有待补齐的融资买入');
+      inputValue(buyTime, '09:50');
+      review.click();
+      const buys = await saveReviewed(78);
+      assert(buys.legs[0].time === '13:25' && buys.legs[1].time === '09:50' && !buys.legs[2].time,
+        '融资买入时间填全后，同日的自有资金买入仍可不填');
+
+      get('#deduct-fees').click();
+      await waitFor(() => fees.textContent.includes('未扣除') &&
+        records[1].querySelector('.financing-interest')?.textContent.includes('未扣除'),
+        '关闭扣费后保留融资标识并说明未扣除');
+      get('#deduct-fees').click();
+      await waitFor(() => fees.textContent.includes('29.13') &&
+        records[4].querySelector('.financing-interest')?.textContent.includes('8.16'),
+        '重新扣费后恢复汇总和分批交易利息');
+      return;
+    }
     if (scenario === 'chandelier') {
       const n = get('#t-atr-n');
       const selectModel = id => {
@@ -115,17 +253,6 @@
       const preview = (stop, be) => {
         assert(get('#t-ch-stop').value === stop && get('#t-ch-be').value === be,
           '吊灯初始止损与保本价应为 ' + stop + ' / ' + be);
-      };
-      const saveReviewed = async id => {
-        expectedId = id;
-        expectedMethod = id ? 'PUT' : 'POST';
-        const count = writes.length;
-        assert(visible(confirm), '必须先核对批次再保存');
-        confirm.click();
-        await waitFor(() => writes.length === count + 1, '确认提交批次');
-        finishWrite(200);
-        await waitFor(() => !visible(get('#modal-mask')), '保存成功');
-        return writes[count];
       };
       win.openModal(73);
       assert(visible(n) && n.value === '0.5' && review.disabled, '编辑吊灯批次回填 N');
@@ -319,10 +446,11 @@
 
     progress('费率设置与删除保护');
     const tradeFetch = win.fetch;
-    let feePuts = 0, rejectFees;
+    let feePuts = 0, rejectFees, feeBody;
     win.fetch = (url, options) => {
       if (url !== '/api/fees' || options?.method !== 'PUT') return tradeFetch(url, options);
       feePuts++;
+      feeBody = JSON.parse(options.body);
       return new Promise(resolve => {
         rejectFees = () => resolve(win.Response.json({error: '费率保存失败'}, {status: 503}));
       });
@@ -331,10 +459,13 @@
     const feeMask = get('#fee-modal-mask');
     const feeSave = get('#fee-modal-mask .primary');
     assert(centered(feeMask.querySelector('.modal')) && viewportButton(feeSave), '费率设置居中');
+    assert(get('#fee-financing-rate').valueAsNumber === 6.99, '默认融资年利率百分数');
+    inputValue(get('#fee-financing-rate'), '7.5');
     feeSave.click();
     feeSave.click();
     key('Escape');
     assert(feePuts === 1 && feeMask.open, '保存期间不能关闭或重复提交费率');
+    assert(feeBody.financing_rate === 0.075, '融资年利率转为小数提交');
     rejectFees();
     await waitFor(() => get('#fee-err').textContent.includes('费率保存失败'), '费率错误显示在表单内');
     get('#fee-modal-mask .modal-close').click();
@@ -612,6 +743,8 @@
     await selectStock();
     fillSimple();
     assert(!visible(review) && visible(get('#trade-save')), '普通新建单笔显示原保存按钮');
+    assert(!get('#t-financed').checked, '新建默认自有资金');
+    get('#t-financed').click();
     progress('成交时间和按价选分钟');
     const time = get('#t-entry-time');
     const lookup = time.closest('.trade-time-field').querySelector('.minute-lookup');
@@ -669,6 +802,7 @@
     get('input[name="t-type"][value="simple"]').click();
     get('#trade-save').click();
     await waitFor(() => writes.length === 5, '普通单笔直接提交');
+    assert(writes[4].financing_rate === 0.0699, '新融资单笔提交默认年利率');
     assert(writes[4].symbol === trade.symbol && writes[4].entry_price === 10.23 &&
       writes[4].entry_time === '10:31:27' && writes[4].exit_time === '14:59:05' &&
       !('legs' in writes[4]) && !visible(confirm), '单笔双边时间保留秒并一步保存');
@@ -702,7 +836,10 @@
 
   let result = {ok: true};
   try {
-    if (scenario === 'mobile' || scenario === 'chandelier') await exercise(390, 844);
+    if (scenario === 'financing' || scenario === 'valuation') {
+      await exercise(1280, 800);
+      await exercise(390, 844);
+    } else if (scenario === 'mobile' || scenario === 'chandelier') await exercise(390, 844);
     else if (scenario === 'desktop' || scenario === 'layout') await exercise(1280, 800);
     else throw new Error('未知测试场景 ' + scenario);
   } catch (error) {

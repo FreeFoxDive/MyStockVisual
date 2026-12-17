@@ -58,6 +58,7 @@ th[aria-sort="descending"] button::after { content: '▼'; }
 td.pos { color: var(--up-text); font-weight: 600; }
 td.neg { color: var(--down-text); font-weight: 600; }
 tr.leg td { background: var(--bg-panel); font-size: 12px; color: var(--text-secondary); }
+.fee-detail { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
 tr.click:hover td { background: var(--btn-hover); }
 td.sym a { color: inherit; text-decoration: none; }
 td.sym a:hover { color: var(--btn-active); }
@@ -148,7 +149,7 @@ td.sym a:hover { color: var(--btn-active); }
     </table>
   </div>
 
-  <div class="section-title"><span class="bar"></span>区间交易<span class="hint">盈亏是整笔结果；区间已实现是落到本区间净值上的部分。批次可展开逐腿。</span></div>
+  <div class="section-title"><span class="bar"></span>区间交易<span class="hint">盈亏和手续费按整笔计算至区间末日。区间已实现按卖出日结算。批次可展开查看每笔成交。</span></div>
   <div class="table-wrap">
     <table>
       <thead>
@@ -161,6 +162,7 @@ td.sym a:hover { color: var(--btn-active); }
           <th data-key="holding_days" onclick="sortTrades(this.dataset.key)"><button type="button">天数</button></th>
           <th data-key="return_pct" onclick="sortTrades(this.dataset.key)"><button type="button">收益率</button></th>
           <th data-key="pnl" onclick="sortTrades(this.dataset.key)"><button type="button">盈亏</button></th>
+          <th data-key="fees" onclick="sortTrades(this.dataset.key)"><button type="button">手续费</button></th>
           <th data-key="window_pnl" onclick="sortTrades(this.dataset.key)"><button type="button">区间已实现</button></th>
           <th>原因</th>
         </tr>
@@ -367,6 +369,8 @@ function card(label, value, cls, sub, tip) {
 }
 function renderCards(s) {
   const t = s.t_stats || {};
+  const feeSub = state.data?.deduct_fees === false ? '未扣除' : '含融资利息 ' + fmtMoney(s.total_financing_interest ?? 0);
+  const interestBasis = state.data?.mode === 'mtm' ? '逐日计入新增融资利息' : '卖出日计入偿还部分的融资利息';
   const tLine = t.count ? `做T ${t.count} 次（正${t.positive}/反${t.reverse}），成功率 ${t.success_rate == null ? '—' : t.success_rate + '%'}，盈亏 ${fmtMoney(t.pnl, true)}` : '';
   document.getElementById('stat-cards').innerHTML = `
     <div class="card-group"><h3>收益与净值 ${tLine ? '· ' + escHtml(tLine) : ''}</h3><div class="cards">
@@ -375,7 +379,7 @@ function renderCards(s) {
       ${card('年化收益', s.cagr == null ? '—' : fmtPct(s.cagr * 100), signClass(s.cagr), s.cagr_short_sample ? '样本不足 10 个交易日' : '按 252 个交易日', 'CAGR = 期末净值 ^ (252 / 交易日数) - 1')}
       ${card('累计盈亏', fmtMoney(s.total_pnl, true), signClass(s.total_pnl), '', '净值曲线对应的盈亏，含未平仓批次已实现减仓')}
       ${card('期末权益', fmtMoney(s.end_equity), '', '初始 ' + fmtMoney(state.data && state.data.capital), '')}
-      ${card('手续费', fmtMoney(s.total_fees), '', state.data && state.data.deduct_fees === false ? '未扣除' : '已从盈亏扣除', '区间内成交的佣金、印花税与过户费')}
+      ${card('手续费', fmtMoney(s.total_fees), '', feeSub, '汇总区间内成交的佣金、印花税与过户费，' + interestBasis)}
     </div></div>
     <div class="card-group"><h3>风险调整</h3><div class="cards">
       ${card('夏普', fmtNum(s.sharpe), signClass(s.sharpe), 'rf = 0', '日收益均值 / 标准差 × √252')}
@@ -652,20 +656,37 @@ function renderTrades() {
     const diff = typeof va === 'string' ? va.localeCompare(vb) : va - vb;
     return diff * state.sortDir;
   });
-  if (!rows.length) { body.innerHTML = '<tr><td class="empty" colspan="10">这个区间没有交易</td></tr>'; return; }
+  if (!rows.length) { body.innerHTML = '<tr><td class="empty" colspan="11">这个区间没有交易</td></tr>'; return; }
+  const deduct = state.data.deduct_fees !== false;
   body.innerHTML = rows.map(t => {
     const batch = t.type === 'batch';
     const open = state.openLegs[t.id];
-    const legs = open && t.legs ? `<tr class="leg"><td colspan="10">${t.legs.map(leg => `${escHtml(leg.date)} ${escHtml(leg.time || '')} ${leg.side === 'buy' ? '买' : '卖'} ${leg.price} × ${leg.quantity} 费用 ${fmtMoney(leg.fee)} ${escHtml(leg.reason || '')}`).join('<br>')}${t.t_stats && t.t_stats.count ? `<br>做T ${t.t_stats.count} 次，成功率 ${t.t_stats.success_rate == null ? '—' : t.t_stats.success_rate + '%'}，盈亏 ${fmtMoney(t.t_stats.pnl, true)}` : ''}</td></tr>` : '';
+    const financed = t.financing_rate != null || t.legs?.some(leg => leg.financing_rate != null);
+    const interest = financed && deduct ? `<div class="fee-detail">含融资利息 ${fmtMoney(t.financing_interest)}</div>` : '';
+    let legs = '';
+    if (open && t.legs) {
+      const lines = t.legs.map(leg => {
+        const side = leg.side === 'sell' ? '卖' : leg.financing_rate != null ? '融资买入' : '买';
+        const settled = leg.financing_interest > 0 ? `（含融资利息 ${fmtMoney(leg.financing_interest)}）` : '';
+        const fee = deduct ? `费用 ${fmtMoney(leg.fee)}${settled}` : '';
+        return `${escHtml(leg.date)} ${escHtml(leg.time || '')} ${side} ${leg.price} × ${leg.quantity} ${fee} ${escHtml(leg.reason || '')}`;
+      });
+      const ts = t.t_stats;
+      if (ts?.count) {
+        lines.push(`做T ${ts.count} 次，成功率 ${ts.success_rate == null ? '—' : ts.success_rate + '%'}，盈亏 ${fmtMoney(ts.pnl, true)}`);
+      }
+      legs = `<tr class="leg"><td colspan="11">${lines.join('<br>')}</td></tr>`;
+    }
     return `<tr>
       <td class="sym"><a href="/?symbol=${encodeURIComponent(t.symbol)}">${escHtml(t.name)}<br><span style="color:var(--text-secondary)">${escHtml(t.symbol)}</span></a></td>
-      <td>${t.status === 'open' ? '持仓' : '已平仓'}${batch ? ` <button type="button" class="badge" onclick="toggleLegs(${t.id})">批次 ${t.leg_count} 笔</button>` : ''}</td>
+      <td>${t.status === 'open' ? '持仓' : '已平仓'}${financed ? ' <span class="badge">融资</span>' : ''}${batch ? ` <button type="button" class="badge" onclick="toggleLegs(${t.id})">批次 ${t.leg_count} 笔</button>` : ''}</td>
       <td>${escHtml(t.model_name || '无')}</td>
       <td>${escHtml(t.entry_date || '—')}</td>
       <td>${escHtml(t.exit_date || '—')}</td>
       <td>${t.holding_days == null ? '—' : t.holding_days}</td>
       <td class="${signClass(t.return_pct)}">${fmtPct(t.return_pct)}</td>
       <td class="${signClass(t.pnl)}">${fmtMoney(t.pnl, true)}</td>
+      <td>${deduct ? fmtMoney(t.fees) : '未扣除'}${interest}</td>
       <td class="${signClass(t.window_pnl)}">${fmtMoney(t.window_pnl, true)}</td>
       <td>${escHtml(t.exit_reason || '—')}</td>
     </tr>${legs}`;

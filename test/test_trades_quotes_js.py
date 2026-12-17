@@ -101,8 +101,126 @@ class TradesQuotesBehaviorTest(unittest.TestCase):
         cls.trades = _TRADES_HTML.read_text(encoding="utf-8")
         cls.monitor = _MONITOR_HTML.read_text(encoding="utf-8")
 
+    def test_financing_checkbox_preserves_saved_rate_and_handles_unavailable_fees(self):
+        functions = ("financingOption", "pctToInput", "readFinancingRate", "legSummaryHtml", "escHtml")
+        script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
+const assert = require('node:assert/strict');
+const state = {fees: null, legs: [{}]};
+const DEFAULT_FEES_UI = {financing_rate: 0.0699};
+assert.match(financingOption(null), /disabled.*费率未加载/s);
+const saved = financingOption({financing_rate: 0.05}, 0);
+assert.match(saved, /value="0.05" checked.*年利率 5%/s);
+assert.doesNotMatch(saved, /disabled/);
+state.fees = {};
+assert.match(financingOption(null), /value="0.0699".*年利率 6.99%/s);
+state.fees = {financing_rate: 0.07};
+assert.match(financingOption(null), /value="0.07".*年利率 7%/s);
+const reverted = financingOption({financing_rate: null, _originalFinancingRate: 0.05}, 0);
+assert.match(reverted, /value="0.05"/);
+assert.doesNotMatch(reverted, /checked/);
+assert.match(financingOption({financing_rate: 0}), /value="0" checked.*年利率 0%/s);
+assert.match(legSummaryHtml({side: 'buy', financing_rate: 0}, 0), /融资买入/);
+assert.equal(readFinancingRate({checked: true, value: '0'}), 0);
+assert.equal(readFinancingRate({checked: false, value: '0.0699'}), null);
+console.log('ok');
+"""
+        self.assertEqual(run_node(script), "ok")
+
+    def test_batch_live_price_rounds_current_cycle_before_adding_closed_pnl(self):
+        functions = ("positionCost", "batchPnlAtPrice")
+        script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
+const assert = require('node:assert/strict');
+const row = {status:'open', entry_price:2.5, quantity:200, pnl:-15.03, gross_pnl:0,
+  position_cost:500, valuation:{settled_pnl:-10.02, net_outlay:505.005}};
+assert.deepEqual(batchPnlAtPrice(row, 2.5), {gross:0, netPnl:-15.03});
+// 本轮盈利 4.995 元取到 5.00 元，再与前一轮 -10.02 元相加。
+assert.deepEqual(batchPnlAtPrice(row, 2.55), {gross:10, netPnl:-5.02});
+assert.deepEqual(batchPnlAtPrice(row, null), {gross:0, netPnl:-15.03});
+assert.deepEqual(batchPnlAtPrice({...row, status:'closed'}, 2.55), {gross:0, netPnl:-15.03});
+const legacy = {status:'open', entry_price:10, quantity:100, pnl:20, fees:10};
+assert.deepEqual(batchPnlAtPrice(legacy, 11), {gross:130, netPnl:120});
+console.log('ok');
+"""
+        self.assertEqual(run_node(script), "ok")
+
+    def test_financing_tip_distinguishes_zero_interest_from_fees_off(self):
+        functions = ("hasFinancing", "financingInterestForDisplay", "fmtMoney", "fmtFee", "pnlClass", "buildPnlTip")
+        script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
+const assert = require('node:assert/strict');
+const state = {deductFees: true};
+const trade = {type: 'batch', fee_breakdown: {buy_comm: 5, financing_interest: 0},
+  legs: [{side:'buy', financing_rate:null}, {side:'buy', financing_rate: 0.0699}]};
+assert.ok(hasFinancing(trade));
+assert.ok(hasFinancing({type: 'simple', financing_rate: 0}));
+assert.ok(!hasFinancing({type: 'reverse_repo', financing_rate: 0.0699}));
+assert.ok(!hasFinancing({type: 'batch', legs: [{side:'buy'}]}));
+assert.match(buildPnlTip(trade, null, 5, null, null), /融资利息.*0.00.*费用合计.*5.00/s);
+// 刻意制造与旧字段不同的显示值，确保优先使用服务端金额，零也不能被当作缺省。
+trade.fee_breakdown = {buy_comm: 5, financing_interest: 0.005, total: 5.005,
+  financing_interest_display: 0, total_display: 5};
+assert.equal(financingInterestForDisplay(trade.fee_breakdown), 0);
+assert.equal(financingInterestForDisplay({financing_interest: 0.005}), 0.005);
+assert.match(buildPnlTip(trade, 0, 5.005, -5, 0), /融资利息.*0.00.*费用合计.*5.00/s);
+state.deductFees = false;
+const tip = buildPnlTip(trade, 0, 0, 0, 0);
+assert.match(tip, /未扣除/);
+assert.doesNotMatch(tip, /费用合计|融资利息/);
+console.log('ok');
+"""
+        self.assertEqual(run_node(script), "ok")
+
+    def test_financing_rollover_only_reloads_open_trades_without_quotes(self):
+        functions = ("refreshTradeMetrics", "hasFinancing", "showTrades")
+        script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
+const assert = require('node:assert/strict');
+const document = {hidden:false}, canAutoRefresh = () => false;
+let now = 100000, day = '2026-12-17';
+Date.now = () => now;
+const todayISO = () => day, listQuery = () => '?deduct_fees=1';
+const batch = {id: 2, type: 'batch', status: 'open', legs: [{side: 'buy', financing_rate: 0.0699}]};
+const state = {deductFees:true, tradesRequest: 4};
+const calls = [];
+const renderTable = () => {};
+let fail = true;
+const api = async path => {
+  calls.push(path);
+  if (fail) throw new Error('offline');
+  return {trades:[{...batch, fee_breakdown: {financing_interest: 6.99}}], total:1};
+};
+(async () => {
+  showTrades({trades:[batch], total:1});
+  await refreshTradeMetrics();
+  day = '2026-12-18';
+  document.hidden = true;
+  await refreshTradeMetrics();
+  document.hidden = false;
+  state.deductFees = false;
+  await refreshTradeMetrics();
+  state.deductFees = true;
+  state.trades = [{...batch, status:'closed'}, {type:'simple', status:'open'}];
+  await refreshTradeMetrics();
+  assert.deepEqual(calls, []);
+  state.trades = [batch];
+  await refreshTradeMetrics();
+  fail = false;
+  await refreshTradeMetrics();
+  assert.equal(calls.length, 1);
+  assert.equal(state.tradesAsOf, '2026-12-17');
+  now += 60000;
+  await refreshTradeMetrics();
+  assert.equal(state.trades[0].fee_breakdown.financing_interest, 6.99);
+  assert.equal(state.tradesAsOf, day);
+  now += 60000;
+  await refreshTradeMetrics();
+  assert.deepEqual(calls, ['/api/trades?deduct_fees=1', '/api/trades?deduct_fees=1']);
+  console.log('ok');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        self.assertEqual(run_node(script), "ok")
+
     def test_batch_side_change_clears_only_old_side_presets(self):
-        functions = ("escHtml", "reasonOptions", "setLegSide", "legSummaryHtml", "legRowHtml", "renderLegs")
+        functions = ("escHtml", "reasonOptions", "setLegSide", "legSummaryHtml", "legRowHtml", "renderLegs",
+                     "financingOption", "pctToInput")
         script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
 const assert = require('node:assert/strict');
 const state = {reasons: {entry: ['一买', '其他'], exit: ['二卖', '其他']}};
@@ -120,9 +238,12 @@ for (const [from, to, reason, expected] of [
   ['buy', 'buy', '一买', '一买'],
   ['buy', 'sell', '', ''],
 ]) {
-  state.legs = [{side: from, reason, note: '备注'}];
+  const financing = from === 'buy' ? 0.0699 : null;
+  state.legs = [{side: from, reason, note: '备注', financing_rate: financing}];
   setLegSide(0, to);
-  assert.deepEqual(state.legs[0], {side: to, reason: expected, note: '备注'});
+  assert.deepEqual(state.legs[0], {side: to, reason: expected, note: '备注',
+    financing_rate: to === 'sell' ? null : financing});
+  assert.equal(list.innerHTML.includes('data-leg-field="financing_rate"'), to === 'buy');
   assert.ok(list.innerHTML.includes('data-leg-field="reason" value="' + expected + '"'));
   const preset = to === 'buy' ? '一买' : '二卖';
   const opposite = to === 'buy' ? '二卖' : '一买';
@@ -134,7 +255,8 @@ console.log('ok');
         self.assertEqual(run_node(script), "ok")
 
     def test_late_reasons_fill_existing_batch_pickers(self):
-        functions = ("escHtml", "reasonOptions", "selectSavedReason", "loadReasons", "legSummaryHtml", "legRowHtml")
+        functions = ("escHtml", "reasonOptions", "selectSavedReason", "loadReasons", "legSummaryHtml", "legRowHtml",
+                     "financingOption")
         script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
 const assert = require('node:assert/strict');
 const state = {reasons: {entry: [], exit: []}, legs: []};
@@ -167,7 +289,7 @@ const api = () => new Promise(resolve => { respond = resolve; });
 
     def test_replace_first_batch_leg_reason_with_another_preset(self):
         functions = ("escHtml", "reasonOptions", "legSummaryHtml", "legRowHtml", "setLegField",
-                     "selectLegReason", "collectLegs")
+                     "selectLegReason", "collectLegs", "financingOption")
         script = "\n".join(_extract_fn(self.trades, name) for name in functions) + """
 const assert = require('node:assert/strict');
 const second = {side: 'buy', price: 11, quantity: 100, date: '2026-12-03', reason: '加仓'};
@@ -252,7 +374,7 @@ const refreshQuotes = () => rendered.push(['quotes']);
             "upColor", "downColor", "fmtAmount", "escHtml", "pieColors",
             "modelColors", "modelColorIndex", "modelColor", "uniqueModelIds",
             "modelShortName", "modelTagsForIds", "renderModelTagsHtml",
-            "buildOpenPositionRows", "buildOpenHoldRows", "holdEmptyChart",
+            "positionCost", "buildOpenPositionRows", "buildOpenHoldRows", "holdEmptyChart",
             "holdPieSectorLabel", "holdPieSectorLabelLine", "holdPieDataItem",
             "renderHoldLegend", "holdCenterGraphic", "renderHoldChart",
         )
@@ -629,7 +751,7 @@ console.log(JSON.stringify(results));
         self.assertNotIn("收盘线", data["closedBatch"]["html"])
 
     def test_pending_chandelier_refresh_uses_local_trades_and_respects_page_changes(self):
-        script = _extract_fn(self.trades, "refreshChandelierPrices") + """
+        script = _extract_fn(self.trades, "refreshTradeMetrics") + """
 const assert = require('node:assert/strict');
 const document = {hidden:false}, todayISO = () => '2026-11-18', canAutoRefresh = () => true;
 let now=100000, query='?offset=0';
@@ -641,17 +763,17 @@ const verified = {...state.trades[0], ch_basis_verified:1, ch_stop:4.625};
 const api = async path => { calls.push(path); return {trades:[verified]}; };
 function showTrades(data) { state.trades=data.trades; applied.push(data); }
 (async () => {
-  const stale = refreshChandelierPrices();
+  const stale = refreshTradeMetrics();
   query='?offset=20';
   await stale;
   assert.equal(applied.length, 0);
-  await refreshChandelierPrices();
+  await refreshTradeMetrics();
   assert.equal(calls.length, 1);
   now+=60000;
-  await refreshChandelierPrices();
+  await refreshTradeMetrics();
   assert.equal(state.trades[0].ch_stop, 4.625);
   now+=60000;
-  await refreshChandelierPrices();
+  await refreshTradeMetrics();
   assert.deepEqual(calls, ['/api/trades?offset=0','/api/trades?offset=20']);
   assert.equal(applied.length, 1);
   console.log('ok');
@@ -663,7 +785,7 @@ function showTrades(data) { state.trades=data.trades; applied.push(data); }
 class RepoDaysJsTest(unittest.TestCase):
     def test_switching_trade_type_fills_repo_days_and_preserves_explicit_values(self):
         trades = _TRADES_HTML.read_text(encoding="utf-8")
-        functions = ("openModal", "onTypeChange", "editingSavedBatch", "isFinishedTrade", "setTradeViewMode",
+        functions = ("openModal", "onTypeChange", "editingSavedBatch", "isFinishedTrade", "setTradeViewMode", "financingOption",
                      "onRepoTermsChange", "onRepoDaysInput")
         script = "\n".join(_extract_fn(trades, name) for name in functions) + """
 const assert = require('node:assert/strict');

@@ -24,6 +24,97 @@ const after = structuredClone(before);
 
 
 class BatchTradeReviewTest(unittest.TestCase):
+    def test_financing_cash_and_sale_in_every_order_and_time_combination(self):
+        run_node(FIXTURE + """
+const cash = {side:'buy', date:'2026-12-01', price:10, quantity:100};
+const fills = {F:{...cash, price:14, financing_rate:0.0699}, C:cash, S:{...cash, side:'sell', price:11}};
+// 同一时刻或时间全空时按原笔序核算，先卖会超卖，卖在中间则只剩最后一笔买入。
+for (const [order, cost] of Object.entries({FCS:12, CFS:12, FSC:10, CSF:14, SFC:null, SCF:null})) {
+  for (let mask = 0; mask < 8; mask++) {
+    const label = order + ' / ' + mask.toString(2).padStart(3, '0');
+    const legs = [...order].map((key, i) => ({...fills[key], time: mask & (1 << i) ? '09:35' : ''}));
+    const missing = legs.flatMap((leg, i) => leg.time ? [] : [i + 1]);
+    const draft = legs.reverse(); // 编辑器最新一笔在前
+    const issue = BatchTradeReview.financingTimeIssue(draft);
+    if (mask === 0 || mask === 7) {
+      assert.equal(issue, null, label);
+      assert.deepEqual(batchPosition(draft), cost === null ? null : {quantity:100, entry_price:cost}, label);
+    } else {
+      assert.equal(issue?.index, draft.length - missing[0], label);
+      assert.deepEqual(issue.message.match(/第 [0-9]+ 笔/g), missing.map(n => '第 ' + n + ' 笔'), label);
+    }
+  }
+}
+""", str(MODULE))
+
+    def test_financing_buy_order_checks_only_financed_buys_without_same_day_sale(self):
+        run_node(FIXTURE + """
+const issue = (...legs) => BatchTradeReview.financingTimeIssue(legs.reverse());
+const cash = {side:'buy', date:'2026-12-01'};
+const timedCash = {...cash, time:'11:20'};
+const buy = {...cash, financing_rate:0};
+const timedBuy = {...cash, financing_rate:0.0699, time:'13:40'};
+const laterSale = {side:'sell', date:'2026-12-02'};
+assert.equal(issue(cash, timedBuy, timedBuy), null);
+assert.equal(issue(timedCash, buy, buy), null);
+assert.equal(issue(buy, {...timedBuy, date:'2026-12-02'}), null);
+const mixed = issue(cash, buy, timedCash, timedBuy, buy, laterSale);
+assert.equal(mixed.index, 4);
+assert.match(mixed.message, /2026-12-01.*多笔融资买入.*补齐第 2 笔、第 5 笔.*融资还款顺序/);
+assert.doesNotMatch(mixed.message, /第 1 笔|第 3 笔|第 6 笔/);
+assert.match(issue(timedBuy, buy).message, /第 2 笔/);
+const withSale = issue(cash, buy, timedBuy, {...laterSale, date:cash.date});
+assert.match(withSale.message, /融资买入和卖出.*第 1 笔、第 2 笔、第 4 笔/);
+""", str(MODULE))
+
+    def test_financing_mixed_times_reports_missing_original_numbers_on_the_same_day(self):
+        run_node(FIXTURE + """
+const issue = (...legs) => BatchTradeReview.financingTimeIssue(legs.reverse());
+const cash = {side:'buy', date:'2026-12-01', time:null};
+const buy = {...cash, financing_rate:0};
+const timedBuy = {...buy, time:'10:04'};
+const sell = {...cash, side:'sell'};
+const timedSell = {...sell, time:'11:05'};
+const nextDay = {...sell, date:'2026-12-02'};
+assert.equal(issue(cash, timedSell), null);
+assert.equal(issue(buy, sell), null);
+assert.equal(issue(timedBuy, timedSell), null);
+assert.equal(issue(cash, timedBuy), null);
+assert.equal(issue(sell, timedSell), null);
+assert.equal(issue(timedBuy, nextDay), null);
+assert.equal(issue(timedBuy, nextDay, {...nextDay, time:'09:31'}), null);
+const mixed = issue(timedBuy, cash, nextDay, sell, {...cash, date:'2026-12-03'});
+assert.equal(mixed.index, 3);
+assert.match(mixed.message, /2026-12-01.*补齐第 2 笔、第 4 笔.*融资还款顺序/);
+assert.doesNotMatch(mixed.message, /第 3 笔|第 5 笔/);
+assert.match(issue(buy, timedSell).message, /第 1 笔/);
+assert.match(issue(timedBuy, sell).message, /第 2 笔/);
+const backfill = issue({...timedBuy, date: nextDay.date}, nextDay, timedBuy, sell);
+assert.match(backfill.message, /2026-12-01.*第 4 笔/);
+""", str(MODULE))
+
+    def test_review_financing_change_even_when_all_other_fields_are_identical(self):
+        run_node(FIXTURE + """
+const leg = after.legs[79];
+leg.financing_rate = null;
+assert.deepEqual(diff(before, after), []);
+leg.financing_rate = 0.0699;
+assert.deepEqual(diff(before, after), [{title: '第 1 笔', lines: ['资金 自有 → 融资买入（年利率 6.99%）']}]);
+before.legs[79].financing_rate = '0.06990';
+assert.deepEqual(diff(before, after), []);
+leg.financing_rate = 0;
+assert.match(diff(before, after)[0].lines[0], /6.99%） → 融资买入（年利率 0%）/);
+leg.financing_rate = null;
+assert.match(diff(before, after)[0].lines[0], /6.99%） → 自有/);
+leg.side = 'sell';
+assert.match(diff(before, after)[0].lines[1], /6.99%） → 不适用/);
+after.legs.pop();
+assert.match(diff(before, after)[0].lines[0], /融资买入（年利率 6.99%）/);
+const body = {type:'simple', financing_rate: 0.07};
+const conversion = BatchTradeReview.conversion(before, body)[0].lines.join(' ');
+assert.match(conversion, /1 笔融资买入的原计息记录也将移除.*资金 融资买入（年利率 7%）/);
+""", str(MODULE))
+
     def test_chandelier_uses_remaining_fill_basis_in_execution_order(self):
         run_node(FIXTURE + """
 const fill = (side, price, quantity, time, date = '2024-03-01') => ({side, price, quantity, date, time});
@@ -132,6 +223,7 @@ const body = {type: 'simple', symbol: '600000.SH', name: '浦发银行', status:
   take_profit: '12.00', breakeven: '11.5', stop_loss: '9.3'};
 assert.deepEqual(BatchTradeReview.conversion(before, body, '短线'), [{title: '批次 → 单笔买卖', lines: [
   '原 80 笔明细将移除。', '股票 浦发银行 600000.SH · 已平仓', '数量 300 股 · 模型 短线 #2',
+  '资金 自有',
   '买入价 11.02 元 · 买入日期 2026-12-02', '买入理由 「首仓」', '买入理由补充 「买入补充」',
   '卖出价 12 元 · 卖出日期 2026-12-03', '卖出理由 「止盈」', '卖出理由补充 「卖出补充」',
   '止盈价 12 元 · 保本价 11.5 元 · 止损价 9.3 元',

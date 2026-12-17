@@ -230,6 +230,34 @@ sortTrades('pnl');
 assert.deepEqual(active(), [['pnl', 'descending']]);
 """)
 
+    def test_financing_fees_distinguish_window_trade_and_partial_repayment(self):
+        src = ANALYSIS_HTML.read_text(encoding="utf-8")
+        names = ("escHtml", "fmtMoney", "fmtNum", "fmtPct", "signClass", "card", "renderCards", "renderTrades")
+        script = "\n".join(_extract_fn(src, name) for name in names)
+        run_node(script + """
+const assert = require('node:assert/strict');
+const cards = {}, rows = {};
+const document = {querySelectorAll: () => [], getElementById: id => id === 'stat-cards' ? cards : rows};
+const state = {openLegs: {1: true}, data: {mode: 'mtm', deduct_fees: true, trades: [{
+  id: 1, type: 'batch', status: 'open', fees: 25.63, financing_interest: 25.63,
+  legs: [
+    {side: 'buy', price: 10, quantity: 3600, financing_rate: 0.0699, fee: 0},
+    {side: 'sell', price: 10, quantity: 1200, fee: 6.99, financing_interest: 6.99}
+  ]
+}]}};
+renderCards({total_fees: 4.66, total_financing_interest: 4.66});
+renderTrades();
+assert.ok(cards.innerHTML.includes('含融资利息 4.66'));
+assert.ok(rows.innerHTML.includes('含融资利息 25.63'));
+assert.ok(rows.innerHTML.includes('融资买入'));
+assert.ok(rows.innerHTML.includes('费用 6.99（含融资利息 6.99）'));
+state.data.deduct_fees = false;
+renderCards({total_fees: 0, total_financing_interest: 0});
+renderTrades();
+assert.ok(cards.innerHTML.includes('未扣除') && rows.innerHTML.includes('未扣除'));
+assert.ok(rows.innerHTML.includes('融资买入') && !rows.innerHTML.includes('含融资利息'));
+""")
+
     def test_parse_capital_clamps(self):
         out = self._run("""
         console.log(JSON.stringify({

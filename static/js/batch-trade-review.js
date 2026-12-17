@@ -4,7 +4,7 @@
 
   const legFields = [
     ['side', '方向'], ['date', '日期'], ['time', '时间'], ['price', '价格'],
-    ['quantity', '数量'], ['reason', '理由'], ['note', '备注'],
+    ['quantity', '数量'], ['financing_rate', '资金'], ['reason', '理由'], ['note', '备注'],
   ];
   const riskFields = [['take_profit', '止盈价'], ['breakeven', '保本价'], ['stop_loss', '止损价']];
   const tradeTypes = {simple: '单笔买卖', batch: '批次', reverse_repo: '逆回购'};
@@ -19,6 +19,34 @@
     // 数量与 collectLegs() 一致，用 parseInt 后的整数提交。
     const number = integer ? parseInt(raw, 10) : Number(raw);
     return Number.isFinite(number) ? String(number) : raw;
+  }
+
+  // 编辑器倒序展示成交。还款先后不明时按原笔号提示，不能按缺时间的默认排序推定。
+  function financingTimeIssue(legs) {
+    const days = new Map();
+    for (let i = legs.length - 1; i >= 0; i--) {
+      const leg = legs[i];
+      if (!leg.date) continue;
+      if (!days.has(leg.date)) days.set(leg.date, []);
+      days.get(leg.date).push(i);
+    }
+    for (const date of [...days.keys()].sort()) {
+      const day = days.get(date);
+      const financed = day.filter(i => legs[i].side === 'buy' && legs[i].financing_rate != null);
+      if (!financed.length) continue;
+      // 当天无卖出时，只有融资买入之间的先后影响未来还款顺序。
+      const sold = day.some(i => legs[i].side === 'sell');
+      const relevant = sold ? day : financed;
+      const missing = relevant.filter(i => !text(legs[i].time));
+      if (!missing.length || missing.length === relevant.length) continue;
+      const numbers = missing.map(i => `第 ${legs.length - i} 笔`).join('、');
+      const reason = sold ? '有融资买入和卖出' : '有多笔融资买入';
+      return {
+        index: missing[0],
+        message: `${date} ${reason}，请补齐${numbers}的成交时间，以明确融资还款顺序。`,
+      };
+    }
+    return null;
   }
 
   // 镜像 trades._ordered_batch_legs 和 batch_position。编辑器最新笔在前，
@@ -64,11 +92,16 @@
     switch (key) {
       case 'price': return numberText(leg.price);
       case 'quantity': return numberText(leg.quantity, true);
+      case 'financing_rate': return leg.side === 'buy' ? numberText(leg.financing_rate) : '';
       default: return text(leg[key]);
     }
   }
 
-  function display(key, value) {
+  function display(key, value, side) {
+    if (key === 'financing_rate') {
+      if (side === 'sell') return '不适用';
+      return value ? `融资买入（年利率 ${Number((Number(value) * 100).toFixed(6))}%）` : '自有';
+    }
     if (!value) return '未填';
     if (key === 'side') return value === 'buy' ? '买入' : value === 'sell' ? '卖出' : value;
     if (key === 'quantity') return value + ' 股';
@@ -81,7 +114,7 @@
     const fields = [];
     for (const [key, label] of legFields) {
       const value = legValue(leg, key);
-      if (value || !['time', 'reason', 'note'].includes(key)) {
+      if (value || !['time', 'reason', 'note', 'financing_rate'].includes(key)) {
         fields.push(label + ' ' + display(key, value));
       }
     }
@@ -94,7 +127,7 @@
       const oldValue = legValue(before, key);
       const newValue = legValue(after, key);
       if (oldValue !== newValue) {
-        lines.push(`${label} ${display(key, oldValue)} → ${display(key, newValue)}`);
+        lines.push(`${label} ${display(key, oldValue, before.side)} → ${display(key, newValue, after.side)}`);
       }
     }
     return lines;
@@ -173,6 +206,8 @@
 
   function conversion(before, body, modelLabel) {
     const lines = [`原 ${before.legs.length} 笔明细将移除。`];
+    const financed = before.legs.filter(leg => leg.side === 'buy' && leg.financing_rate != null).length;
+    if (financed) lines.push(`其中 ${financed} 笔融资买入的原计息记录也将移除。`);
     if (before.atr_n != null && body.atr_n == null) {
       lines.push(`N（ATR） ${numberText(before.atr_n)} → 关闭吊灯`);
     }
@@ -185,6 +220,7 @@
       const closed = body.status === 'closed';
       lines.push(`股票 ${stockText(body)} · ${closed ? '已平仓' : '持仓中'}`,
         `数量 ${display('quantity', numberText(body.quantity))} · 模型 ${modelText({...body, model_label: modelLabel})}`);
+      lines.push('资金 ' + display('financing_rate', numberText(body.financing_rate)));
       const sides = closed ? [['entry', '买入'], ['exit', '卖出']] : [['entry', '买入']];
       for (const [key, label] of sides) {
         const stamp = [body[key + '_date'], body[key + '_time']].filter(Boolean).join(' ');
@@ -222,5 +258,5 @@
     }
   }
 
-  global.BatchTradeReview = {batchPosition, diff, conversion, render};
+  global.BatchTradeReview = {batchPosition, financingTimeIssue, diff, conversion, render};
 })(typeof window !== 'undefined' ? window : globalThis);

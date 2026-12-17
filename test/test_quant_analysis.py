@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
+from itertools import permutations
 from pathlib import Path
 from unittest import mock
 
@@ -289,6 +290,438 @@ class TestRealizedCurve(AnalysisTestCase):
         self.assertEqual(second["total_pnl"], 100)
         self.assertEqual(second["t_stats"]["reverse"], 1)
         self.assertEqual(second["t_stats"]["count"], 1)
+
+
+class TestFinancing(AnalysisTestCase):
+    def _partial_sales(self, uid):
+        self._batch(uid, [
+            {"side": "buy", "date": "2025-12-05", "price": 10, "quantity": 3600, "financing_rate": 0.0699},
+            {"side": "sell", "date": "2025-12-08", "price": 10, "quantity": 1200},
+            {"side": "sell", "date": "2025-12-10", "price": 10, "quantity": 2400},
+        ])
+
+    @staticmethod
+    def _flat(symbol, dates):
+        return {day: {"close": 10.0} for day in dates}
+
+    def test_simple_weekend_fee_and_toggle(self):
+        uid = self._user()
+        self._closed(uid, entry_date="2025-12-05", exit_date="2025-12-08",
+                     quantity=3600, exit_price=10, financing_rate=0.0699)
+        trades.update_user_fees(uid, {"financing_rate": 0.05})
+        for mode in ("realized", "mtm"):
+            net = self._run(uid, mode=mode, deduct_fees=True, end="2025-12-08", bar_fetcher=self._flat)
+            self.assertEqual(net["summary"]["total_financing_interest"], 20.97)
+            self.assertEqual(net["summary"]["total_fees"], 49.69)
+            self.assertEqual(net["summary"]["total_pnl"], -49.69)
+            self.assertEqual(net["trades"][0]["financing_rate"], 0.0699)
+            self.assertEqual(net["trades"][0]["financing_interest"], 20.97)
+            gross = self._run(uid, mode=mode, deduct_fees=False, end="2025-12-08", bar_fetcher=self._flat)
+            self.assertEqual(gross["summary"]["total_financing_interest"], 0)
+            self.assertEqual(gross["summary"]["total_fees"], 0)
+            self.assertEqual(gross["summary"]["total_pnl"], 0)
+            self.assertEqual(gross["trades"][0]["financing_interest"], 0)
+        # 截止周日的明细计两天，平仓曲线只能看到买入，尚未结息。
+        early = self._run(uid, end="2025-12-07", deduct_fees=True)
+        self.assertEqual(early["summary"]["total_financing_interest"], 0)
+        self.assertEqual(early["trades"][0]["financing_interest"], 13.98)
+        self.assertEqual(early["trades"][0]["fees"], 19.34)
+
+    def test_realized_books_only_settled_interest_on_each_sale(self):
+        uid = self._user()
+        self._partial_sales(uid)
+        # 只扣融资利息，分开检查周一减仓和周三清仓。
+        opts = dict(deduct_fees=True, fee_config={"commission_rate_stock": 0.0})
+        early = self._run(uid, end="2025-12-09", **opts)
+        self.assertEqual(early["summary"]["total_fees"], 6.99)
+        self.assertEqual(early["summary"]["open_partial_pnl"], -6.99)
+        trade = early["trades"][0]
+        self.assertEqual(trade["financing_interest"], 25.63)
+        self.assertEqual(trade["fees"], 25.63)
+        self.assertEqual(trade["legs"][0]["financing_rate"], 0.0699)
+        self.assertEqual(trade["legs"][1]["fee"], 6.99)
+        self.assertEqual(trade["legs"][1]["financing_interest"], 6.99)
+        full = self._run(uid, end="2025-12-10", **opts)
+        self.assertEqual(full["curve"]["equity"], [100000, 99993.01, 99993.01, 99969.71])
+        self.assertEqual(full["summary"]["total_financing_interest"], 30.29)
+        self.assertEqual(full["trades"][0]["legs"][2]["financing_interest"], 23.30)
+        last = self._run(uid, start="2025-12-10", end="2025-12-10", **opts)
+        self.assertEqual(last["summary"]["total_financing_interest"], 23.30)
+        self.assertEqual(last["summary"]["total_pnl"], -23.30)
+
+    def test_mtm_accrues_only_after_previous_close_and_does_not_charge_sale_twice(self):
+        uid = self._user()
+        self._partial_sales(uid)
+        opts = dict(mode="mtm", deduct_fees=True, fee_config={"commission_rate_stock": 0.0},
+                    end="2025-12-10", bar_fetcher=self._flat)
+        full = self._run(uid, compare=True, **opts)
+        self.assertEqual(full["curve"]["equity"], [100000, 99979.03, 99974.37, 99969.71])
+        self.assertEqual(full["summary"]["total_financing_interest"], 30.29)
+        self.assertEqual(full["model_comparison"][0]["summary"]["total_pnl"], -30.29)
+        monday = self._run(uid, start="2025-12-08", **opts)
+        self.assertEqual(monday["curve"]["equity"][0], 99979.03)
+        last = self._run(uid, start="2025-12-10", **opts)
+        self.assertEqual(last["summary"]["total_fees"], 4.66)
+        self.assertEqual(last["summary"]["total_financing_interest"], 4.66)
+        self.assertEqual(last["summary"]["total_pnl"], -4.66)
+        self.assertEqual(last["trades"][0]["financing_interest"], 30.29)
+
+    def test_model_stats_and_full_report_count_net_losses_after_interest(self):
+        uid = self._user()
+        self._closed(uid, entry_date="2025-12-05", exit_date="2025-12-08",
+                     quantity=3600, exit_price=10.01, financing_rate=0.0699)
+        self._batch(uid, [
+            {"side": "buy", "date": "2025-12-05", "price": 10, "quantity": 3600, "financing_rate": 0.0699},
+            {"side": "sell", "date": "2025-12-08", "price": 10.01, "quantity": 3600},
+        ])
+        self.assertEqual(self._run(uid, deduct_fees=False)["summary"]["win_rate"], 100)
+        self.assertEqual(self._run(uid, deduct_fees=True)["summary"]["win_rate"], 0)
+        self.assertEqual(quant_analysis.compute_model_position_stats(uid, "none")["win_rate"], 0)
+
+    def test_reopening_cannot_move_the_first_close_rounding_to_a_later_sale(self):
+        for rate in (None, 0.0699):
+            uid = self._user("reopen_cash" if rate is None else "reopen_financed")
+            self._batch(uid, [
+                {"side": "buy", "date": "2025-12-05", "price": 10, "quantity": 2400, "financing_rate": 0.0699},
+                {"side": "sell", "date": "2025-12-08", "price": 10, "quantity": 100},
+                {"side": "sell", "date": "2025-12-09", "price": 10, "quantity": 2300},
+                {"side": "buy", "date": "2025-12-16", "price": 10, "quantity": 500, "financing_rate": rate},
+                {"side": "sell", "date": "2025-12-17", "price": 10, "quantity": 500},
+            ])
+            for end in ("2025-12-09", "2025-12-16", "2025-12-17"):
+                with self.subTest(rate=rate, end=end):
+                    out = self._run(uid, end=end, deduct_fees=True)
+                    curve = dict(zip(out["curve"]["dates"], out["curve"]["equity"]))
+                    self.assertAlmostEqual(curve["2025-12-09"] - curve["2025-12-08"], -39.62)
+                    self.assertEqual(curve["2025-12-09"], 99954.07)
+                    expected = -45.93 if end < "2025-12-17" else (-59.50 if rate else -58.53)
+                    self.assertEqual(out["summary"]["total_pnl"], expected)
+                    self.assertEqual(out["trades"][0]["window_pnl"], expected)
+
+    def test_same_day_reopen_and_partial_sale_preserve_each_cycle(self):
+        uid = self._user()
+        # 首轮逐日舍入会得 -12.06 和 -7.55，官方合计 -19.60，尾差须补在 9 日。
+        self._batch(uid, [
+            {"side": "buy", "date": "2025-12-05", "price": 10, "quantity": 400, "financing_rate": 0.0699},
+            {"side": "sell", "date": "2025-12-08", "price": 10, "quantity": 300},
+            {"side": "sell", "date": "2025-12-09", "price": 10, "quantity": 100},
+            {"side": "buy", "date": "2025-12-09", "price": 10, "quantity": 500, "financing_rate": 0.0699},
+            {"side": "sell", "date": "2025-12-09", "price": 10, "quantity": 100},
+            {"side": "sell", "date": "2025-12-10", "price": 10, "quantity": 400},
+        ])
+        for end in ("2025-12-09", "2025-12-10"):
+            # 9 日首轮结清 -7.54，第二轮减仓 -6.52，尚未卖出的 400 股暂不分摊买入费用。
+            out = self._run(uid, start="2025-12-09", end=end, deduct_fees=True)
+            self.assertEqual(out["curve"]["equity"][0], 99985.94)
+            self.assertEqual(out["trades"][0]["window_pnl"], -14.06 if end == "2025-12-09" else -25.92)
+
+    def test_first_financing_after_cash_cycles_preserves_older_closes(self):
+        uid = self._user()
+        # 自有资金前两轮各 -0.5251，原有整批净盈亏 -1.05。
+        self._batch(uid, [
+            {"side": "buy", "date": "2025-12-01", "price": 10, "quantity": 100},
+            {"side": "sell", "date": "2025-12-02", "price": 10.1, "quantity": 100},
+            {"side": "buy", "date": "2025-12-03", "price": 10, "quantity": 100},
+            {"side": "sell", "date": "2025-12-04", "price": 10.1, "quantity": 100},
+            {"side": "buy", "date": "2025-12-05", "price": 10, "quantity": 3600, "financing_rate": 0.0699},
+            {"side": "sell", "date": "2025-12-08", "price": 10, "quantity": 3600},
+        ])
+        for mode in ("realized", "mtm"):
+            opts = dict(mode=mode, deduct_fees=True, bar_fetcher=self._flat)
+            cash = self._run(uid, end="2025-12-04", **opts)
+            full = self._run(uid, end="2025-12-08", **opts)
+            self.assertEqual(cash["summary"]["total_pnl"], -1.05)
+            self.assertEqual(full["curve"]["equity"][:4], cash["curve"]["equity"])
+            self.assertEqual(full["summary"]["total_pnl"], -50.74)
+
+    def _assert_closed_totals(self, uid, end, interest, pnl):
+        stats = trades.compute_stats(uid, deduct_fees=True, fee_config=trades.DEFAULT_FEES)["summary"]
+        self.assertEqual((stats["total_financing_interest"], stats["total_pnl"]), (interest, pnl))
+        for mode in ("realized", "mtm"):
+            out = self._run(uid, mode=mode, end=end, deduct_fees=True, bar_fetcher=self._flat)
+            for key in ("total_financing_interest", "total_fees", "total_pnl"):
+                self.assertEqual(out["summary"][key], stats[key], (mode, key))
+            self.assertEqual(out["trades"][0]["financing_interest"], interest)
+            self.assertEqual(out["trades"][0]["window_pnl"], pnl)
+
+    def test_two_financed_buys_use_buy_time_for_later_repayments(self):
+        uid = self._user()
+        # 第二笔先录入，成交时刻决定 8 日先还 10 元那笔，12 日再还 10.50 元那笔。
+        buy = dict(side="buy", date="2025-12-05", quantity=3600, financing_rate=0.0699)
+        sell = dict(side="sell", price=10, quantity=3600)
+        self._batch(uid, [dict(buy, time="14:00", price=10.50), dict(buy, time="09:35", price=10),
+                          dict(sell, date="2025-12-08"), dict(sell, date="2025-12-12")])
+        self._assert_closed_totals(uid, "2025-12-12", 72.35, -1929.80)
+
+    def test_intraday_funding_and_sale_permutations_reconcile_across_reports(self):
+        friday, monday = "2025-12-05", "2025-12-08"
+        actions = {
+            "finance": dict(side="buy", quantity=600, financing_rate=0.0699),
+            "cash": dict(side="buy", quantity=300),
+            "sale": dict(side="sell", quantity=700),
+        }
+        for i, order in enumerate(permutations(actions)):
+            with self.subTest(order=order):
+                uid = self._user(f"order{i}")
+                intraday = [dict(actions[key], date=friday, price=10, time=time)
+                            for key, time in zip(order, ("09:35", "10:35", "13:20"))]
+                self._batch(uid, [
+                    dict(side="buy", date="2025-12-04", time="09:40", quantity=300,
+                         price=9, financing_rate=0.036),
+                    dict(side="buy", date="2025-12-04", time="10:00", quantity=600, price=10),
+                    intraday[2], intraday[0], intraday[1],  # 故意错序录入
+                    dict(side="sell", date=monday, time="10:05", quantity=1100, price=10),
+                ])
+                # 周五先还旧融资 300 股，利息 0.27。若新融资早于卖出，还会多还 400 股。
+                repaid_new = order.index("finance") < order.index("sale")
+                records, _ = trades.list_trades(uid, fee_config=trades.DEFAULT_FEES)
+                self.assertEqual(records[0]["fee_breakdown"]["financing_interest"], 1.435 if repaid_new else 3.765)
+                interest, pnl = (1.44, 259.21) if repaid_new else (3.77, 256.88)
+                self._assert_closed_totals(uid, monday, interest, pnl)
+                friday_out = self._run(uid, end=friday, deduct_fees=True)
+                self.assertEqual(friday_out["summary"]["total_financing_interest"], 0.27)
+                legs = friday_out["trades"][0]["legs"]
+                self.assertEqual([leg["time"] for leg in legs[2:]], ["09:35", "10:35", "13:20"])
+                self.assertEqual([leg["financing_interest"] for leg in legs if leg["side"] == "sell"], [0.27])
+                # 周一按前收 10 元结算，仅计 200 或 600 股的周末利息和卖出费用。
+                monday_out = self._run(uid, start=monday, end=monday, mode="mtm",
+                                       deduct_fees=True, bar_fetcher=self._flat)
+                self.assertEqual(monday_out["summary"]["total_financing_interest"], 1.17 if repaid_new else 3.50)
+                self.assertEqual(monday_out["summary"]["total_pnl"], -11.78 if repaid_new else -14.11)
+
+    def test_swapping_two_partial_sales_preserves_all_closed_totals(self):
+        for first, second in ((400, 100), (100, 400)):
+            uid = self._user(f"sell{first}")
+            sale = dict(side="sell", price=10.20, date="2025-12-08")
+            self._batch(uid, [
+                dict(side="buy", date="2025-12-05", price=10.20, quantity=1600, financing_rate=0.0699),
+                dict(sale, quantity=first), dict(sale, quantity=second),
+                dict(sale, date="2025-12-09", quantity=1100),
+            ])
+            self._assert_closed_totals(uid, "2025-12-09", 11.69, -40.17)
+
+    def test_cash_reentry_after_financing_does_not_inherit_first_sale_rounding(self):
+        for price, expected in ((10.15, 398.20), (10.21, 578.10)):
+            uid = self._user(f"reentry{int(price * 100)}")
+            self._batch(uid, [
+                dict(side="buy", date="2025-12-05", price=10, quantity=3000, financing_rate=0.0699),
+                dict(side="sell", date="2025-12-08", time="09:40", price=price, quantity=3000),
+                dict(side="buy", date="2025-12-08", time="10:05", price=9.50, quantity=100),
+                dict(side="sell", date="2025-12-09", price=9.52, quantity=100),
+            ])
+            self._assert_closed_totals(uid, "2025-12-09", 17.48, expected)
+            last = self._run(uid, start="2025-12-09", end="2025-12-09", deduct_fees=True)
+            self.assertEqual(last["summary"]["total_pnl"], -8.50)
+            self.assertEqual(last["summary"]["total_financing_interest"], 0)
+
+    def test_zero_interest_same_day_cycles_use_closed_amount_regardless_of_capital(self):
+        day = "2025-12-05"
+        for rate in (0.0699, 0.0):
+            uid = self._user("intraday" if rate else "zero_rate")
+            orders = [("buy", 200), ("sell", 100), ("sell", 100), ("buy", 100), ("sell", 100)]
+            self._batch(uid, [
+                {"side": side, "date": day, "time": f"10:0{i}", "price": 2.475, "quantity": qty,
+                 "financing_rate": rate if side == "buy" else None}
+                for i, (side, qty) in enumerate(orders)
+            ], symbol="513100.SH")
+            official = trades.compute_stats(uid, deduct_fees=True, fee_config=trades.DEFAULT_FEES)["summary"]
+            self.assertEqual(official["total_pnl"], -25.02)
+            self.assertEqual(official["total_financing_interest"], 0.0)
+            for capital in (100_000, 1_000_000):
+                for mode in ("realized", "mtm"):
+                    with self.subTest(rate=rate, capital=capital, mode=mode):
+                        out = self._run(uid, mode=mode, end=day, capital=capital,
+                                        deduct_fees=True, bar_fetcher=self._flat)
+                        self.assertEqual(out["summary"]["total_pnl"], official["total_pnl"])
+                        self.assertEqual(out["summary"]["total_fees"], official["total_fees"])
+                        self.assertEqual(out["trades"][0]["window_pnl"], -25.02)
+                        self.assertEqual(out["curve"]["equity"], [capital - 25.02])
+
+    def test_mixed_partial_sale_uses_unrounded_remaining_cost_across_reports(self):
+        uid = self._user()
+        self._batch(uid, [
+            dict(side="buy", date="2025-12-04", price=10, quantity=1000),
+            dict(side="buy", date="2025-12-05", time="09:35", price=10.50, quantity=1000, financing_rate=0.0699),
+            dict(side="buy", date="2025-12-05", time="10:05", price=10.11, quantity=1000),
+            dict(side="sell", date="2025-12-05", time="10:15", price=10.30, quantity=500),
+        ])
+        end = "2025-12-08"
+        # 精确毛盈亏 10.30 × 3000 - 30610 = 290 元，剩余成本 25508.333… 元。
+        for deduct, expected in ((True, 264.01), (False, 290)):
+            fees = trades.DEFAULT_FEES if deduct else None
+            with mock.patch.object(trades, "_today_iso", return_value=end):
+                row = trades.list_trades(uid, fee_config=fees)[0][0]
+                position = trades.compute_stats(uid, deduct_fees=deduct, fee_config=fees)["open_positions"][0]
+            for item in (position, row):
+                self.assertEqual((item["entry_price"], item["quantity"]), (10.2033, 2500))
+                self.assertAlmostEqual(item["position_cost"], 30610 * 2500 / 3000)
+            self.assertAlmostEqual(row["gross_pnl"] + 10.30 * row["quantity"] - row["position_cost"], 290)
+            self.assertEqual(row["fee_breakdown"]["financing_interest"], 3.0581 if deduct else 0)
+            basis = row["valuation"]
+            self.assertEqual(basis["settled_pnl"], 0)
+            self.assertEqual(basis["net_outlay"], 25485.9907 if deduct else 25460)
+            out = self._run(uid, mode="mtm", end=end, deduct_fees=deduct,
+                            bar_fetcher=lambda symbol, days: {d: {"close": 10.30} for d in days})
+            self.assertEqual(out["summary"]["total_pnl"], expected)
+            self.assertEqual(trades.fee_cents(10.30 * row["quantity"] - basis["net_outlay"]), expected)
+
+    def test_cash_reentry_open_fee_after_financing_rounds_before_adding_capital(self):
+        uid = self._user()
+        day = "2025-12-05"
+        self._batch(uid, [
+            dict(side="buy", date=day, time="09:35", price=2.50, quantity=400, financing_rate=0.0699),
+            dict(side="sell", date=day, time="10:00", price=2.50, quantity=400),
+            dict(side="buy", date=day, time="11:00", price=2.50, quantity=200),
+        ], symbol="513100.SH")
+        opts = dict(mode="mtm", deduct_fees=True,
+                    bar_fetcher=lambda symbol, days: {d: {"close": 2.50} for d in days})
+        row = trades.list_trades(uid, fee_config=trades.DEFAULT_FEES)[0][0]
+        self.assertEqual(row["valuation"], {"settled_pnl": -10.02, "net_outlay": 505.005})
+        self.assertEqual(row["position_cost"], 500)
+        for capital in (10_000, 100_000, 1_000_000):
+            with self.subTest(capital=capital):
+                out = self._run(uid, end=day, capital=capital, **opts)
+                # 首轮平仓扣 10.02 元，未平仓的普通买入费 5.005 元只计入盯市和整笔明细。
+                trade = out["trades"][0]
+                self.assertEqual(trade["window_pnl"], -10.02)
+                self.assertEqual(trade["legs"][-1]["fee"], 5.01)
+                self.assertEqual(trade["fees"], 15.03)
+                self.assertEqual(trade["pnl"], -15.03)
+                self.assertEqual(out["summary"]["total_fees"], 15.03)
+                self.assertEqual(out["summary"]["total_pnl"], -15.03)
+                self.assertEqual(out["curve"]["equity"], [capital - 15.03])
+        # 周一仅有自有资金底仓，盯市不再扣周五的费用。
+        carry = self._run(uid, start="2025-12-08", end="2025-12-08", **opts)
+        self.assertEqual(carry["summary"]["total_pnl"], 0)
+        self.assertEqual(carry["summary"]["total_fees"], 0)
+        self.assertEqual(carry["trades"][0]["pnl"], -15.03)
+
+        # 另一笔普通仓位也有半分费用，不能让它与期初资金在浮点数中一起取整。
+        self._batch(uid, [dict(side="buy", date=day, price=2.50, quantity=200)], symbol="513200.SH")
+        for capital in (10_000, 100_000, 1_000_000):
+            with self.subTest(portfolio_capital=capital):
+                combined = self._run(uid, end=day, capital=capital, **opts)
+                self.assertCountEqual([t["pnl"] for t in combined["trades"]], [-15.03, -5.01])
+                self.assertEqual(combined["summary"]["total_pnl"], -20.04)
+                self.assertEqual(combined["curve"]["equity"], [capital - 20.04])
+
+    def test_zero_rate_carry_uses_previous_close_then_settles_new_intraday_cycle(self):
+        uid = self._user()
+        self._batch(uid, [
+            {"side": "buy", "date": "2025-12-04", "time": "10:00", "quantity": 200,
+             "price": 2.375, "financing_rate": 0.0},
+            {"side": "sell", "date": "2025-12-05", "time": "10:00", "quantity": 200, "price": 2.475},
+            {"side": "buy", "date": "2025-12-05", "time": "10:01", "quantity": 100,
+             "price": 2.475, "financing_rate": 0.0699},
+            {"side": "sell", "date": "2025-12-05", "time": "10:02", "quantity": 100, "price": 2.475},
+        ], symbol="513100.SH")
+        # 前收和卖价相同，底仓只扣卖出费 5.005 元，新一轮往返费用 10.005 元。
+        out = self._run(uid, start="2025-12-05", end="2025-12-05", mode="mtm", deduct_fees=True,
+                        bar_fetcher=lambda symbol, days: {day: {"close": 2.475} for day in days})
+        self.assertEqual(out["summary"]["total_pnl"], -15.02)
+        self.assertEqual(out["summary"]["total_financing_interest"], 0)
+        self.assertEqual(out["trades"][0]["pnl"], -0.02)
+
+    def test_zero_rate_partial_sale_rounds_only_the_allocated_cost(self):
+        uid = self._user()
+        self._batch(uid, [
+            {"side": "buy", "date": "2025-12-04", "quantity": 400, "price": 2.475, "financing_rate": 0.0},
+            {"side": "sell", "date": "2025-12-05", "quantity": 100, "price": 2.475},
+        ], symbol="513100.SH")
+        out = self._run(uid, end="2025-12-05", deduct_fees=True)
+        # 当天只分摊买入费的 1/4，加卖出费为 6.254975，先按四位费用精度再取到分。
+        self.assertEqual(out["summary"]["total_pnl"], -6.26)
+        self.assertEqual(out["trades"][0]["window_pnl"], -6.26)
+
+    def test_two_half_cent_cycles_settle_separately_even_on_same_day_reopen(self):
+        uid = self._user()
+        self._batch(uid, [
+            {"side": "buy", "date": "2025-12-05", "price": 10, "quantity": 500, "financing_rate": 0.0699},
+            {"side": "sell", "date": "2025-12-08", "price": 10, "quantity": 200},
+            {"side": "sell", "date": "2025-12-09", "price": 10, "quantity": 300},
+            {"side": "buy", "date": "2025-12-09", "price": 10, "quantity": 1400, "financing_rate": 0.0699},
+            {"side": "sell", "date": "2025-12-12", "price": 10, "quantity": 1400},
+        ])
+        for mode in ("realized", "mtm"):
+            out = self._run(uid, mode=mode, end="2025-12-12", deduct_fees=True, bar_fetcher=self._flat)
+            # 两次净盈亏分别按 -21.095 和 -25.435 入账。费用汇总仍保留原始精度求和。
+            self.assertEqual(out["summary"]["total_pnl"], -46.54)
+            self.assertEqual(out["summary"]["total_fees"], 46.53)
+            self.assertEqual(out["trades"][0]["window_pnl"], -46.54)
+            self.assertEqual(out["trades"][0]["legs"][-1]["financing_interest"], 8.16)
+            self.assertEqual(out["trades"][0]["legs"][-1]["fee"], 20.30)
+
+    def test_cash_rounding_remainder_does_not_change_a_later_financed_cycle(self):
+        uid = self._user()
+        self._batch(uid, [
+            {"side": "buy", "date": "2025-12-03", "price": 10, "quantity": 100},
+            {"side": "sell", "date": "2025-12-04", "price": 9.118, "quantity": 100},
+            {"side": "buy", "date": "2025-12-05", "price": 10, "quantity": 3600, "financing_rate": 0.0699},
+            {"side": "sell", "date": "2025-12-08", "price": 10, "quantity": 3600},
+        ])
+        opts = dict(mode="mtm", deduct_fees=True, bar_fetcher=self._flat)
+        before = self._run(uid, end="2025-12-04", **opts)
+        after = self._run(uid, end="2025-12-08", **opts)
+        self.assertEqual(before["curve"]["equity"], after["curve"]["equity"][:2])
+        self.assertEqual(after["summary"]["total_pnl"], round(before["trades"][0]["pnl"] - 49.69, 2))
+
+    def test_simple_interest_and_net_pnl_round_half_up(self):
+        uid = self._user()
+        self._closed(uid, entry_date="2025-12-05", exit_date="2025-12-08",
+                     quantity=1400, exit_price=10, financing_rate=0.0699)
+        for mode in ("realized", "mtm"):
+            out = self._run(uid, mode=mode, end="2025-12-08", deduct_fees=True, bar_fetcher=self._flat)
+            for source, key in ((out["summary"], "total_"), (out["trades"][0], "")):
+                self.assertEqual(source[key + "financing_interest"], 8.16)
+                self.assertEqual(source[key + "fees"], 25.44)
+                self.assertEqual(source[key + "pnl"], -25.44)
+
+    def test_simple_round_trip_preserves_four_decimal_fee_total(self):
+        # 买卖费各自保留四位会比单笔往返总费用多或少 0.0001，恰好跨过半分。
+        for qty, price, expected in ((100, 13.65, 11.50), (3600, 16.64, 78.03)):
+            uid = self._user(f"single{qty}")
+            self._closed(uid, entry_date="2025-12-05", exit_date="2025-12-08",
+                         quantity=qty, entry_price=price, exit_price=price, financing_rate=0.0699)
+            official = trades.compute_stats(uid, deduct_fees=True, fee_config=trades.DEFAULT_FEES)["summary"]
+            self.assertEqual(official["total_fees"], expected)
+            for mode in ("realized", "mtm"):
+                out = self._run(uid, mode=mode, end="2025-12-08", deduct_fees=True, bar_fetcher=self._flat)
+                self.assertEqual(out["summary"]["total_fees"], expected)
+                self.assertEqual(out["trades"][0]["fees"], expected)
+                self.assertEqual(out["summary"]["total_pnl"], -expected)
+
+    def test_half_cent_across_trades_keeps_same_interest_total(self):
+        uid = self._user()
+        # 0.5825 + 5.2425 浮点相加会略小于 5.825，需先恢复四位费用精度。
+        for qty in (100, 900):
+            self._closed(uid, entry_date="2025-12-05", exit_date="2025-12-08",
+                         quantity=qty, exit_price=10, financing_rate=0.0699)
+        official = trades.compute_stats(uid, deduct_fees=True, fee_config=trades.DEFAULT_FEES)["summary"]
+        self.assertEqual(official["total_financing_interest"], 5.83)
+        for mode in ("realized", "mtm"):
+            out = self._run(uid, mode=mode, end="2025-12-08", deduct_fees=True, bar_fetcher=self._flat)
+            self.assertEqual(out["summary"]["total_financing_interest"], 5.83)
+            self.assertEqual(out["summary"]["total_fees"], official["total_fees"])
+
+    def test_half_cent_rounding_matches_trade_summary_in_both_modes(self):
+        # 500 股对应合计费用 21.095 元，1100 股对应合计利息 8.155 元。
+        for qty in (500, 1100):
+            uid = self._user(f"round{qty}")
+            self._batch(uid, [
+                {"side": "buy", "date": "2025-12-05", "price": 10, "quantity": qty, "financing_rate": 0.0699},
+                {"side": "sell", "date": "2025-12-08", "price": 10, "quantity": 200},
+                {"side": "sell", "date": "2025-12-09", "price": 10, "quantity": qty - 200},
+            ])
+            official = trades.compute_stats(uid, deduct_fees=True, fee_config=trades.DEFAULT_FEES)["summary"]
+            for mode in ("realized", "mtm"):
+                out = self._run(uid, mode=mode, end="2025-12-09", deduct_fees=True, bar_fetcher=self._flat)
+                trade = out["trades"][0]
+                self.assertEqual(trade["fees"], 21.10 if qty == 500 else 28.88)
+                self.assertEqual(trade["financing_interest"], 3.50 if qty == 500 else 8.16)
+                self.assertEqual(trade["legs"][1]["financing_interest"], 1.17)
+                self.assertEqual(trade["legs"][1]["fee"], 7.19)
+                for key in ("total_financing_interest", "total_fees", "total_pnl"):
+                    self.assertEqual(out["summary"][key], official[key], (qty, mode, key))
 
 
 class TestMarkToMarket(AnalysisTestCase):

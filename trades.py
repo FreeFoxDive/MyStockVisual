@@ -23,8 +23,11 @@ import math
 import re
 import secrets
 import sqlite3
+from bisect import bisect_right
+from collections import deque
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 # ── 路径与常量 ──
@@ -168,6 +171,7 @@ CREATE TABLE IF NOT EXISTS trades (
     exit_date    TEXT,                    -- YYYY-MM-DD
     entry_time   TEXT,                    -- 交易所当地时间 HH:MM 或 HH:MM:SS
     exit_time    TEXT,
+    financing_rate REAL,                  -- 单笔买入的融资年利率快照，NULL 为自有资金
     entry_reason TEXT NOT NULL,
     entry_note   TEXT,
     exit_reason  TEXT,                    -- open 时为空
@@ -231,6 +235,7 @@ CREATE TABLE IF NOT EXISTS trade_legs (
     quantity   INTEGER NOT NULL,
     date       TEXT NOT NULL,            -- YYYY-MM-DD
     time       TEXT,                     -- HH:MM[:SS], 可选; 用于同日内正T/反T排序
+    financing_rate REAL,                 -- 仅融资买入有值，卖出按融资买入先后自动还款
     reason     TEXT,                     -- 该腿理由 (自由文本)
     note       TEXT,
     created_at TEXT NOT NULL,
@@ -363,6 +368,7 @@ DEFAULT_FEES = {
     "min_commission":        5.0,      # A股/ETF 每笔佣金起点 (元, 买卖各算)
     "stamp_duty_rate":       0.0005,   # 印花税 0.05% 仅卖出 (ETF 免征)
     "transfer_fee_rate":     0.00001,  # 过户费 0.001% 买卖双向
+    "financing_rate":        0.0699,   # 融资买入默认年利率 6.99%，仅录入时使用
     "reverse_repo_rates": {            # 国债逆回购 佣金率 (十万分之X → 小数)
         "1": 0.00001, "2": 0.00002, "3": 0.00003, "4": 0.00004,
         "7": 0.00005, "14": 0.00010, "28": 0.00020,
@@ -454,9 +460,12 @@ def init_db(db_path=None):
         # 迁移: 旧库 trades 表补逆回购计息天数列 (可空, 老数据零改动)
         if "repo_days" not in tcols:
             conn.execute("ALTER TABLE trades ADD COLUMN repo_days INTEGER")
+        if "financing_rate" not in {r[1] for r in conn.execute("PRAGMA table_info(trade_legs)")}:
+            conn.execute("ALTER TABLE trade_legs ADD COLUMN financing_rate REAL")
         for col, decl in (
             ("entry_time", "TEXT"),
             ("exit_time", "TEXT"),
+            ("financing_rate", "REAL"),
             ("atr_n", "REAL"),
             ("ch_entry_date", "TEXT"),
             ("batch_basis_key", "TEXT"),
@@ -549,12 +558,22 @@ def classify_symbol(symbol):
     return ("stock", None)
 
 
-def _calc_fee_detail(trade, fees, side="closed"):
+def fee_cents(value):
+    """费用内部保留四位，展示和汇总统一按十进制四舍五入到分。"""
+    return float(Decimal(str(round(value, 4))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def pnl_cents(value, financed):
+    """融资买入即便当日还清也按手续费规则取分，普通交易沿用原口径。"""
+    return fee_cents(value) if financed else round(value, 2)
+
+
+def _calc_fee_detail(trade, fees, side="closed", *, as_of=None):
     """计算单笔交易费用明细, fees 为已合并默认值的费率 dict。
 
     side="closed": 完整往返 (买入+卖出佣金 / 印花税 / 双向过户费);
-    side="open":   仅买入侧 (买入佣金+最低佣金 / 买入过户费), 无卖出佣金/印花税。
-    返回 dict: buy_comm/sell_comm/stamp/transfer/total (元)。
+    side="open":   买入侧费用和截至 as_of（默认北京时间今天）的融资利息。
+    返回 dict: buy_comm/sell_comm/stamp/transfer/financing_interest/total (元)。
     """
     kind, tenor = classify_symbol(trade["symbol"])
     buy_amt = trade["entry_price"] * trade["quantity"]
@@ -592,12 +611,17 @@ def _calc_fee_detail(trade, fees, side="closed"):
         stamp = 0.0 if kind == "etf" else sell_amt * fees.get("stamp_duty_rate", 0.0)
         sell_transfer = sell_amt * fees.get("transfer_fee_rate", 0.0)
 
+    interest = 0.0
+    if trade.get("financing_rate") is not None:
+        schedule = FinancingSchedule(trade_legs_for_calculation(trade))
+        interest = schedule.accrued(as_of or trade.get("exit_date") or _today_iso())
     return {
         "buy_comm": round(buy_comm, 4),
         "sell_comm": round(sell_comm, 4),
         "stamp": round(stamp, 4),
         "transfer": round(buy_transfer + sell_transfer, 4),
-        "total": round(buy_comm + sell_comm + stamp + buy_transfer + sell_transfer, 4),
+        "financing_interest": interest,
+        "total": round(buy_comm + sell_comm + stamp + buy_transfer + sell_transfer + interest, 4),
     }
 
 
@@ -646,6 +670,17 @@ def _calc_side_fees(symbol, side, price, quantity, fees):
     }
 
 
+def _financing_rate(value):
+    """交易表用 NULL 区分自有资金，0% 仍算融资买入。账户默认值必须为数值。"""
+    try:
+        rate = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("融资年利率无效") from None
+    if isinstance(value, bool) or not math.isfinite(rate) or rate < 0:
+        raise ValueError("融资年利率须为非负有限数")
+    return rate
+
+
 def _clean_fees(config):
     """校验并规范化费率配置; 非法值抛 ValueError。仅保留 DEFAULT_FEES 中已知键。"""
     if not isinstance(config, dict):
@@ -667,6 +702,8 @@ def _clean_fees(config):
         return f
 
     clean = {}
+    if "financing_rate" in config:
+        clean["financing_rate"] = _financing_rate(config["financing_rate"])
     for key in ("commission_rate_stock", "commission_rate_etf", "commission_rate_hk",
                 "stamp_duty_rate", "transfer_fee_rate"):
         v = _num(key)
@@ -1732,6 +1769,28 @@ def _ordered_batch_legs(legs):
     return ordered
 
 
+def _financing_time_warning(legs):
+    """只检查影响还款顺序的成交。相关笔全部留空时按笔序核算。"""
+    days = {}
+    for number, leg in enumerate(legs, 1):
+        days.setdefault(leg["date"], []).append((number, leg))
+    for day in sorted(days):
+        entries = days[day]
+        financed = [(i, leg) for i, leg in entries
+                    if leg["side"] == "buy" and leg.get("financing_rate") is not None]
+        if not financed:
+            continue
+        sold = any(leg["side"] == "sell" for _, leg in entries)
+        # 当日无卖出时，融资买入之间的顺序仍决定后续分批还款的本金。
+        relevant = entries if sold else financed
+        missing = [str(i) for i, leg in relevant if not leg.get("time")]
+        if missing and len(missing) < len(relevant):
+            reason = "融资买入和卖出" if sold else "多笔融资买入"
+            return (f"{day} 同日有{reason}，部分成交时间缺失，无法确定还款顺序。"
+                    f"请补齐第{'、'.join(missing)}笔的成交时间。")
+    return None
+
+
 def _reject_future_date(date_str, label="日期"):
     """未来日返回错误文案，否则 None。"""
     if date_str > _today_iso():
@@ -2092,6 +2151,14 @@ def _clean_batch(data, existing=None, *, weekly=False):
         time_str, err = _clean_trade_time(leg.get("time"), f"第{leg_no}笔时间")
         if err:
             return None, err
+        rate = leg.get("financing_rate")
+        if rate is not None:
+            if side != "buy":
+                return None, f"第{leg_no}笔卖出不能设置融资年利率"
+            try:
+                rate = _financing_rate(rate)
+            except ValueError as exc:
+                return None, f"第{leg_no}笔{exc}"
         if side == "buy":
             has_buy = True
         legs.append({
@@ -2100,6 +2167,7 @@ def _clean_batch(data, existing=None, *, weekly=False):
             "quantity": qty,
             "date": date_str,
             "time": time_str,
+            "financing_rate": rate,
             "reason": s(leg.get("reason")) or None,
             "note": s(leg.get("note")) or None,
             "_leg_no": leg_no,
@@ -2107,6 +2175,12 @@ def _clean_batch(data, existing=None, *, weekly=False):
 
     if not has_buy:
         return None, "批次交易至少需要一笔买入"
+
+    # 校验、提示按第 1 到第 N 笔，未提交明细的局部更新允许保留旧记录。
+    if data.get("legs") is not None:
+        warning = _financing_time_warning(legs[::-1])
+        if warning:
+            return None, warning
 
     try:
         from market import get_daily_bars
@@ -2170,6 +2244,8 @@ def _clean_batch(data, existing=None, *, weekly=False):
 def _clean(data, existing=None, *, user_id=None):
     """合并并规范化字段。返回 (clean_dict, error_msg)。"""
     ttype = data.get("type") or (existing or {}).get("type") or "simple"
+    if ttype != "simple" and data.get("financing_rate") is not None:
+        return None, "融资年利率只能设置在单笔买入或批次买入明细上"
     if ttype == "reverse_repo":
         return _clean_reverse_repo(data, existing)
     if ttype not in ("simple", "batch"):
@@ -2193,7 +2269,7 @@ def _clean(data, existing=None, *, user_id=None):
     if existing:
         merged.update(existing)
     for k, v in data.items():
-        if v is not None or k in ("model_id", "entry_time", "exit_time", "atr_n") or k in _RISK_KEYS:
+        if v is not None or k in ("model_id", "entry_time", "exit_time", "atr_n", "financing_rate") or k in _RISK_KEYS:
             merged[k] = v
 
     def s(v):
@@ -2214,8 +2290,15 @@ def _clean(data, existing=None, *, user_id=None):
         entry_price = float(merged.get("entry_price"))
     except (TypeError, ValueError):
         return None, "买入价无效"
-    if entry_price <= 0:
+    if not math.isfinite(entry_price) or entry_price <= 0:
         return None, "买入价必须大于 0"
+
+    rate = merged.get("financing_rate")
+    if rate is not None:
+        try:
+            rate = _financing_rate(rate)
+        except ValueError as exc:
+            return None, str(exc)
 
     try:
         quantity = int(merged.get("quantity"))
@@ -2262,6 +2345,7 @@ def _clean(data, existing=None, *, user_id=None):
         "quantity": quantity,
         "entry_date": entry_date,
         "entry_time": entry_time,
+        "financing_rate": rate,
         "entry_reason": entry_reason,
         "entry_note": entry_note,
         "model_id": model_id,
@@ -2336,7 +2420,7 @@ def attach_batch_legs(conn, rows):
         group = ids[start:start + 500]
         placeholders = ",".join("?" for _ in group)
         for leg in conn.execute(
-            "SELECT trade_id,id,side,price,quantity,date,time,reason,note FROM trade_legs "
+            "SELECT trade_id,id,side,price,quantity,date,time,financing_rate,reason,note FROM trade_legs "
             f"WHERE trade_id IN ({placeholders}) ORDER BY trade_id,id", group
         ):
             item = _leg_from_row(leg)
@@ -2348,7 +2432,7 @@ def _get_legs(trade_id):
     conn = get_conn()
     try:
         rows = conn.execute(
-            "SELECT id, side, price, quantity, date, time, reason, note "
+            "SELECT id, side, price, quantity, date, time, financing_rate, reason, note "
             "FROM trade_legs WHERE trade_id=? ORDER BY id",
             (trade_id,),
         ).fetchall()
@@ -2357,12 +2441,87 @@ def _get_legs(trade_id):
         conn.close()
 
 
-def _batch_metrics(symbol, legs, fee_config):
+def trade_legs_for_calculation(row):
+    """统一普通交易的核算顺序，保留批次原始笔序供编辑器显示。"""
+    if row.get("type") == "batch":
+        return _ordered_batch_legs(row["legs"])
+    legs = [dict(side="buy", price=row["entry_price"], quantity=row["quantity"],
+                 date=row["entry_date"], financing_rate=row.get("financing_rate"))]
+    if row.get("status") == "closed" and row.get("exit_date"):
+        legs.append(dict(side="sell", price=row["exit_price"], quantity=row["quantity"],
+                         date=row["exit_date"]))
+    return legs
+
+
+class FinancingSchedule:
+    """按买入顺序归还融资股数。偿还日结息与历日累计计息共用同一组本金变化。
+
+    settled 与核算顺序逐笔对应，仅卖出日结清对应数量的利息。
+    _points 记录已结清利息、当轮累计的本金×年利率×天数及未偿本金×年利率。
+    按十进制累计，结息或查询时才除以 360，避免分拆同日卖出改变计息结果。
+    """
+
+    @staticmethod
+    def _interest(weighted_days):
+        return (weighted_days / 360).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+    def __init__(self, ordered_legs):
+        self.settled = [0.0] * len(ordered_legs)
+        self._points = []
+        lots = deque()
+        settled_base = weighted_days = annual = repaid_days = Decimal(0)
+        for i, leg in enumerate(ordered_legs):
+            buy = leg["side"] == "buy"
+            if (buy and leg.get("financing_rate") is None) or (not buy and not lots):
+                continue
+            day = date.fromisoformat(leg["date"]).toordinal()
+            if self._points:
+                weighted_days += (day - self._points[-1][0]) * annual
+            qty = leg["quantity"]
+            if buy:
+                per_share = Decimal(str(leg["price"])) * Decimal(str(leg["financing_rate"]))
+                lots.append((day, per_share, qty))
+                annual += qty * per_share
+            else:
+                before = self._interest(repaid_days)
+                while lots and qty > 0:
+                    start, per_share, remaining = lots.popleft()
+                    paid = min(qty, remaining)
+                    repaid_days += (day - start) * paid * per_share
+                    annual -= paid * per_share
+                    qty -= paid
+                    if paid < remaining:
+                        lots.appendleft((start, per_share, remaining - paid))
+                # 逐笔取累计结息的差值，避免多次小额还款的舍入误差相加。
+                repaid = self._interest(repaid_days)
+                self.settled[i] = float(repaid - before)
+                if not lots:
+                    # 本金还清时锁定四位结息额，避免未显示的小数尾差影响下一次融资。
+                    settled_base += repaid
+                    weighted_days = annual = repaid_days = Decimal(0)
+            self._points.append((day, settled_base, weighted_days, annual))
+
+    def accrued(self, day):
+        """截至指定日期（不含当日）的累计利息，含已还款部分。"""
+        if not self._points:
+            return 0.0
+        ordinal = date.fromisoformat(day).toordinal()
+        idx = bisect_right(self._points, ordinal, key=lambda point: point[0])
+        if not idx:
+            return 0.0
+        start, settled_base, weighted_days, annual = self._points[idx - 1]
+        return float(settled_base + self._interest(weighted_days + (ordinal - start) * annual))
+
+
+def _batch_metrics(symbol, legs, fee_config, *, as_of=None):
     """批次交易滚动盈亏/费用 (移动加权平均, 卖出不改变均价)。
 
     legs 为腿列表 (含 id 可选)。返回:
       pnl / return_pct / fees / cost / total_buy_amt / total_sell_amt /
       net_qty / avg_cost / cost_price / first_date / last_date / fee_breakdown
+      position_cost: 剩余持仓的总成本，不将展示均价乘回股数。
+      valuation: 未平仓时已结算的盈亏和本轮净支出，供实时行情估值。
+      closed_cycle_pnl: 按核算顺序记录清仓笔下标和该轮净盈亏，供量化回放对齐。
 
     口径说明 (与 simple 路径的差异, 有意为之):
       - pnl        = 已实现毛盈亏 - 费用。
@@ -2374,6 +2533,13 @@ def _batch_metrics(symbol, legs, fee_config):
         仅作"平均买入价"展示用, 勿当作移动加权成本。
     """
     legs = _ordered_batch_legs(legs)
+    financing = None
+    if fee_config and any(leg.get("financing_rate") is not None for leg in legs):
+        financing = FinancingSchedule(legs)
+    closed_cycle_pnl = {}
+    closed_interest = closed_net = 0.0
+    cycle_gross = cycle_fees = 0.0
+    seen_financing = cycle_financed = False
     held = 0
     cost_total = 0.0
     realized = 0.0
@@ -2385,13 +2551,22 @@ def _batch_metrics(symbol, legs, fee_config):
     first_date = None
     last_date = None
 
-    for leg in legs:
+    def pnl_components(interest):
+        # 首次融资买入前沿用自有资金的整批口径。之后各轮独立计算，含当天还清的融资。
+        if not seen_financing:
+            return 0.0, realized - round(fees, 4)
+        cycle_interest = round(interest - closed_interest, 4)
+        return closed_net, cycle_gross - round(cycle_fees + cycle_interest, 4)
+
+    for index, leg in enumerate(legs):
         p = leg["price"]
         q = leg["quantity"]
         d = leg["date"]
         first_date = d if first_date is None else min(first_date, d)
         last_date = d if last_date is None else max(last_date, d)
         if leg["side"] == "buy":
+            if financing and leg.get("financing_rate") is not None:
+                seen_financing = cycle_financed = True
             cost_total += p * q
             held += q
             total_buy_amt += p * q
@@ -2400,13 +2575,16 @@ def _batch_metrics(symbol, legs, fee_config):
             if q > held:
                 raise ValueError("卖出数量超过当前持仓")
             avg = cost_total / held if held else 0.0
-            realized += (p - avg) * q
+            gross = (p - avg) * q
+            realized += gross
+            cycle_gross += gross
             held -= q
             cost_total = held * avg
             total_sell_amt += p * q
         if fee_config:
             f = _calc_side_fees(symbol, leg["side"], p, q, fee_config)
             fees += f["total"]
+            cycle_fees += f["total"]
             if leg["side"] == "buy":
                 bd["buy_comm"] += f["comm"]
             else:
@@ -2414,9 +2592,31 @@ def _batch_metrics(symbol, legs, fee_config):
             bd["stamp"] += f["stamp"]
             bd["transfer"] += f["transfer"]
 
-    fees = round(fees, 4)
-    pnl = round(realized - fees, 2)
+        if held == 0:
+            # 清仓后锁定当轮盈亏。即使同日重新买入，也不能将尾差挪给下一轮。
+            accrued = financing.accrued(d) if financing else 0.0
+            settled, current = pnl_components(accrued)
+            net = round(settled + pnl_cents(current, cycle_financed), 2)
+            closed_cycle_pnl[index] = round(net - closed_net, 2)
+            closed_interest, closed_net = accrued, net
+            cycle_gross = cycle_fees = 0.0
+            cycle_financed = False
+
+    interest = financing.accrued(as_of or _today_iso()) if financing and held else closed_interest
+    pnl = closed_net
+    valuation = None
+    if held:
+        settled, current = pnl_components(interest)
+        pnl = round(settled + fee_cents(current), 2)
+        # 按市值减净支出计算本轮盈亏，避免已实现部分和浮盈分别取分。
+        valuation = {"settled_pnl": settled, "net_outlay": round(cost_total - current, 4)}
+    fees = round(fees + interest, 4)
     return {
+        "closed_cycle_pnl": closed_cycle_pnl,
+        "position_cost": cost_total,
+        "valuation": valuation,
+        # 未平仓时前端还要叠加精确浮盈，两部分合并后再取位。
+        "gross_pnl": realized if held else round(realized, 4),
         "pnl": pnl,
         "return_pct": round(pnl / total_buy_amt * 100, 2) if total_buy_amt else None,
         "fees": fees,
@@ -2434,6 +2634,7 @@ def _batch_metrics(symbol, legs, fee_config):
             "sell_comm": round(bd["sell_comm"], 4),
             "stamp": round(bd["stamp"], 4),
             "transfer": round(bd["transfer"], 4),
+            "financing_interest": interest,
             "total": fees,
         },
     }
@@ -2487,7 +2688,7 @@ def _t_stats(legs, start=None, end=None):
     }
 
 
-def _trade_metrics(trade_row, fee_config=None, deduct_fees=True):
+def _trade_metrics(trade_row, fee_config=None, deduct_fees=True, *, as_of=None):
     """归一化单笔交易指标 (simple / batch / reverse_repo 的单一数据源)。
 
     返回 {pnl, return_pct, fees, cost, fee_breakdown, t_stats, legs}。
@@ -2524,8 +2725,12 @@ def _trade_metrics(trade_row, fee_config=None, deduct_fees=True):
         if legs is None:
             legs = _get_legs(t["id"])
         cfg = fee_config if (deduct_fees and fee_config) else None
-        m = _batch_metrics(t["symbol"], legs, cfg)
+        m = _batch_metrics(t["symbol"], legs, cfg, as_of=as_of)
         return {
+            "closed_cycle_pnl": m["closed_cycle_pnl"],
+            "position_cost": m["position_cost"],
+            "valuation": m["valuation"],
+            "gross_pnl": m["gross_pnl"],
             "pnl": m["pnl"],
             "return_pct": m["return_pct"],
             "fees": m["fees"],
@@ -2537,7 +2742,7 @@ def _trade_metrics(trade_row, fee_config=None, deduct_fees=True):
             "legs": legs,
         }
 
-    # simple 路径: 与历史口径逐位一致
+    # 单笔买卖
     pnl = None
     return_pct = None
     fees = 0.0
@@ -2545,14 +2750,15 @@ def _trade_metrics(trade_row, fee_config=None, deduct_fees=True):
     cost = t["entry_price"] * t["quantity"]
     if t["status"] == "closed" and t["exit_price"] is not None:
         if fee_config and deduct_fees:
-            detail = _calc_fee_detail(t, fee_config, "closed")
+            detail = _calc_fee_detail(t, fee_config, "closed", as_of=as_of)
             fees = detail["total"]
-        pnl = round((t["exit_price"] - t["entry_price"]) * t["quantity"] - fees, 2)
+        pnl = pnl_cents((t["exit_price"] - t["entry_price"]) * t["quantity"] - fees,
+                        detail is not None and t.get("financing_rate") is not None)
         if cost:
             return_pct = round(pnl / cost * 100, 2)
     elif t["status"] == "open" and fee_config and deduct_fees:
-        # 持仓: 仅买入侧费用, 浮盈亏由前端 (现价-买入价)*数量 - fees 计算
-        detail = _calc_fee_detail(t, fee_config, "open")
+        # 持仓: 买入侧费用和已计利息，浮盈亏由前端 (现价-买入价)*数量 - fees 计算
+        detail = _calc_fee_detail(t, fee_config, "open", as_of=as_of)
         fees = detail["total"]
 
     return {
@@ -2574,6 +2780,10 @@ def _row_to_dict(row, fee_config=None):
     d["return_pct"] = m["return_pct"]
     d["fees"] = m["fees"]
     d["fee_breakdown"] = m["fee_breakdown"]
+    if fee_config and d["fee_breakdown"]:
+        detail = d["fee_breakdown"]
+        detail["total_display"] = fee_cents(detail["total"])
+        detail["financing_interest_display"] = fee_cents(detail.get("financing_interest", 0.0))
     d["cost"] = m["cost"]
     if m.get("cost_price") is not None:
         d["cost_price"] = m["cost_price"]
@@ -2583,6 +2793,13 @@ def _row_to_dict(row, fee_config=None):
         d["tenor"] = m.get("tenor")
     if m["legs"] is not None:
         d["legs"] = m["legs"]
+        d["gross_pnl"] = m["gross_pnl"]
+        if m["valuation"] is not None:
+            d["position_cost"] = m["position_cost"]
+            d["valuation"] = m["valuation"]
+        warning = _financing_time_warning(m["legs"])
+        if warning:
+            d["financing_time_warning"] = warning
         d["t_stats"] = m["t_stats"]
         d["total_buy_qty"] = m["total_buy_qty"]
     return d
@@ -2708,7 +2925,7 @@ def list_trades(user_id, filters=None, fee_config=None, *, chart=False):
     """查询交易记录，返回 (records, total)。filters: status/symbol/q/from/to/model_id/limit/offset。
 
     model_id: 空不加条件; 'none'/'null' 匹配未关联模型; 正整数精确匹配。
-    fee_config 非空时按费率扣佣计算单笔盈亏 (平仓=完整往返, 持仓=仅买入侧)。
+    fee_config 非空时计入已发生交易费用和累计融资利息。
     """
     filters = filters or {}
     columns = ", ".join(_CHART_TRADE_FIELDS) if chart else "*"
@@ -2798,12 +3015,12 @@ def _clamp_int(v, lo, hi, default):
 def _insert_legs(conn, trade_id, legs):
     now = _now_iso()
     conn.executemany(
-        "INSERT INTO trade_legs(trade_id, side, price, quantity, date, time, reason, note, "
-        "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO trade_legs(trade_id, side, price, quantity, date, time, financing_rate, reason, note, "
+        "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         [
             (
                 trade_id, leg["side"], leg["price"], leg["quantity"], leg["date"],
-                leg.get("time"), leg.get("reason"), leg.get("note"), now, now,
+                leg.get("time"), leg.get("financing_rate"), leg.get("reason"), leg.get("note"), now, now,
             )
             for leg in legs
         ],
@@ -2841,8 +3058,8 @@ def try_create_trade(user_id, data):
             "INSERT INTO trades(user_id, symbol, name, status, entry_price, exit_price, "
             "quantity, entry_date, exit_date, entry_reason, entry_note, exit_reason, "
             "exit_note, model_id, type, take_profit, stop_loss, breakeven, atr_n, repo_days, "
-            "entry_time, exit_time, ch_entry_date, batch_basis_key, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "entry_time, exit_time, financing_rate, ch_entry_date, batch_basis_key, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 user_id, clean["symbol"], clean["name"], clean["status"],
                 clean["entry_price"], clean["exit_price"], clean["quantity"],
@@ -2851,7 +3068,7 @@ def try_create_trade(user_id, data):
                 clean["model_id"], clean.get("type", "simple"),
                 clean.get("take_profit"), clean.get("stop_loss"), clean.get("breakeven"),
                 clean.get("atr_n"), clean.get("repo_days"),
-                clean.get("entry_time"), clean.get("exit_time"),
+                clean.get("entry_time"), clean.get("exit_time"), clean.get("financing_rate"),
                 clean.get("ch_entry_date"), clean.get("batch_basis_key"),
                 now, now,
             ),
@@ -2887,7 +3104,7 @@ def try_update_trade(user_id, tid, data):
             "quantity=?, entry_date=?, exit_date=?, entry_reason=?, entry_note=?, "
             "exit_reason=?, exit_note=?, model_id=?, type=?, "
             "take_profit=?, stop_loss=?, breakeven=?, atr_n=?, repo_days=?, entry_time=?, exit_time=?, "
-            "ch_entry_date=?, batch_basis_key=?, updated_at=? "
+            "financing_rate=?, ch_entry_date=?, batch_basis_key=?, updated_at=? "
             "WHERE id=? AND user_id=?",
             (
                 clean["symbol"], clean["name"], clean["status"], clean["entry_price"],
@@ -2897,7 +3114,7 @@ def try_update_trade(user_id, tid, data):
                 clean.get("type", "simple"),
                 clean.get("take_profit"), clean.get("stop_loss"), clean.get("breakeven"),
                 clean.get("atr_n"), clean.get("repo_days"),
-                clean.get("entry_time"), clean.get("exit_time"),
+                clean.get("entry_time"), clean.get("exit_time"), clean.get("financing_rate"),
                 clean.get("ch_entry_date"), clean.get("batch_basis_key"),
                 _now_iso(), tid, user_id,
             ),
@@ -2949,21 +3166,27 @@ def _win_rate(wins, losses):
     return round(wins / denom * 100, 2) if denom else None
 
 
+def fee_summary(total_fees, financing_interest):
+    """合计已包含利息，汇总和明细共用分位展示规则。"""
+    return {"total_fees": fee_cents(total_fees), "total_financing_interest": fee_cents(financing_interest)}
+
+
 def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=None):
     """统计 closed 交易 (按 exit_date 过滤 [start,end]) 的盈亏/胜率/分桶序列/按股票汇总。
 
-    deduct_fees=True 且传入 fee_config 时, 每笔 pnl 扣除交易费用 (佣金/印花税/过户费)。
+    deduct_fees=True 且传入 fee_config 时, 每笔 pnl 扣除交易费用及融资利息。
     """
     conn = get_conn()
     try:
         conn.execute("BEGIN")
-        open_rows = conn.execute(
-            "SELECT symbol, name, entry_price, quantity, take_profit, stop_loss, "
+        open_rows = [dict(r) for r in conn.execute(
+            "SELECT id, type, symbol, name, entry_price, quantity, take_profit, stop_loss, "
             "breakeven, model_id "
             "FROM trades WHERE user_id=? AND status='open' AND type != 'reverse_repo' "
             "ORDER BY entry_date",
             (user_id,),
-        ).fetchall()
+        )]
+        attach_batch_legs(conn, open_rows)
         open_count = len(open_rows)
         weekly = _weekly_models(conn, user_id)
         where = " WHERE user_id=?"
@@ -2989,6 +3212,8 @@ def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=N
             "symbol": r["symbol"],
             "name": r["name"],
             "entry_price": r["entry_price"],
+            "position_cost": (_batch_metrics(r["symbol"], r["legs"], None)["position_cost"]
+                              if r["type"] == "batch" else r["entry_price"] * r["quantity"]),
             "quantity": r["quantity"],
             "take_profit": r["take_profit"],
             "stop_loss": r["stop_loss"],
@@ -3004,6 +3229,7 @@ def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=N
         t = dict(r)
         m = _trade_metrics(t, fee_config=fee_config, deduct_fees=deduct_fees)
         t["fees"] = m["fees"]
+        t["financing_interest"] = (m["fee_breakdown"] or {}).get("financing_interest", 0.0)
         t["pnl"] = m["pnl"]
         t["cost"] = m["cost"]
         t["return_pct"] = m["return_pct"] if m["return_pct"] is not None else 0.0
@@ -3087,7 +3313,7 @@ def compute_stats(user_id, start=None, end=None, deduct_fees=False, fee_config=N
         "avg_loss": round(avg_loss, 2) if avg_loss is not None else None,
         "profit_factor": round(profit_factor, 2) if profit_factor is not None else None,
         "avg_holding_days": avg_holding_days,
-        "total_fees": round(sum(t["fees"] for t in trades), 2),
+        **fee_summary(sum(t["fees"] for t in trades), sum(t["financing_interest"] for t in trades)),
         "deduct_fees": deduct_fees,
         "t_stats": summary_t_stats,
         "repo_income": round(repo_income, 2),
