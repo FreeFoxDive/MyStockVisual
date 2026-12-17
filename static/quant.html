@@ -43,6 +43,7 @@ td.sym a.sym-link:hover, td.sym a.sym-link:hover .code { text-decoration: underl
 
 /* 过滤栏 */
 .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+.filter-bar select { min-width: 0; max-width: 100%; }
 .filter-bar input[type="date"] { width: 150px; }
 .filter-bar .grow { flex: 1; }
 .date-range { display: flex; align-items: center; gap: 4px; }
@@ -74,6 +75,8 @@ td.sym a.sym-link:hover, td.sym a.sym-link:hover .code { text-decoration: underl
   #main-view { padding: 14px 12px; }
   .filter-bar > * { flex: 1 1 auto; }
   .filter-bar #f-iq { width: 100% !important; flex-basis: 100%; }
+  .filter-bar .date-range { flex: 1 1 100%; min-width: 0; }
+  .filter-bar .date-range input { flex: 1; min-width: 0; padding-inline: 6px; }
 }
 </style>
 <script src="/js/theme.js"></script>
@@ -94,7 +97,7 @@ td.sym a.sym-link:hover, td.sym a.sym-link:hover .code { text-decoration: underl
 <body>
 
 <!-- ═══════════════ 顶栏 ═══════════════ -->
-<div id="toolbar">
+<div id="toolbar" class="account-toolbar">
   <span class="title">📊 量化管理</span>
   <button onclick="location.href='/trades.html'" title="返回交易记录">← 交易记录</button>
   <button onclick="location.href='/admin.html'" title="用户管理">👥 用户管理</button>
@@ -270,7 +273,9 @@ async function checkAuth() {
     const data = await api('/api/auth/me');
     if (!data.is_admin) { location.href = '/trades.html'; return; }
     state.user = { username: data.username, is_admin: data.is_admin };
-    document.getElementById('toolbar-user').textContent = '👤 ' + state.user.username;
+    const user = document.getElementById('toolbar-user');
+    user.textContent = '👤 ' + state.user.username;
+    user.title = state.user.username;
     document.getElementById('btn-logout').style.display = '';
     document.getElementById('main-view').style.display = '';
     await Promise.all([loadModels(), loadIgnoreReasons()]);
@@ -525,19 +530,21 @@ function renderIgnores() {
 }
 
 function openIgnoreModal(id) {
+  resetIgnoreLookup();
   const t = id ? state.ignores.find(x => x.id === id) : null;
   ignoreModalTargetId = id || null;
   state.selectedSymbol = t ? { symbol: t.symbol, name: t.name } : null;
+  originalIgnorePrice = t ? { symbol: t.symbol, value: t.current_price ?? '' } : null;
+  ignorePriceEdited = false;
   document.getElementById('ignore-modal-title').textContent = id ? '编辑信号忽视记录' : '新增信号忽视记录';
   document.getElementById('i-symbol-input').value = t ? `${t.name} (${t.symbol})` : '';
-  hideSymbolDropdown();
   renderIgnoreModelSelect(t ? t.model_id : null);
   document.getElementById('i-reason').value = t ? (t.reason || '') : '';
   document.getElementById('i-reason-note').value = t ? (t.reason_note || '') : '';
   const dateEl = document.getElementById('i-signal-date');
   dateEl.max = todayISO();
   dateEl.value = t ? t.signal_date : todayISO();
-  for (const [id2, v] of [['i-current-price', t && t.current_price], ['i-take-profit', t && t.take_profit],
+  for (const [id2, v] of [['i-current-price', originalIgnorePrice?.value], ['i-take-profit', t && t.take_profit],
                           ['i-breakeven', t && t.breakeven], ['i-stop-loss', t && t.stop_loss]]) {
     document.getElementById(id2).value = (v === null || v === undefined) ? '' : v;
   }
@@ -546,21 +553,38 @@ function openIgnoreModal(id) {
 }
 
 function closeIgnoreModal() {
+  resetIgnoreLookup();
   VisualDialog.close('ignore-modal-mask');
   ignoreModalTargetId = null;
+  originalIgnorePrice = null;
   state.selectedSymbol = null;
 }
 
 // 搜索补全
 let ignoreSearchTimer = null;
-function onIgnoreSymbolInput() {
+let ignoreLookupSeq = 0;
+let originalIgnorePrice = null;
+let ignorePriceEdited = false;
+function resetIgnoreLookup() {
+  ++ignoreLookupSeq;
   clearTimeout(ignoreSearchTimer);
-  const q = document.getElementById('i-symbol-input').value.trim();
+  hideSymbolDropdown();
+  // 回填价和自动报价都属于原标的。仅保留本次开窗后手动填写的值。
+  if (!ignorePriceEdited) document.getElementById('i-current-price').value = '';
+}
+
+function onIgnoreSymbolInput() {
+  resetIgnoreLookup();
+  state.selectedSymbol = null;
+  const input = document.getElementById('i-symbol-input');
+  const q = input.value.trim();
+  if (!q) return;
+  const seq = ignoreLookupSeq;
   ignoreSearchTimer = setTimeout(async () => {
-    if (!q) { hideSymbolDropdown(); return; }
+    if (seq !== ignoreLookupSeq || document.activeElement !== input) return;
     try {
       const data = await api('/api/search?q=' + encodeURIComponent(q));
-      renderSymbolDropdown(data.results || []);
+      if (seq === ignoreLookupSeq && document.activeElement === input) renderSymbolDropdown(data.results || []);
     } catch (e) { /* 忽略搜索错误 */ }
   }, 200);
 }
@@ -580,22 +604,33 @@ function hideSymbolDropdown() {
 }
 
 function selectSymbol(el) {
+  resetIgnoreLookup();
   const symbol = el.getAttribute('data-symbol');
   const name = el.getAttribute('data-name');
   state.selectedSymbol = { symbol, name };
   document.getElementById('i-symbol-input').value = `${name} (${symbol})`;
-  hideSymbolDropdown();
   prefillCurrentPrice(symbol);
+}
+
+function onIgnorePriceInput() {
+  ignorePriceEdited = true;
+  if (state.selectedSymbol) ++ignoreLookupSeq;  // 用户主动清空也不再自动补回
 }
 
 /** 现价预填: 快照取不到就留空, 不阻塞录入 (纯便利功能) */
 async function prefillCurrentPrice(symbol) {
   const input = document.getElementById('i-current-price');
-  if (input.value) return;
+  if (ignorePriceEdited || input.value) return;
+  if (originalIgnorePrice?.symbol === symbol) {
+    input.value = originalIgnorePrice.value;
+    return;
+  }
+  const seq = ignoreLookupSeq;
   try {
     const q = await api('/api/quote?symbol=' + encodeURIComponent(symbol));
+    if (seq !== ignoreLookupSeq || state.selectedSymbol?.symbol !== symbol || input.value) return;
     const px = q && q.last_price;
-    if (px != null && Number.isFinite(Number(px)) && !input.value) input.value = Number(px);
+    if (px != null && Number.isFinite(Number(px))) input.value = Number(px);
   } catch (e) { /* 忽略 */ }
 }
 
@@ -667,7 +702,14 @@ function bindEnter(id, fn) {
 }
 
 document.getElementById('i-symbol-input').addEventListener('input', onIgnoreSymbolInput);
-document.getElementById('i-symbol-input').addEventListener('blur', () => setTimeout(hideSymbolDropdown, 150));
+document.getElementById('i-symbol-input').addEventListener('blur', event => {
+  const input = event.target;
+  const seq = ignoreLookupSeq;
+  setTimeout(() => {
+    if (seq === ignoreLookupSeq && document.activeElement !== input) hideSymbolDropdown();
+  }, 150);
+});
+document.getElementById('i-current-price').addEventListener('input', onIgnorePriceInput);
 bindEnter('m-name', saveModel);
 
 // 初始化主题 (与其它页共享 visual-theme)
@@ -678,7 +720,10 @@ function applyHash() {
   const h = location.hash.replace('#', '');
   if (h === 'models' || h === 'ignores' || h === 'weekly-admin') {
     const el = document.getElementById(h);
-    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (el) {
+      el.style.scrollMarginTop = (document.getElementById('toolbar').offsetHeight + 12) + 'px';
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   }
 }
 

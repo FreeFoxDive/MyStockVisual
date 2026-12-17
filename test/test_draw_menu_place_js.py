@@ -161,7 +161,10 @@ class DrawMenuPlaceStaticTest(unittest.TestCase):
         self.assertIn("#draw-menu button:not(.dm-dot)", self.src)
         self.assertIn("width: clamp(18px, 1.6vw, 32px);", self.src)
         self.assertIn("min-width: 0; min-height: 0;", self.src)
-        self.assertIn("#draw-palette .dp-btn { width: 44px; height: 44px; flex-shrink: 0; }", self.src)
+        self.assertIn("#draw-palette .dp-btn { width: 44px; height: 44px; }", self.src)
+        # 矮屏鼠标设备也要能滚动到底，按钮不能被 flex 压扁。
+        self.assertRegex(self.src, r"#draw-palette \{[^}]*max-height: calc\(100% - 16px\);[^}]*overflow-y: auto;")
+        self.assertRegex(self.src, r"#draw-palette \.dp-btn \{[^}]*height: 30px;[^}]*flex-shrink: 0;")
         self.assertNotIn("#draw-menu button { min-width: 44px; min-height: 44px; }", self.src)
         self.assertIn("width: clamp(160px, 16vw, 250px);", self.src)
         self.assertIn("width: clamp(108px, 10vw, 150px);", self.src)

@@ -191,6 +191,111 @@ assert.equal(placePolyLabel([50,50,59,50], 6, P, ctx, 12, []), null);
         subprocess.run(["node", "-e", script], check=True)
 
 
+@unittest.skipUnless(shutil.which("node"), "需要 node 才能验证折线提示")
+class PolyExtremePreviewTest(unittest.TestCase):
+    def test_draft_continuation_and_moved_handle(self):
+        src = INDEX_HTML.read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(src, name) for name in (
+            "activePolyExtreme", "polyContinuationEndpoint", "rebaseDrawingDraft",
+        )) + r"""
+const assert = require('node:assert/strict'), Drawings = require(process.argv[1]);
+const bars = Array.from({length: 12}, (_, i) => ({
+  date: '2026-10-01 10:' + String(i).padStart(2,'0'), high: 12, low: 8,
+}));
+bars[7].high = 14; bars[4].low = 7;
+const context = () => ({bars, n:bars.length, dateMap: Drawings.buildDateIndexMap(bars, '1m'), historicalWindow:true});
+const line = Drawings.createDrawing('poly', [9,13,11].map((price,i) =>
+  Drawings.polyPointFromIdx(2 + i * 3.5, price, context())));
+function getSelected() { return line; }
+const pointer = {idx:6, price:10}, dr = { _hover:pointer, _pointer:pointer };
+const STATE = {draw:dr};
+const hint = () => {
+  const h = activePolyExtreme(dr, context());
+  return h && {idx:h.idx,price:h.price,kind:h.kind};
+};
+const high = {idx:7, price:14, kind:'high'}, low = {idx:4, price:7, kind:'low'};
+assert.equal(hint(), null);
+dr.draft = {tool:'poly', pts:[{idx:2, price:9}]};
+assert.deepEqual(hint(), high);
+dr.draft.pts.push({idx:5.9,price:8});
+pointer.idx = 6.2;
+assert.equal(hint(), null, 'freehand same-bar draft will be vertical after placement');
+dr.draft.pts.pop();
+pointer.idx = 11.25;
+assert.deepEqual(hint(), high, 'right half of the last candle is available');
+dr.draft.pts.push({idx:11.25,price:9});
+pointer.idx = 6;
+assert.deepEqual(hint(), high, 'right half is also valid as the previous point');
+dr.draft.pts.pop();
+pointer.idx = 11.5;
+assert.equal(hint(), null, 'the first future slot has no preview');
+pointer.idx = 6;
+dr._hover = null;
+assert.equal(hint(), null, 'frozen pointer must not leave a hint');
+dr._hover = pointer;
+dr.draft = {tool:'poly', drawingId:line.id, fromStart:true, pts:[]};
+assert.deepEqual(hint(), high);
+dr.draft.fromStart = false;
+assert.deepEqual(hint(), low);
+dr.draft.pts.push(Drawings.polyPointFromIdx(11.25, 9, context()));
+assert.equal(hint(), null, 'an undated fractional forecast anchor stays in the future');
+dr.draft.pts.pop();
+dr.draft.pts.push(line.points[0]);
+assert.deepEqual(hint(), high);
+bars.unshift({...bars[0], date:'2026-10-01 09:59'});
+rebaseDrawingDraft(1);
+assert.deepEqual(hint(), {...high,idx:8}, 'prepend reprojects both the pointer and the dated anchor');
+dr.draft = null;
+dr.drag = {id:line.id, ptIdx:1};
+assert.equal(hint(), null);
+dr.drag.moved = true;
+assert.deepEqual(hint(), {...high,idx:8});
+line.points[1].p = 10;
+assert.equal(hint(), null, 'no turning point');
+line.points[1].p = 8;
+assert.deepEqual(hint(), {...low,idx:5});
+line.points[0].t = '2026-09-30 14:59';
+assert.equal(hint(), null, 'unloaded neighbor');
+"""
+        subprocess.run(["node", "-e", script, str(_VISUAL_DIR / "static/js/drawings.js")], check=True)
+
+    def test_price_label_and_leader_avoid_obstacles(self):
+        src = INDEX_HTML.read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(src, name) for name in (
+            "visitDrawingCandleBounds", "drawingLabelFits", "placePolyExtreme",
+        )) + r"""
+const assert = require('node:assert/strict'), Drawings = require(process.argv[1]);
+const P = {x:i=>20+20*i, idxAt:x=>(x-20)/20, y:p=>160-p, grid:{left:0,right:160,top:0,bottom:160}};
+const bars = Array.from({length:7}, ()=>({high:100,low:50,open:90,close:60}));
+const ctx = {bars,n:bars.length};
+const at = (kind, occupied=[], neighbors=[]) => placePolyExtreme({
+  idx:3,price:bars[3][kind],kind,point:{idx:3,price:140},neighbors,
+},44,P,ctx,12,occupied);
+assert.deepEqual(at('high'),{x:80,y:45});
+assert.deepEqual(at('low'),{x:80,y:125});
+const clear = at('high',[],[{idx:2.2,price:70}]);
+assert.ok(clear && clear.x>80, 'shift out of the active segment');
+const touch = at('high', [
+  {left:5,right:155,top:-7,bottom:21}, {left:66,right:94,top:46,bottom:74}
+]);
+assert.ok(touch && touch.y-8>=21 && touch.lead[1]<46, 'fits between touch readout and circle');
+bars[2].high = 145;
+const shift = at('high');
+assert.ok(shift.x>80 && shift.lead[0]===80 && shift.lead[2]===80);
+assert.equal(at('high',[{left:79,right:81,top:0,bottom:55}]),null,'blocked leader');
+assert.equal(at('low',[P.grid]),null);
+bars[3].high = 146;
+const beside = at('high');
+assert.ok(beside.lead && beside.y >= 8 && beside.y < P.y(146), 'side label near top stays in grid');
+assert.equal(at('high',[P.grid]),null);
+bars[3].high = 158;
+assert.equal(at('high'),null,'never clip at top');
+bars[3].low = -1;
+assert.equal(at('low'),null,'offscreen candle tip');
+"""
+        subprocess.run(["node", "-e", script, str(_VISUAL_DIR / "static/js/drawings.js")], check=True)
+
+
 class DrillRectTitleTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能验证矩形标题避让")
     def test_title_avoids_candles_and_zhongshu(self):

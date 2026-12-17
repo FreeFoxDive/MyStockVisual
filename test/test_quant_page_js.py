@@ -136,9 +136,156 @@ class QuantPageStaticTest(unittest.TestCase):
 
     def test_symbol_search_debounced(self):
         body = _extract_fn(self.src, "onIgnoreSymbolInput")
-        self.assertIn("clearTimeout", body)
+        self.assertIn("resetIgnoreLookup()", body)
+        self.assertIn("clearTimeout", _extract_fn(self.src, "resetIgnoreLookup"))
         self.assertIn("}, 200)", body, "搜索必须防抖")
         self.assertIn("/api/search?q=", body)
+
+
+@unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
+class IgnoreSymbolLookupTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        src = QUANT_HTML.read_text(encoding="utf-8")
+        cls.script = "\n".join(_extract_fn(src, name) for name in (
+            "escHtml", "openIgnoreModal", "closeIgnoreModal", "saveIgnore", "numOrEmpty",
+        )) + "\n" + src[src.index("let ignoreSearchTimer"):src.index("function numOrEmpty")] + """
+const state = {ignores: [{id: 1, symbol: 'A', name: 'A', current_price: 12,
+                          model_id: 3, signal_date: '2026-01-01', reason: '测试'}]};
+let ignoreModalTargetId, timer;
+const fields = {};
+function el(id) {
+  return fields[id] ||= {get value() {return this.text ?? '';}, set value(v) {this.text = String(v);},
+                         classList: {add() { this.open = true; }, remove() { this.open = false; }}};
+}
+const input = el('i-symbol-input'), price = el('i-current-price'), menu = el('i-symbol-dropdown');
+const document = {getElementById: el, activeElement: input};
+const VisualDialog = {open() {}, close() {}, beginSave() {return true;}};
+function renderIgnoreModelSelect(id) {el('i-model').value = id ?? '';}
+async function loadIgnores() {}
+function todayISO() { return '2026-01-01'; }
+function setTimeout(fn) { return timer = fn; }
+function clearTimeout() { timer = null; }
+const pending = [];
+function api(path, options) { return new Promise(resolve => pending.push({path, options, resolve})); }
+function type(text) { input.value = text; onIgnoreSymbolInput(); }
+function pick(symbol) { selectSymbol({getAttribute: () => symbol}); }
+async function answer(i, value) { pending[i].resolve(value); await Promise.resolve(); }
+"""
+
+    def _run(self, body):
+        proc = subprocess.run(["node", "-e", self.script + "\n(async () => {" + body + "})();"],
+                              capture_output=True, check=True, text=True, encoding="utf-8")
+        return json.loads(proc.stdout)
+
+    def test_edit_requires_reselection_and_ignores_out_of_order_searches(self):
+        out = self._run("""
+openIgnoreModal(1);
+type('B');
+await saveIgnore();
+const invalid = [state.selectedSymbol, el('ignore-modal-err').textContent, pending.length];
+const b = timer();
+type('C');
+const c = timer();
+await answer(1, {results: [{name: 'C', symbol: 'C'}]});
+await c;
+await answer(0, {results: [{name: 'B', symbol: 'B'}]});
+await b;
+const html = menu.innerHTML;
+pick('C');
+console.log(JSON.stringify({invalid, html, price: price.value, paths: pending.map(p => p.path)}));
+""")
+        self.assertEqual(out["invalid"], [None, "请先搜索并选择股票", 0])
+        self.assertIn('data-symbol="C"', out["html"])
+        self.assertNotIn('data-symbol="B"', out["html"])
+        self.assertEqual(out["price"], "", "改选后不能继续使用原记录的现价")
+        self.assertEqual(out["paths"], ["/api/search?q=B", "/api/search?q=C", "/api/quote?symbol=C"])
+
+    def test_edit_switch_uses_new_quote_in_put_even_if_previous_quote_arrives_last(self):
+        out = self._run("""
+openIgnoreModal(1);
+const original = price.value;
+type('A'); pick('A');
+const same = [price.value, pending.length];
+type('B'); pick('B');
+type('C'); pick('C');
+const cleared = price.value;
+await answer(1, {last_price: 33});
+await answer(0, {last_price: 22});
+const save = saveIgnore();
+const {path, options} = pending[2];
+const body = JSON.parse(options.body);
+await answer(2, {});
+await save;
+console.log(JSON.stringify({original, same, cleared, path, method: options.method,
+  symbol: body.symbol, price: body.current_price, lookups: pending.slice(0, 2).map(p => p.path)}));
+""")
+        self.assertEqual(out, {
+            "original": "12", "same": ["12", 0], "cleared": "",
+            "path": "/api/signal-ignores/1", "method": "PUT", "symbol": "C", "price": 33,
+            "lookups": ["/api/quote?symbol=B", "/api/quote?symbol=C"],
+        })
+
+    def test_edit_pending_quote_saves_empty_price_and_manual_input_wins(self):
+        out = self._run("""
+openIgnoreModal(1);
+type('B'); pick('B');
+const save = saveIgnore();
+const body = JSON.parse(pending[1].options.body);
+await answer(1, {});
+await save;
+openIgnoreModal(1);
+price.value = '12'; onIgnorePriceInput();
+type('B'); pick('B');
+await answer(0, {last_price: 22});
+console.log(JSON.stringify([body.symbol, body.current_price, price.value, pending.length]));
+""")
+        self.assertEqual(out, ["B", "", "12", 2], "旧弹窗报价和换股均不应冲掉手填值")
+
+    def test_only_current_quote_can_fill_and_only_auto_price_can_be_cleared(self):
+        out = self._run("""
+openIgnoreModal();
+pick('A');
+type('B');
+pick('B');
+await answer(0, {last_price: 11});
+const stale = price.value;
+await answer(1, {last_price: 22});
+const filled = price.value;
+type('C');
+const cleared = price.value;
+pick('C');
+price.value = '35';
+onIgnorePriceInput();
+await answer(2, {last_price: 33});
+type('D');
+pick('D');
+console.log(JSON.stringify([stale, filled, cleared, price.value, pending.length]));
+""")
+        self.assertEqual(out, ["", "22", "", "35", 3])
+
+    def test_reopened_dialog_and_manual_clear_invalidate_pending_lookups(self):
+        out = self._run("""
+openIgnoreModal();
+type('A');
+const oldSearch = timer();
+closeIgnoreModal();
+openIgnoreModal();
+await answer(0, {results: [{name: 'A', symbol: 'A'}]});
+await oldSearch;
+const visible = menu.classList.open;
+pick('A');
+closeIgnoreModal();
+openIgnoreModal();
+pick('A');
+await answer(1, {last_price: 11});
+const stale = price.value;
+price.value = '7'; onIgnorePriceInput();
+price.value = ''; onIgnorePriceInput();
+await answer(2, {last_price: 12});
+console.log(JSON.stringify([visible, stale, price.value]));
+""")
+        self.assertEqual(out, [False, "", ""])
 
 
 class QuantPageBehaviorTest(unittest.TestCase):

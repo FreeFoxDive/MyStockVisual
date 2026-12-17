@@ -76,6 +76,35 @@ t = setup();
 t.el.setPointerCapture = () => { throw new Error('InvalidPointerId'); };
 assert.ok(!t.send('pointerdown').stopped);
 assert.deepEqual(t.log, []);
+
+// A quick move to the next polyline point must reach zrender even if the
+// pointer then stays still for the entire compatibility window.
+let now = 1000;
+Date.now = () => now;
+const mouse = {pointerType:'mouse'};
+t = setup();
+t.send('pointerdown', mouse);
+assert.ok(t.send('mousemove', {buttons:1}).stopped);
+t.send('pointerup', mouse);
+assert.ok(t.send('mouseup').stopped && t.send('click').stopped);
+now += 50;
+assert.ok(!t.send('mousemove', {buttons:0, clientX:230}).stopped);
+assert.ok(t.send('mousemove', {buttons:1}).stopped);
+assert.ok(t.send('mousemove', {sourceCapabilities:{firesTouchEvents:true}}).stopped);
+assert.deepEqual(t.log.map(e => e[0]), ['down','move','up']);
+for (const pointerType of ['touch','pen']) {
+  t.send('pointerdown', {pointerType});
+  t.send('pointerup', {pointerType});
+  now += 50;
+  for (const type of ['mousemove','mousedown','mouseup','click']) assert.ok(t.send(type).stopped);
+  now += 450;
+  assert.ok(!t.send('mousemove').stopped);
+}
+t.send('pointerdown', mouse);
+t.send('pointerup', mouse);
+t.send('pointerdown', mouse);
+t.send('pointercancel', mouse);
+assert.ok(t.send('mousemove').stopped, 'a cancellation is not a mouse release');
 process.stdout.write('ok');
 """, str(path)), 'ok')
 

@@ -25,7 +25,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple
 #main-view { padding: 18px 22px; max-width: 1240px; margin: 0 auto; }
 .cond-box { background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
 .cond-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; font-size: 13px; }
-.cond-row select, .cond-row input { padding: 5px 8px; border: 1px solid var(--input-border); border-radius: 4px; background: var(--input-bg); color: var(--text); font-size: 13px; }
+.cond-row select, .cond-row input { max-width: 100%; padding: 5px 8px; border: 1px solid var(--input-border); border-radius: 4px; background: var(--input-bg); color: var(--text); font-size: 13px; }
 .cond-row input[type=number] { width: 92px; }
 .cond-row input[type=text] { width: 120px; }
 .cond-row button:disabled, .cond-row select:disabled, .cond-row input:disabled { opacity: .5; cursor: not-allowed; }
@@ -51,8 +51,8 @@ button.primary { background: var(--btn-active); color: var(--btn-active-text); b
 #factor-rebuild:disabled { opacity: .5; cursor: not-allowed; }
 #run-meta { margin-top: 12px; font-size: 12px; color: var(--text-secondary); }
 .result-dates { display: block; color: var(--text-secondary); margin-top: 4px; }
-#hist-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--text-secondary); }
-#hist-row select { padding: 4px 8px; border: 1px solid var(--input-border); border-radius: 4px; background: var(--input-bg); color: var(--text); font-size: 12px; max-width: 380px; }
+#hist-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--text-secondary); }
+#hist-row select { padding: 4px 8px; border: 1px solid var(--input-border); border-radius: 4px; background: var(--input-bg); color: var(--text); font-size: 12px; min-width: 0; max-width: min(380px, 100%); }
 #filter-row { margin-top: 10px; font-size: 12px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 #filter-row button { padding: 3px 10px; border: 1px solid var(--input-border); border-radius: 999px; background: transparent; color: var(--text); font-size: 12px; cursor: pointer; }
 #filter-row button.on { background: var(--btn-active); color: var(--btn-active-text); border-color: var(--btn-active); }
@@ -72,6 +72,11 @@ td.sym a { color: var(--btn-active); text-decoration: none; }
 .count.full { color: var(--up-text); }
 .empty { text-align: center; color: var(--text-secondary); padding: 26px 0; }
 #err { display: none; color: var(--down-text); font-size: 13px; margin: 8px 0; }
+@media (max-width: 640px) {
+  #main-view { padding: 14px 12px; }
+  .cond-box { padding: 12px; }
+  #hist-row select { flex: 1 1 180px; }
+}
 </style>
 </head>
 <body>
@@ -123,12 +128,12 @@ td.sym a { color: var(--btn-active); text-decoration: none; }
       <button type="button" id="factor-rebuild" onclick="rebuildFactorsNow()">立即构建</button>
     </div>
     <div id="hist-row" style="display:none">
-      <span>历史</span>
+      <label for="hist-select">历史</label>
       <select id="hist-select" onchange="showRun(this.value)"></select>
       <button id="btn-load" onclick="loadRunConditions()">载入该次条件</button>
     </div>
   </div>
-  <div id="run-meta"></div>
+  <div id="run-meta" role="status"></div>
   <div id="filter-row" style="display:none"></div>
   <div class="table-wrap" id="result-wrap" style="display:none">
     <table>
@@ -156,9 +161,13 @@ let editingIndex = null;
 let composed = false;       // 用户是否动过条件框 (动过就不再被回显覆盖)
 let busy = false;           // 本人是否有排队/运行中的任务 (锁条件框)
 let pollFailures = 0;
+let statusRequestSeq = 0;
+let pollTimer = null;
 let runs = {};              // 任务摘要 (每次 status 重建, 不含 results)
 let runCache = {};          // 任务详情 (含 results), 按 id 缓存且不随轮询清空
 let displayId = null;       // 结果区当前展示的任务 id
+let runRequestSeq = 0;
+let pendingRun = null;      // 同一任务状态下的轮询共用正在加载的详情
 let hitFilter = null;       // 命中数筛选 (null = 全部)
 let factorDay = null;       // 因子库数据版本
 let factorStatus = null;    // 最近一次 /api/factors/status (重建确认框用)
@@ -343,7 +352,7 @@ function renderConds() {
 function setLocked(locked, hint) {
   busy = locked;
   ["cond-mode", "cond-metric", "cond-op", "cond-value", "cond-value2", "cond-text",
-   "btn-add", "btn-cancel-edit", "btn-run", "cond-price"].forEach(id => {
+   "btn-add", "btn-cancel-edit", "btn-run", "cond-price", "btn-load"].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.disabled = locked;
   });
@@ -451,6 +460,7 @@ function renderRun(run) {
   if (!run) {
     meta.textContent = "";
     meta.title = "";
+    liveQuotes.setSymbols([]);
     document.getElementById("result-wrap").style.display = "none";
     document.getElementById("filter-row").style.display = "none";
     return;
@@ -470,18 +480,33 @@ function renderRun(run) {
   renderFilterRow(run);
   renderResults(run.results, run);
 }
-async function showRun(id) {
-  displayId = id == null || id === "" ? null : Number(id);
-  if (displayId == null) return;
-  let full = runCache[displayId];
+async function showRun(id, fromStatus = false) {
+  const runId = id == null || id === "" ? null : Number(id);
+  const status = runs[runId]?.status;
+  let full = runCache[runId];
+  if (fromStatus && !full && runId === displayId && pendingRun?.id === runId && pendingRun.status === status) return;
+  const seq = ++runRequestSeq;
+  pendingRun = null;
+  if (!fromStatus || runId !== displayId || !full) hitFilter = null;
+  displayId = runId;
+  if (runId == null) { renderRun(null); return; }
   if (!full) {
+    pendingRun = { id: runId, status };
+    renderRun(null);
+    const meta = document.getElementById("run-meta");
+    meta.textContent = "正在加载选股结果…";
     try {
       // 服务端每次都整份解析结果 JSON, 分页循环会把同一份解析十几遍; 页面要全量筛选, 一次取完
-      full = await api("/api/screener/runs/" + displayId + "?limit=3000");
-      runCache[displayId] = full;
-    } catch (e) { showErr(e.message || String(e)); return; }
+      full = await api("/api/screener/runs/" + runId + "?limit=3000");
+      if (seq !== runRequestSeq || displayId !== runId) return;
+      runCache[runId] = full;
+    } catch (e) {
+      if (seq === runRequestSeq && displayId === runId) meta.textContent = "加载失败：" + (e.message || String(e));
+      return;
+    } finally {
+      if (seq === runRequestSeq) pendingRun = null;
+    }
   }
-  hitFilter = null;
   renderRun(full);
 }
 
@@ -644,26 +669,28 @@ async function submitScan(request) {
       body: request });
     if (!r.ok) { document.getElementById("prog-wrap").style.display = "none"; showErr(r.error || "启动失败"); return; }
     composed = false;
-    displayId = null;
+    // 提交已确认。即使首次状态查询超时，也不能再显示旧任务或接受其迟到的详情。
+    ++runRequestSeq;
+    pendingRun = null;
+    displayId = r.run_id;
     hitFilter = null;
-    await refreshStatus();
-    if (r.from_cache) {
+    renderRun(null);
+    document.getElementById("hist-row").style.display = "none";
+    document.getElementById("prog-fill").style.width = "0%";
+    document.getElementById("scan-hint").textContent = "";
+    setLocked(true, `任务 #${r.run_id} 已提交，正在确认状态…`);
+    if (r.from_cache) document.getElementById("btn-stop").style.display = "none";
+    const status = await pollStatus(true);
+    if (status && r.from_cache) {
       document.getElementById("scan-hint").textContent =
         `同日同条件已扫过，直接复用结果（命中 ${r.n_results} 只）`
         + (r.truncated ? "（已达单次上限截断）" : "");
-      return;
     }
-    pollStatus();
   } catch (e) { showErr(e.message || e); }
 }
 async function stopScan() {
   try { await api("/api/screener/stop", { method: "POST" }); } catch (e) { /* ignore */ }
-  await refreshStatus();
-}
-async function refreshStatus() {
-  const s = await api("/api/screener/status");
-  applyStatus(s);
-  return s;
+  await pollStatus();
 }
 function applyStatus(s) {
   const active = s.active;
@@ -702,22 +729,30 @@ function applyStatus(s) {
     document.getElementById("cond-mode").value = s.current.mode || "and";
   }
 
-  if (active) displayId = active.id;
-  else if (!displayId || !runs[displayId]) displayId = s.current ? s.current.id : null;
+  // 进度跟随扫描任务，结果保留仍在列表中的历史选择，避免每轮重建历史表格和订阅。
+  const nextId = runs[displayId] ? displayId : source?.id;
+  if (nextId === source?.id || !runCache[nextId]) showRun(nextId, true);
   fillHistory(active, s.recent || []);
-  if (displayId == null) renderRun(null);
-  else if (runCache[displayId]) renderRun(runCache[displayId]);
-  else showRun(displayId);
 }
-async function pollStatus() {
+// 主动刷新和定时轮询共用序号。只有最新请求能改状态、安排重试或继续轮询。
+async function pollStatus(reportError = false) {
+  const seq = ++statusRequestSeq;
+  clearTimeout(pollTimer);
+  pollTimer = null;
   try {
     const s = await api("/api/screener/status");
+    if (seq !== statusRequestSeq) return;
     pollFailures = 0;
     applyStatus(s);
-    if (s.active) { setTimeout(pollStatus, 1500); return; }
+    if (s.active) pollTimer = setTimeout(pollStatus, 1500);
+    return s;
   } catch (e) {
+    if (seq !== statusRequestSeq) return;
     pollFailures += 1;
-    setTimeout(pollStatus, Math.min(1500 * pollFailures, 15000));
+    pollTimer = setTimeout(pollStatus, Math.min(1500 * pollFailures, 15000));
+    if (reportError) {
+      document.getElementById("scan-hint").textContent = `扫描状态读取失败，正在重试…（${e.message || e}）`;
+    }
   }
 }
 
@@ -745,6 +780,7 @@ VisualMarketStore.watch(() => VisualMarketStore.store.last, (change) => {
   });
 });
 
+VisualTheme.syncButton('btn-theme');
 document.getElementById("cond-metric").addEventListener("change", syncInputs);
 renderConds();
 
@@ -757,8 +793,7 @@ renderConds();
     } catch (e) { isAdmin = false; }
     await loadMetrics();
     await refreshFactorBar();
-    const s = await refreshStatus();
-    if (s.active) pollStatus();
+    await pollStatus();
   } catch (e) { /* ignore */ }
 })();
 </script>

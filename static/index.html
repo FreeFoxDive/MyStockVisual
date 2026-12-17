@@ -1038,18 +1038,19 @@ body {
 #draw-palette {
   position: absolute; left: 8px; top: 8px; z-index: 30;
   display: flex; flex-direction: column; gap: 2px;
+  max-height: calc(100% - 16px); overflow-y: auto; overscroll-behavior: contain;
   background: var(--bg-panel, rgba(128,128,128,.12));
   border: 1px solid var(--border); border-radius: 6px;
   padding: 4px; box-shadow: 0 2px 8px rgba(0,0,0,.18);
 }
 #draw-palette .dp-btn {
-  width: 30px; height: 30px; border: none; border-radius: 4px;
+  width: 30px; height: 30px; flex-shrink: 0; border: none; border-radius: 4px;
   background: transparent; color: var(--text); font-size: 15px;
   cursor: pointer; line-height: 1; display: flex; align-items: center; justify-content: center;
 }
 #draw-palette .dp-btn:hover { background: rgba(128,128,128,.22); }
 #draw-palette .dp-btn.active { background: #e6a23c; color: #fff; }
-#draw-palette .dp-sep { height: 1px; margin: 3px 2px; background: var(--border); }
+#draw-palette .dp-sep { height: 1px; flex-shrink: 0; margin: 3px 2px; background: var(--border); }
 #draw-palette .dp-btn.toggled { background: rgba(64,158,255,.25); color: #409eff; }
 #draw-menu, #draw-box-menu {
   position: absolute; z-index: 31; display: none;
@@ -1081,9 +1082,9 @@ body {
 #draw-zhongshu-list { min-height: 0; overflow-y: auto; }
 #draw-zhongshu-scroll-hint { color: var(--text-secondary); }
 @media (any-pointer: coarse) {
-  #draw-palette { max-height: calc(100% - 16px); overflow-y: auto; touch-action: pan-y; }
+  #draw-palette { touch-action: pan-y; }
   /* 左侧工具条保持 44px: 它是常驻列, 不横铺在线条上 */
-  #draw-palette .dp-btn { width: 44px; height: 44px; flex-shrink: 0; }
+  #draw-palette .dp-btn { width: 44px; height: 44px; }
   /* 设置条随视口缩放。2.2vw 在约 1180px (11 寸横屏) 被下限夹到 28px,
      约 2000px 起顶到 44px, 4K 触屏仍是原来的尺寸。 */
   #draw-menu { gap: clamp(3px, 0.5vw, 6px); padding: clamp(4px, 0.45vw, 6px) clamp(4px, 0.6vw, 8px); }
@@ -1687,7 +1688,7 @@ const STATE = {
     draft: null,         // 新画线 {tool, pts, need}；续画 {tool, drawingId, fromStart, pts: 持久化锚点}
     drag: null,          // 手柄拖拽 {id, ptIdx, before}
     suggest: null,       // 修正建议 {forId, points, touches}
-    _hover: null,        // 单点工具 (水平线/垂直线) 的悬停点 {idx, price} (已过磁吸)
+    _hover: null,        // 主图内的悬停点 {idx, price} (已过磁吸)，用于单点预览与折线提示
     _zhongshuPointer: null, // 中枢悬停使用原始像素位置
     _hoverBoxes: [],     // 画线层本帧绘制的文字占位
     _priceEdit: null,    // 数值编辑会话 {id, before} (before=打开前的锚点快照, Esc 还原用)
@@ -8664,8 +8665,12 @@ function hexToRgba(hex, alpha) {
   return `rgba(${(v >> 16) & 255},${(v >> 8) & 255},${v & 255},${alpha})`;
 }
 
-function paintHandle(c2, x, y, color, active = false) {
+function paintHandle(c2, x, y, color, active = false, blockers) {
   if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  if (blockers) {
+    const r = Drawings.HANDLE_R + (active ? 6 : 2);
+    blockers.push({ left: x - r, right: x + r, top: y - r, bottom: y + r });
+  }
   if (active) {
     c2.beginPath();
     c2.arc(x, y, Drawings.HANDLE_R + 5, 0, Math.PI * 2);
@@ -9899,7 +9904,7 @@ function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTi
   }
   if (selected) {
     Drawings.handlesOf(d, P, ctx, g).forEach((h, i) => {
-      if (h) paintHandle(c2, h.x, h.y, color, d.type === 'poly' && STATE.draw.selectedPoint === i);
+      if (h) paintHandle(c2, h.x, h.y, color, d.type === 'poly' && STATE.draw.selectedPoint === i, ctx.extremeBlockers);
     });
   }
 }
@@ -9967,6 +9972,166 @@ function polyContinuationPoints(d, draft) {
   return draft.fromStart ? draft.pts.slice().reverse().concat(d.points) : d.points.concat(draft.pts);
 }
 
+// 草稿跟手点是槽位，续画和拖动的节点按日期锚定。只在本帧解析，不把提示写入草稿。
+function activePolyExtreme(dr, ctx) {
+  // 移出主图会保留 _pointer 以冻结预览线，此时不应继续标价。
+  if (!dr._hover || !dr._pointer) return null;
+  const { draft, drag } = dr;
+  // 已落下的无日期节点属于预测区，不能像草稿的指针那样取整回末根。
+  const anchor = p => ({ idx: p.t == null ? undefined : Drawings.polyAnchorIdx(p, ctx), price: p.p });
+  let point, neighbors;
+  if (draft?.tool === 'poly') {
+    point = dr._pointer;
+    let last = draft.pts.at(-1);
+    if (draft.drawingId) {
+      const d = getSelected();
+      if (d?.id !== draft.drawingId) return null;
+      last = anchor(last || polyContinuationEndpoint(d, draft.fromStart));
+    }
+    // 新落点与 pointFromIdx 一致，不能把同一根 K 线上的竖段当成斜段。
+    if (!last || (draft.drawingId ? last.idx : Math.round(last.idx)) === Math.round(point.idx)) return null;
+    neighbors = [last];
+  } else {
+    if (!drag?.moved) return null;
+    const d = getSelected(), i = drag.ptIdx;
+    if (d?.type !== 'poly' || d.id !== drag.id || !d.points[i]) return null;
+    point = anchor(d.points[i]);
+    neighbors = [d.points[i - 1], d.points[i + 1]].filter(Boolean).map(anchor);
+  }
+  const extreme = Drawings.polyExtreme(ctx.bars, point, neighbors);
+  return extreme && { ...extreme, point, neighbors };
+}
+
+// 只试影线上/下方的近邻空位。左右挪字时让短引线仍对准蜡烛，字与引线都要避让。
+function placePolyExtreme(extreme, textWidth, P, ctx, candleWidth, occupied) {
+  const x = P.x(extreme.idx), y = P.y(extreme.price), grid = P.grid;
+  if (!(x >= grid.left && x <= grid.right && y >= grid.top && y <= grid.bottom)) return null;
+  const sign = extreme.kind === 'high' ? -1 : 1;
+  const half = textWidth / 2 + 3;
+  const lines = extreme.neighbors.map(n =>
+    [P.x(extreme.point.idx), P.y(extreme.point.price), P.x(n.idx), P.y(n.price)]);
+  const fits = box => drawingLabelFits(box, P, ctx, candleWidth, occupied)
+    && !lines.some(line => Drawings.clipSeg(...line, box));
+  // 29px 可让文字与短引线恰好排在触屏读数和指示圈之间。
+  for (const distance of [15, 25, 29, 36]) {
+    const cy = y + sign * distance;
+    for (const offset of [0, half - 3, 3 - half]) {
+      const cx = x + offset;
+      const box = { left: cx - half, right: cx + half, top: cy - 8, bottom: cy + 8 };
+      if (!fits(box)) continue;
+      if (!offset && distance === 15) return { x: cx, y: cy };
+      const end = cy - sign * 9, start = end - sign * 4;
+      const lead = { left: x - 1, right: x + 1, top: Math.min(start, end), bottom: Math.max(start, end) };
+      if (fits(lead)) {
+        return { x: cx, y: cy, lead: [x, start, x, end] };
+      }
+    }
+  }
+  // 波峰/波谷靠近边缘时，字可移到旁边，仍留在高点上方或低点下方。
+  const room = sign < 0 ? y - grid.top : grid.bottom - y;
+  if (room >= 13 && room < 23) {
+    const cy = y + sign * (room - 8);
+    for (const side of [1, -1]) {
+      const cx = x + side * (half + 16);
+      const box = { left: cx - half, right: cx + half, top: cy - 8, bottom: cy + 8 };
+      const x1 = x + side * 8, x2 = x + side * 15, y1 = y + sign * 3;
+      const lead = { left: Math.min(x1, x2) - 1, right: Math.max(x1, x2) + 1,
+        top: Math.min(y1, cy) - 1, bottom: Math.max(y1, cy) + 1 };
+      if (fits(box) && fits(lead)) {
+        return { x: cx, y: cy, lead: [x1, y1, x2, cy] };
+      }
+    }
+  }
+  return null;
+}
+
+// 只在本帧的提示文字能放下时标出对应 K 线。上下两端各画一段短括线，
+// 与影线留空，密集时按槽宽收窄。在画线层已有内容背后描边，手柄、读数仍在最前。
+function paintExtremeBar(c2, extreme, P, ctx, candleWidth, color, priceBoxes) {
+  const bar = ctx.bars[extreme.idx];
+  if (!(bar.high >= bar.low && bar.low > 0)) return;
+  const x = P.x(extreme.idx), top = P.y(bar.high) - 4, bottom = P.y(bar.low) + 4;
+  const step = Math.abs(P.x(1) - P.x(0));
+  const half = Math.min(step * 0.43, candleWidth / 2 + 3);
+  if (![x, top, bottom, half].every(Number.isFinite) || half <= 0) return;
+  const arm = Math.min(6, half, (bottom - top) / 4);
+  c2.save();
+  // 现价签和风控签在下层图表上，不能靠 destination-over 避让。
+  for (const box of priceBoxes) {
+    if (x - half - 2 >= box.right || top - 2 >= box.bottom || bottom + 2 <= box.top) continue;
+    c2.beginPath();
+    c2.rect(0, 0, P.W, P.H);
+    c2.rect(box.left, box.top, box.right - box.left, box.bottom - box.top);
+    c2.clip('evenodd');
+  }
+  c2.globalCompositeOperation = 'destination-over';
+  c2.lineJoin = c2.lineCap = 'round';
+  c2.setLineDash([]);
+  c2.beginPath();
+  for (const y of [top, bottom]) {
+    const inner = y === top ? y + arm : y - arm;
+    c2.moveTo(x - half, inner);
+    c2.lineTo(x - half, y);
+    c2.lineTo(x + half, y);
+    c2.lineTo(x + half, inner);
+  }
+  c2.strokeStyle = color;
+  c2.lineWidth = 1.6;
+  c2.stroke();
+  c2.globalAlpha = 0.22;
+  c2.lineWidth = 4;
+  c2.stroke();
+  // 同色蜡烛上也能沿边辨认整根 K 线，内部保持透明。
+  if (half > 2) {
+    c2.globalAlpha = 0.5;
+    c2.lineWidth = 1;
+    c2.strokeRect(x - half, top, half * 2, bottom - top);
+  }
+  c2.restore();
+}
+
+function paintPolyExtreme(c2, extreme, P, ctx, hoverBoxes) {
+  const occupied = ctx.extremeBlockers.concat(hoverBoxes);
+  // 两个浮层和画线画布同属 chart-wrap，使用相同的 CSS 像素坐标。
+  for (const id of ['draw-palette', 'draw-menu']) {
+    const el = document.getElementById(id);
+    if (!el.offsetWidth) continue;
+    const left = el.offsetLeft, top = el.offsetTop;
+    occupied.push({ left: left - 3, top: top - 3, right: left + el.offsetWidth + 3, bottom: top + el.offsetHeight + 3 });
+  }
+  c2.save();
+  c2.font = '10px monospace';
+  const priceBoxes = [];
+  for (const key of Object.keys(STATE._tagSlots || {})) {
+    const slot = STATE._tagSlots[key];
+    if (slot.dropped || !Number.isFinite(slot.centerY)) continue;
+    const title = key === 'last' ? '现价' : (STATE.riskItems || RISK_ITEMS).find(it => it.key === key)?.label;
+    const width = c2.measureText((title || '风控价') + ' ' + fmtPrice3(slot.price)).width + 14;
+    priceBoxes.push({ left: P.grid.left, right: P.grid.left + width,
+      top: slot.centerY - TAG_PITCH / 2, bottom: slot.centerY + TAG_PITCH / 2 });
+  }
+  occupied.push(...priceBoxes);
+  const high = extreme.kind === 'high';
+  const label = (high ? '高 ' : '低 ') + fmtPrice3(extreme.price);
+  c2.font = 'bold 11px monospace';
+  const candleWidth = drawingCandleWidth(P);
+  const pos = placePolyExtreme(extreme, c2.measureText(label).width, P, ctx, candleWidth, occupied);
+  if (pos) {
+    const color = high ? C().up : C().down;
+    paintExtremeBar(c2, extreme, P, ctx, candleWidth, color, priceBoxes);
+    if (pos.lead) strokeSeg(c2, ...pos.lead, color, 1, []);
+    c2.textAlign = 'center';
+    c2.textBaseline = 'middle';
+    c2.lineWidth = 2;
+    c2.lineJoin = 'round';
+    c2.strokeStyle = C().bg;
+    c2.fillStyle = color;
+    c2.strokeText(label, pos.x, pos.y);
+    c2.fillText(label, pos.x, pos.y);
+  }
+  c2.restore();
+}
+
 function paintDraft(c2, P, ctx) {
   const draft = STATE.draw.draft;
   if (!draft) return;
@@ -9985,8 +10150,8 @@ function paintDraft(c2, P, ctx) {
       strokeSeg(c2, P.x(Drawings.polyAnchorIdx(previous, ctx)), P.y(previous.p),
         P.x(pointer.idx), P.y(pointer.price), d.style.color, d.style.width, []);
     }
-    pts.forEach(point => paintHandle(c2, P.x(Drawings.polyAnchorIdx(point, ctx)), P.y(point.p), d.style.color));
-    if (pointer) paintHandle(c2, P.x(pointer.idx), P.y(pointer.price), d.style.color);
+    pts.forEach(point => paintHandle(c2, P.x(Drawings.polyAnchorIdx(point, ctx)), P.y(point.p), d.style.color, false, ctx.extremeBlockers));
+    if (pointer) paintHandle(c2, P.x(pointer.idx), P.y(pointer.price), d.style.color, false, ctx.extremeBlockers);
     return;
   }
   const color = '#e6a23c';
@@ -10030,7 +10195,7 @@ function paintDraft(c2, P, ctx) {
     } else if (all.length >= 2) {
       strokeSeg(c2, P.x(all[0].idx), P.y(all[0].price), P.x(all[1].idx), P.y(all[1].price), color, 1, []);
     }
-    all.forEach(p => paintHandle(c2, P.x(p.idx), P.y(p.price), color));
+    all.forEach(p => paintHandle(c2, P.x(p.idx), P.y(p.price), color, false, ctx.extremeBlockers));
   }
 }
 
@@ -10079,6 +10244,9 @@ function _renderDrawingsNow() {
     return true;
   }
   if (STATE.draw.autoLines) refreshAutoLines(dctx);
+  positionDrawMenu();
+  const extreme = STATE.draw.enabled && activePolyExtreme(STATE.draw, dctx);
+  if (extreme) dctx.extremeBlockers = [];
   const { left, top, right, bottom } = P.grid;
   c2.save();
   try {
@@ -10100,12 +10268,12 @@ function _renderDrawingsNow() {
     paintTagLayer(c2, tags, P, hoverBoxes);
     if (rectTitles.length) paintDrillRectTitles(c2, rectTitles, P, dctx, regions, hoverBoxes);
     if (STATE.draw._touchPreview) paintTouchGuide(c2, P, dctx);
+    if (extreme) paintPolyExtreme(c2, extreme, P, dctx, hoverBoxes);
     if (STATE.draw.boxDrag || STATE.draw.boxSelected) paintDrawBox(c2, P, dctx);
   } finally {
     c2.restore();
   }
   if (STATE.draw._zhongshuPointer) refreshZhongshuTooltip();
-  positionDrawMenu();
   positionSuggestBox();   // 建议浮框同样跟着状态走: 采纳/撤销后一帧内自愈收起
   if (typeof positionPriceInput === 'function') positionPriceInput();   // 改价时线在动, 数值框跟着让开
   return true;
@@ -10194,6 +10362,10 @@ function paintTouchGuide(c2, P, ctx) {
   const w = c2.measureText(label).width + 16;
   const left = Math.max(0, Math.min(P.W - w, x - w / 2));
   const top = y - 66 >= P.grid.top ? y - 66 : y + 36;
+  ctx.extremeBlockers?.push(
+    { left: left - 1, right: left + w + 1, top: top - 1, bottom: top + 27 },
+    { left: x - 14, right: x + 14, top: y - 14, bottom: y + 14 }
+  );
   c2.fillStyle = C().bg; c2.fillRect(left, top, w, 26);
   c2.strokeRect(left, top, w, 26);
   c2.fillStyle = C().text; c2.fillText(label, left + 8, top + 17);
@@ -10267,6 +10439,7 @@ function onDrawMouseDown(e) {
     const point = Drawings.pointFromIdx(next.idx, next.price, info.ctx.dateMap, info.ctx.n);
     if (polyPointIsNear(idx, previous.p, Drawings.polyAnchorIdx(point, info.ctx), point.p, info.P)) return;
     pts.push(Drawings.newPolyNode(point));
+    dr._hover = null;
     redrawDrawings();
     return;
   }
@@ -10348,6 +10521,8 @@ function onDrawMouseDown(e) {
     if (dr.tool === 'poly' && lastPt && polyPointIsNear(lastPt.idx, lastPt.price, pt.idx, pt.price, info.P)) return;
     dr.draft.pts.push(pt);
   }
+  // 落点即结束本次定位，下一次移动才为新的一段显示提示。
+  if (dr.tool === 'poly') dr._hover = null;
   const need = dr.draft.need;
   if (dr.draft.pts.length >= need) {
     const isHline = dr.tool === 'hline';
@@ -10441,6 +10616,10 @@ function onDrawMouseMove(e) {
 
 function onDrawMouseUp(e) {
   const dr = STATE.draw;
+  if (dr.draft?.tool === 'poly' && dr._hover) {
+    dr._hover = null;
+    redrawDrawings();
+  }
   if (dr.boxDrag) {
     finishDrawBox(e);
     return;
@@ -10888,6 +11067,7 @@ async function onPaletteAction(id, btn) {
     redrawDrawings();
   } else if (id === 'hide') {
     dr.visible = !dr.visible;
+    if (dr.draft?.tool === 'poly') dr._hover = null;
     btn.classList.toggle('toggled', !dr.visible);
     // 画线整体隐藏: 选中的线也看不见了, 菜单/监控/数值框/建议浮框一并收起
     if (dr.visible) redrawDrawings(); else selectDrawing(null);

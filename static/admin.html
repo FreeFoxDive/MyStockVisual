@@ -9,8 +9,15 @@
 /* ═══════════════ 主视图 (页面专属) ═══════════════ */
 #main-view { padding: 20px 24px; max-width: 1200px; margin: 0 auto; }
 
-.section-title { font-size: 15px; font-weight: 700; margin: 26px 0 12px; display: flex; align-items: center; gap: 8px; scroll-margin-top: 70px; }
+.section-title { font-size: 15px; font-weight: 700; margin: 26px 0 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .section-title .bar { width: 4px; height: 16px; background: var(--btn-active); border-radius: 2px; }
+.factor-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.factor-actions label { cursor: pointer; font-size: 13px; white-space: nowrap; }
+#fac-status { overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  #main-view { padding: 14px 12px; }
+  .factor-actions { flex-basis: 100%; }
+}
 
 .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-card); }
 table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 600px; }
@@ -43,7 +50,7 @@ tr:hover td { background: var(--btn-hover); }
 <body>
 
 <!-- ═══════════════ 顶栏 ═══════════════ -->
-<div id="toolbar">
+<div id="toolbar" class="account-toolbar">
   <span class="title">⚙️ 管理后台</span>
   <button onclick="location.href='/trades.html'" title="返回交易记录">← 交易记录</button>
   <span class="spacer"></span>
@@ -71,11 +78,11 @@ tr:hover td { background: var(--btn-hover); }
   <div class="section-title" id="factors"><span class="bar"></span>因子库
     <span style="flex:1"></span>
     <span id="fac-updated" style="font-size:12px;color:var(--text-secondary)"></span>
-    <label style="cursor:pointer;font-size:13px;margin-right:8px">
-      <input type="checkbox" id="fac-auto" onchange="setFactorAuto(this.checked)"> 自动构建
-    </label>
-    <button onclick="rebuildFactors(false)">手动重建</button>
-    <button onclick="rebuildFactors(true)">强制重建</button>
+    <div class="factor-actions">
+      <label><input type="checkbox" id="fac-auto" onchange="setFactorAuto(this.checked)"> 自动构建</label>
+      <button onclick="rebuildFactors(false)">手动重建</button>
+      <button onclick="rebuildFactors(true)">强制重建</button>
+    </div>
   </div>
   <div class="hint" id="fac-status" style="font-size:13px;color:var(--text-secondary);margin-bottom:8px">加载中…</div>
   <div class="progress" id="fac-prog-wrap" style="display:none"><div class="fill" id="fac-prog-fill"></div></div>
@@ -162,7 +169,9 @@ async function checkAuth() {
     const data = await api('/api/auth/me');
     if (!data.is_admin) { location.href = '/trades.html'; return; }
     state.user = { username: data.username, is_admin: data.is_admin };
-    document.getElementById('toolbar-user').textContent = '👤 ' + state.user.username;
+    const user = document.getElementById('toolbar-user');
+    user.textContent = '👤 ' + state.user.username;
+    user.title = state.user.username;
     document.getElementById('btn-logout').style.display = '';
     document.getElementById('main-view').style.display = '';
     await loadUsers();
@@ -488,7 +497,10 @@ function applyHash() {
   const h = location.hash.replace('#', '');
   if (h === 'users') {
     const el = document.getElementById(h);
-    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (el) {
+      el.style.scrollMarginTop = (document.getElementById('toolbar').offsetHeight + 12) + 'px';
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   }
 }
 

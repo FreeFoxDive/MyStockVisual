@@ -335,6 +335,7 @@ class ChartBrowserTest(unittest.TestCase):
                 if symbol == "600002.SH":
                     for row in rows[1:-1]:
                         row[3:5] = [10.2, 9.8]
+                    rows[1][3] = 10.37  # 指针在第 6 根时，最高价在左边第 4 根。
                 return jsonify(symbol=symbol, name=symbol, period=request.args.get("period", "1d"),
                                fields=["date", "open", "close", "high", "low", "volume", "amount"],
                                warmup_closes=[10.1] * 249 if symbol == "600002.SH" else [],

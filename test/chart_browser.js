@@ -643,6 +643,120 @@ window.addEventListener('load', async () => {
         mouseMove(end, 1), mouseButton('mouseReleased', end)]);
     }
 
+    function extremeLabels() {
+      const labels = [], originalFill = canvas.fillText;
+      canvas.fillText = function(text, x, y) {
+        if (/^[高低] [\d.]+$/.test(text)) labels.push({text, x, y, color: this.fillStyle});
+        originalFill.call(this, text, x, y);
+      };
+      try { _renderDrawingsNow(); } finally { delete canvas.fillText; }
+      return labels;
+    }
+    const initialMagnet = STATE.draw.magnet, initialUndo = STATE.draw.undo.length;
+    setDrawTool('poly');
+    STATE.draw.magnet = false;
+    // 直接读取实际画线层，不主动调用重绘。否则会把上一帧残留的标记擦掉，掩盖问题。
+    const painted = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    function barCaps(idx, color = C().up) {
+      const P = drawMapper(), bar = drawCtx().bars[idx], dpr = window.devicePixelRatio || 1;
+      const x = Math.round(P.x(idx) * dpr);
+      // 第 7 根旁还有一条已保存的蓝色折线。只认提示色，避免把原线当成残留。
+      const rgb = color.match(/[0-9a-f]{2}/gi).map(c => parseInt(c, 16));
+      return [P.y(bar.high) - 4, P.y(bar.low) + 4].map(y => {
+        const data = canvas.getImageData(x - 1, Math.round(y * dpr) - 1, 3, 3).data;
+        return data.some((value, i) => i % 4 === 3 && value > 120
+          && rgb.every((channel, k) => Math.abs(data[i - 3 + k] - channel) <= 2));
+      });
+    }
+    // 一次原生输入序列覆盖松手后紧接的 mousemove，不能绕过 draw-input 去重。
+    await painted();
+    delete dom.setPointerCapture;
+    const start = coords(2, 9.4), peak = coords(7, 10.55);
+    await mouse([mouseMove(start), ...mouseClicks(start, 1), mouseMove(peak)]);
+    await painted();
+    assert(STATE.draw.draft?.pts.length === 1 && barCaps(7).every(Boolean),
+      'quick hover after release highlights the high bar without another move');
+    await mouse(mouseClicks(peak, 1));
+    await painted();
+    assert(STATE.draw.draft?.pts.length === 2 && !barCaps(7).some(Boolean), 'placing the node removes both caps');
+    await mouse([mouseMove(coords(8, 9.55))]);
+    await painted();
+    assert(barCaps(8, C().down).every(Boolean) && !barCaps(7).some(Boolean), 'only the current low bar is highlighted');
+    key('Escape');
+    await painted();
+    assert(!barCaps(8, C().down).some(Boolean), 'undoing the last draft node leaves no highlight');
+    key('Escape');
+    dom.setPointerCapture = () => {};
+    clickPoint(2, 9.4);
+    assert(!extremeLabels().length, 'first point alone has no hint');
+    const hover = (i, p) => onDrawMouseMove({offsetX: drawMapper().x(i), offsetY: drawMapper().y(p)});
+    hover(5, 10.55);
+    await painted();
+    assert(barCaps(1).every(Boolean) && !barCaps(5).some(Boolean),
+      'mark the actual high four candles away, not the bar under the pointer');
+    hover(7, 10.55);
+    await painted();
+    assert(!barCaps(1).some(Boolean) && barCaps(7).every(Boolean), 'changing candidate removes the previous mark');
+    const highs = extremeLabels();
+    assert(highs.length === 1 && highs[0].text === '高 10.2' && highs[0].y < drawMapper().y(10.2),
+      'one nearby high above the wick: ' + JSON.stringify(highs));
+    assert(Math.abs(STATE.draw._pointer.price - 10.55) < 1e-6, 'hint leaves pointer price unchanged');
+    STATE.chart.dispatchAction({ type: 'dataZoom', startValue: 3, endValue: 12 });
+    assert(!extremeLabels().length && drawMapper().y(10.2) <= drawMapper().grid.top + 1,
+      'hide a label when zoom puts its wick at the top edge');
+    STATE.chart.dispatchAction({ type: 'dataZoom', startValue: 0, endValue: 12 });
+    const zoomed = extremeLabels();
+    assert(zoomed.length === 1 && zoomed[0].text === highs[0].text && zoomed[0].x !== highs[0].x,
+      'zoom reprojects hint without changing the underlying price ' + JSON.stringify(zoomed));
+    STATE.chart.dispatchAction({ type: 'dataZoom', start: 0, end: 100 });
+    onDrawMouseMove({offsetX: -1, offsetY: -1});
+    await painted();
+    assert(!barCaps(7).some(Boolean), 'leaving the grid clears the highlight');
+    assert(!extremeLabels().length, 'leaving grid hides label while draft remains');
+    STATE.draw.magnet = true;
+    hover(7, 10.2);
+    assert(extremeLabels()[0]?.text === '高 10.2' && STATE.draw._pointer.price === 10.2,
+      'snapped point keeps hint clear of handle');
+    const snappedTouch = coords(7, 10.2);
+    pointer('pointerdown', snappedTouch, 'touch');
+    const touchedHigh = extremeLabels()[0];
+    const touchY = drawMapper().y(10.2);
+    assert(touchedHigh?.text === '高 10.2' && touchedHigh.y - 8 > touchY - 40 && touchedHigh.y + 8 < touchY - 14,
+      'high label fits between touch readout and handle');
+    pointer('pointercancel', snappedTouch, 'touch');
+    await painted();
+    assert(!barCaps(6).some(Boolean), 'touch cancellation clears the snapped bar');
+    assert(!extremeLabels().length, 'touch cancel clears the label');
+    hover(7, 10.2);
+    await painted();
+    assert(barCaps(6)[1], 'the far cap remains visible when a snapped handle overlaps the high');
+    const hideTool = document.querySelector('[data-act="hide"]');
+    hideTool.click();
+    await painted();
+    hideTool.click();
+    await painted();
+    assert(!barCaps(6).some(Boolean) && !activePolyExtreme(STATE.draw, drawCtx()),
+      'showing the layer again does not revive the previous highlight');
+    hover(7, 10.2);
+    await painted();
+    assert(barCaps(6)[1], 'next move resumes the preview');
+    key('Escape');
+    await painted();
+    assert(!barCaps(6).some(Boolean), 'Escape clears the highlight');
+    assert(!extremeLabels().length && !STATE.draw.draft, 'cancelled preview clears label');
+    setDrawTool('select');
+    selectDrawing(drawing.id);
+    pointer('pointerdown', coords(5, 10.6));
+    pointer('pointermove', coords(6, 10.5));
+    assert(activePolyExtreme(STATE.draw, drawCtx())?.kind === 'high', 'drag middle peak');
+    pointer('pointermove', coords(6, 9.45));
+    assert(!extremeLabels().length, 'middle point between neighbors has no hint');
+    pointer('pointercancel', coords(6, 9.45));
+    selectDrawing(null);
+    STATE.draw.magnet = initialMagnet;
+    assert(STATE.draw.undo.length === initialUndo && JSON.stringify(drawing.points) === original
+      && !drawingWrites.has(symbol + ':1d'), 'preview does not write or add undo steps');
+
     clickPoint(3, 9.8);
     assert(STATE.draw.selectedId === drawing.id && STATE.draw.selectedPoint === null, 'select line body');
     key('Delete');
@@ -808,7 +922,9 @@ window.addEventListener('load', async () => {
     const touch = coords(12, 9.6);
     pointer('pointerdown', touch, 'touch');
     assert(STATE.draw.draft.pts.length === 1, 'touch places on release');
+    assert(activePolyExtreme(STATE.draw, drawCtx())?.kind === 'low', 'touch continuation finds nearby low');
     pointer('pointerup', touch, 'touch');
+    assert(!activePolyExtreme(STATE.draw, drawCtx()) && !extremeLabels().length, 'touch release clears hint');
     assert(STATE.draw.draft.pts.length === 2 && JSON.stringify(drawing.points) === original, 'continue stages points');
     const staged = JSON.stringify(STATE.draw.draft.pts);
     STATE.chart.dispatchAction({ type: 'dataZoom', startValue: 10, endValue: 14 });
@@ -913,6 +1029,7 @@ window.addEventListener('load', async () => {
     canvas.moveTo = function(x, y) { starts.push([x, y]); moveTo.call(this, x, y); };
     try {
       onDrawMouseMove({ offsetX: P.x(1), offsetY: P.y(10.5) });
+      assert(activePolyExtreme(STATE.draw, drawCtx())?.kind === 'high', 'reverse continuation uses head price');
       paintDraft(canvas, P, drawCtx());
     } finally {
       delete canvas.moveTo;
@@ -1037,6 +1154,16 @@ window.addEventListener('load', async () => {
       'reload continued drawing and segment setting');
     const doc = frame.contentDocument, viewport = doc.getElementById('period-viewport');
     checkPeriodOrder(doc);
+    frame.style.width = '1280px';
+    await waitFor(() => frame.contentWindow.innerWidth === 1280, 'short desktop viewport');
+    doc.getElementById('btn-draw').click();
+    const palette = doc.getElementById('draw-palette');
+    await waitFor(() => palette.scrollHeight > palette.clientHeight && palette.clientHeight > 0, 'scrollable palette');
+    palette.scrollTop = palette.scrollHeight;
+    const lastTool = [...palette.querySelectorAll('.dp-btn')].at(-1).getBoundingClientRect();
+    assert(lastTool.height >= 30 && lastTool.bottom <= palette.getBoundingClientRect().bottom
+      && palette.getBoundingClientRect().bottom <= frame.contentWindow.innerHeight, 'short screen reaches last tool');
+    doc.getElementById('btn-draw').click();
     frame.style.width = '320px';
     await waitFor(() => fullHistoryButtonFits(doc), 'full history button fits a phone');
     key('4', doc);

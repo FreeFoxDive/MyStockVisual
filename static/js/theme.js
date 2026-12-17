@@ -28,6 +28,8 @@
         if (legacy === 'dark' || legacy === 'light') theme = legacy;
       } catch (e2) { /* ignore */ }
     }
+    // 与各页首帧一致。未保存过偏好时只读系统主题，不替用户锁定。
+    if (!theme && global.matchMedia?.('(prefers-color-scheme: dark)').matches) theme = 'dark';
     return { theme: theme || 'light', auto: auto };
   }
 
@@ -61,7 +63,9 @@
     // 图标展示"点击后将切换到"的主题 (与旧 emoji 语义一致): 暗色显示太阳, 亮色显示月亮
     btn.innerHTML = (dark ? ICON_SUN : ICON_MOON)
       + (auto ? '<span class="theme-auto">auto</span>' : '');
-    btn.title = auto ? '自动模式(点击锁定)' : '切换主题';
+    var action = dark ? '切换到浅色主题' : '切换到深色主题';
+    btn.title = auto ? action + '并锁定（当前自动）' : action;
+    btn.setAttribute('aria-label', btn.title);
   }
 
   function toggle(opts) {

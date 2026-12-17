@@ -1,4 +1,4 @@
-"""真实浏览器、离线接口，验证长批次核对保存及各页面共用弹窗。"""
+"""真实浏览器、离线接口，验证长批次核对保存、各页布局与共用弹窗。"""
 
 import os
 from pathlib import Path
@@ -19,6 +19,42 @@ BROWSER_TIMEOUT_SECONDS = 45
 
 
 class BatchTradeBrowserTest(unittest.TestCase):
+    def test_page_layouts(self):
+        user = {"id": 7, "username": "OfflineAccountTesting_0123456789", "is_admin": True}
+        history = {
+            "id": 12345678, "status": "done", "mode": "and", "price_mode": "close",
+            "done_at": "2026-12-14T15:32:09", "n_results": 1,
+            "conditions": [{"metric": "price", "label": "现价", "op": ">=", "value": 10}],
+        }
+        self.run_page("page_layout_browser.js", {
+            "auth/me": user,
+            "admin/users": [user],
+            "models": [{"id": 1, "name": "周频样例", "active": True}],
+            "trade-reasons": {"entry": [], "exit": []},
+            "trades/stats": {"summary": {}, "series": {}, "open_positions": []},
+            "trades": {"trades": [], "total": 0},
+            "analysis/quant": {
+                "summary": {"end_equity": 1234567890.12},
+                "curve": {"dates": ["2026-12-11", "2026-12-14"], "nav": [1, 1.01],
+                          "pos_pct": [10, 20], "drawdown": [0, 0]},
+                "monthly": [{"month": "2026-12", "return_pct": 1.0, "pnl": 100}],
+            },
+            "weekly/account": {"accounts": [{
+                "strategy": "broad", "position_mode": "equal_weight", "model_id": 1,
+                "model_name": "周频样例", "trades": [], "cash_confirmed": True,
+                "holdings": [{"symbol": "510300.SH", "qty": 100}],
+            }]},
+            "weekly/keys": {"keys": []},
+            "factors/status": {"state": "done", "snapshot_day": "2026-12-14", "bars_count": 250},
+            "screener/metrics": {"groups": [{"group": "行情", "metrics": [{"key": "price", "label": "现价"}]}]},
+            "screener/status": {"recent": [history], "current": history},
+            "screener/runs/12345678": {
+                **history, "results": [{"symbol": "600000.SH", "name": "离线标的", "close": 11, "hit_count": 1}],
+            },
+            "monitor/overview": {"is_admin": False, "monitor_enabled": True,
+                                 "status": {"running": True, "n_symbols": 126}},
+        }, scenario="pages")
+
     def test_chandelier_batch(self):
         first = {"id": 101, "side": "buy", "date": "2024-03-01", "price": 10, "quantity": 100}
         batch = {
@@ -127,6 +163,8 @@ class BatchTradeBrowserTest(unittest.TestCase):
 
         @app.get("/api/<path:path>")
         def api(path):
+            if scenario == "pages" and path == "auth/me" and request.referrer == request.host_url + "login.html":
+                return jsonify(error="未登录"), 401
             return jsonify(data.get(path, {}))
 
         @app.post("/result")

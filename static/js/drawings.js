@@ -168,6 +168,36 @@
     return pt;
   }
 
+  /** 活动折点附近的高低价只用于预览。反向画线时仍按活动点和相邻点的相对高低判断。 */
+  function polyExtreme(bars, point, neighbors) {
+    if (!bars?.length || !neighbors?.length || neighbors.length > 2) return null;
+    // 与 pointFromIdx 的落点口径一致，最右一根的右半格仍属于当天。
+    // 保留原始小数槽位，用于同价时按真实指针距离选最近的一根。
+    const valid = pt => Number.isFinite(pt?.idx) && Number.isFinite(pt.price)
+      && !!bars[Math.round(pt.idx)];
+    if (!valid(point)) return null;
+    let kind;
+    for (const neighbor of neighbors) {
+      if (!valid(neighbor) || neighbor.idx === point.idx || neighbor.price === point.price) return null;
+      const side = point.price > neighbor.price ? 'high' : 'low';
+      if (kind && kind !== side) return null; // 中间节点必须是两段共同的高点或低点。
+      kind = side;
+    }
+
+    const center = Math.round(point.idx);
+    const last = Math.min(bars.length - 1, center + 4);
+    let best = null;
+    for (let idx = Math.max(0, center - 4); idx <= last; idx++) {
+      const price = bars[idx]?.[kind];
+      if (!Number.isFinite(price) || price <= 0) return null;
+      if (!best || (kind === 'high' ? price > best.price : price < best.price)
+          || (price === best.price && Math.abs(idx - point.idx) < Math.abs(best.idx - point.idx))) {
+        best = { idx, price, kind };
+      }
+    }
+    return best;
+  }
+
   function polySegmentNeedsLatestBar(d, index, ctx) {
     // 无日期的端点相对最新一根 K 线，未补齐右侧行情时不能确定实际位置。
     return !!ctx.hasMoreAfter && [d.points[index], d.points[index + 1]].some(pt => pt && !pt.t);
@@ -1090,6 +1120,7 @@
     resolveIdx: resolveIdx,
     pointFromIdx: pointFromIdx,
     polyPointFromIdx: polyPointFromIdx,
+    polyExtreme: polyExtreme,
     polySegmentNeedsLatestBar: polySegmentNeedsLatestBar,
     polySegmentMidpoint: polySegmentMidpoint,
     pointSegDist: pointSegDist,

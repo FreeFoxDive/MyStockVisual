@@ -45,7 +45,8 @@ body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple
 
 /* 开关 */
 .switch { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--text-secondary); cursor: pointer; user-select: none; }
-.switch input { display: none; }
+.switch input { position: absolute; width: 1px; height: 1px; padding: 0; clip-path: inset(50%); }
+.switch input:focus-visible + .track { outline: 2px solid var(--btn-active); outline-offset: 3px; }
 .switch .track {
   width: 34px; height: 18px; border-radius: 999px; background: var(--border);
   position: relative; transition: background 0.2s; flex-shrink: 0;
@@ -434,7 +435,8 @@ function condBadges(p, last) {
   if (p.has_hold_expire) {
     const left = p.hold_days_left;
     const expired = left != null && left <= 0;
-    out.push(`<span class="badge ${expired ? "expired" : ""}" title="持有满 ${p.hold_days} 个交易日到期推送, 剩余 ${left ?? "—"} 个交易日">到期${left != null ? (expired ? "已到期" : "·剩" + left + "日") : ""}</span>`);
+    const text = expired ? "已到期" : left == null ? "到期" : "到期·剩" + left + "日";
+    out.push(`<span class="badge ${expired ? "expired" : ""}" title="持有满 ${p.hold_days} 个交易日到期推送, 剩余 ${left ?? "—"} 个交易日">${text}</span>`);
   }
   out.push('<span class="badge" title="30 分钟窗口量价加速度异动自动告警">加速</span>');
   out.push('<span class="badge" title="触及涨停价后封住自动告警">涨停</span>');
@@ -462,7 +464,8 @@ function renderPositions(positions) {
       if (level == null) return '<span class="dim">—</span>';
       const d = distPct(last, level);
       const hit = active && last != null && (dir === "up" ? last >= level : last <= level);
-      return `${fmt(level)} <span class="${hit ? "level-hit" : "dim"}" style="font-size:11px">(${dir === "up" ? "+" : ""}${d == null ? "—" : d.toFixed(1)}%)</span>`;
+      const distance = d == null ? "—" : (d > 0 ? "+" : "") + d.toFixed(1) + "%";
+      return `${fmt(level)} <span class="${hit ? "level-hit" : "dim"}" style="font-size:11px">(${distance})</span>`;
     };
     const ch = p.exit_mode === "chandelier" && Number(p.atr_n) > 0;
     const today = localDay();
@@ -758,6 +761,7 @@ async function init() {
   await loadOverview();
   setInterval(() => { if (!document.hidden) loadOverview(); }, 15000);
 }
+VisualTheme.syncButton('btn-theme');
 init();
 </script>
 </body>

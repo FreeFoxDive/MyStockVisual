@@ -363,6 +363,28 @@ class CondTextBehaviorTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端行为测试")
 class ChandelierBadgesTest(unittest.TestCase):
+    def test_risk_distance_uses_the_actual_sign_and_expiry_is_not_repeated(self):
+        src = MONITOR_HTML.read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(src, name) for name in (
+            "fmt", "distPct", "pctStr", "symbolCell", "escHtml", "escAttr", "localDay",
+            "chandelierPriceNotice", "condBadges", "renderPositions",
+        )) + r"""
+const assert = require('node:assert/strict');
+const VisualMarketClock = {shanghaiDay: () => '2026-11-18'}, VisualLive = {price: String};
+const tbody = {}, document = {getElementById: () => tbody};
+const STATE = {overview: {alerts: []}, quotes: {}};
+const p = {symbol:'600000.SH', name:'样例', take_profit:100, has_risk_prices:true,
+           has_hold_expire:true, hold_days:15, hold_days_left:0};
+for (const [last_price, expected] of [[95,'-5.0%'], [100,'0.0%'], [105,'+5.0%'], [null,'—']]) {
+  STATE.quotes[p.symbol] = {last_price};
+  renderPositions([p]);
+  assert.ok(tbody.innerHTML.includes('>(' + expected + ')</span>'), tbody.innerHTML);
+  assert.match(tbody.innerHTML, />已到期<\/span>/);
+}
+assert.match(condBadges({...p, hold_days_left:2}, 95), />到期·剩2日<\/span>/);
+"""
+        subprocess.run(["node", "-e", script], check=True)
+
     def test_unverified_ex_date_row_waits_for_adjusted_prices(self):
         src = MONITOR_HTML.read_text(encoding="utf-8")
         script = "\n".join(_extract_fn(src, name) for name in (

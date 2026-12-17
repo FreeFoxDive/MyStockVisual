@@ -21,17 +21,6 @@ window.addEventListener('hashchange', redirectWeeklyBookmark);
   background: var(--bg-card); border: 1px solid var(--border); border-radius: 999px;
   padding: 2px 10px; margin-left: 10px; vertical-align: middle; cursor: help;
 }
-#toolbar .user-wrap { position: relative; }
-#toolbar button.user { background: transparent; border-color: transparent; padding: 6px 8px; cursor: pointer; }
-#toolbar button.user:hover { background: var(--btn-hover); }
-#toolbar { flex-wrap: wrap; }
-.user-menu {
-  position: absolute; top: calc(100% + 4px); right: 0; min-width: 170px;
-  background: var(--bg-card); border: 1px solid var(--border); border-radius: 6px;
-  box-shadow: 0 6px 20px rgba(0,0,0,0.2); z-index: 300; overflow: hidden;
-}
-.user-menu a { display: block; padding: 9px 14px; font-size: 13px; color: var(--text); text-decoration: none; white-space: nowrap; }
-.user-menu a:hover { background: var(--btn-hover); }
 
 input, select, textarea {
   padding: 6px 10px;
@@ -388,6 +377,7 @@ td.neg { color: var(--down-text); font-weight: 600; }
 })();
 </script>
 <script src="/js/api.js"></script>
+<script src="/js/user-menu.js"></script>
 <script src="/js/dialog.js"></script>
 <script src="/js/batch-trade-review.js"></script>
 <script src="/js/trade-bars.js"></script>
@@ -402,16 +392,16 @@ td.neg { color: var(--down-text); font-weight: 600; }
 <body>
 
 <!-- ═══════════════ 顶栏 ═══════════════ -->
-<div id="toolbar">
+<div id="toolbar" class="account-toolbar">
   <span class="title">📒 交易记录统计</span>
   <span class="quota-badge" id="quota-badge" style="display:none" title=""></span>
   <button onclick="location.href='/'" title="返回K线主页">← 主页</button>
   <button onclick="location.href='/analysis.html'" title="量化分析: 净值曲线与绩效">📈 量化分析</button>
   <button id="weekly-entry" onclick="location.href='/weekly.html'" title="周频策略账户">📅 周频账户</button>
   <span class="spacer"></span>
-  <div class="user-wrap" id="user-wrap" style="display:none">
-    <button class="user" id="toolbar-user" onclick="toggleUserMenu(event)"></button>
-    <div class="user-menu" id="user-menu" style="display:none">
+  <div class="user-wrap" id="user-wrap" hidden>
+    <button class="user" id="toolbar-user"></button>
+    <div class="user-menu" id="user-menu" hidden>
       <a href="/admin.html#users">👥 用户管理</a>
       <a href="/quant.html">📊 量化管理</a>
     </div>
@@ -901,11 +891,7 @@ function showMain() {
   document.getElementById('main-view').style.display = '';
   document.getElementById('btn-logout').style.display = '';
   document.getElementById('btn-fees').style.display = '';
-  document.getElementById('user-wrap').style.display = '';
-  const userBtn = document.getElementById('toolbar-user');
-  userBtn.textContent = '👤 ' + state.user.username;
-  userBtn.title = state.user.is_admin ? '管理后台' : '';
-  userBtn.style.cursor = state.user.is_admin ? 'pointer' : 'default';
+  initUserMenu(state.user);
   const bell = document.getElementById('monitor-bell');
   if (bell) bell.style.display = state.user.monitor_enabled ? '' : 'none';
   loadQuota();
@@ -929,20 +915,6 @@ async function loadQuota() {
     badge.style.display = 'none';
   }
 }
-
-// 管理员点击用户名 → 弹出跳转菜单
-function toggleUserMenu(e) {
-  if (e) e.stopPropagation();
-  if (!state.user || !state.user.is_admin) return;
-  const menu = document.getElementById('user-menu');
-  menu.style.display = menu.style.display === 'none' ? '' : 'none';
-}
-document.addEventListener('click', function (e) {
-  const wrap = document.getElementById('user-wrap');
-  if (wrap && !wrap.contains(e.target)) {
-    document.getElementById('user-menu').style.display = 'none';
-  }
-});
 
 async function checkAuth() {
   try {

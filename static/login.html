@@ -57,11 +57,11 @@ button.primary { flex: 1; }
     <h1>📈 Visual</h1>
     <div class="sub">登录后可查看 K线、交易记录与量化模型。</div>
     <div id="form-login">
-      <div class="field"><label>用户名</label><input id="login-username" autocomplete="username"></div>
-      <div class="field"><label>密码</label><input id="login-password" type="password" autocomplete="current-password"></div>
+      <div class="field"><label for="login-username">用户名</label><input id="login-username" autocomplete="username" aria-describedby="auth-err"></div>
+      <div class="field"><label for="login-password">密码</label><input id="login-password" type="password" autocomplete="current-password" aria-describedby="auth-err"></div>
       <div class="row"><button class="primary" onclick="doLogin()">登 录</button></div>
     </div>
-    <div class="err" id="auth-err"></div>
+    <div class="err" id="auth-err" role="alert" aria-atomic="true"></div>
   </div>
 </div>
 
@@ -89,7 +89,12 @@ async function doLogin() {
   try {
     await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) });
     location.href = resolveNext();
-  } catch (e) { setAuthErr(e.message); }
+  } catch (e) {
+    setAuthErr(e.message);
+    if (document.activeElement?.matches('#form-login button')) {
+      document.getElementById(username ? 'login-password' : 'login-username').focus();
+    }
+  }
 }
 
 ['login-username', 'login-password'].forEach(id => {

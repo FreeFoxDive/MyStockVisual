@@ -31,7 +31,7 @@ _FNS = (
     "readInputs", "saveCond",
     "editCond", "cancelEdit", "delCond", "renderConds", "setLocked", "syncInputs",
     "fillComposerFrom", "loadRunConditions", "fillHistory", "renderFilterRow",
-    "setHitFilter", "renderResults", "renderRun", "showRun", "applyStatus",
+    "setHitFilter", "renderResults", "renderRun", "showRun", "applyStatus", "pollStatus", "stopScan", "submitScan",
 )
 _FACTOR_FNS = (
     "scheduleFactorBar", "setFactorRebuildVisible", "refreshFactorBar",
@@ -75,9 +75,13 @@ let editingIndex = null;
 let composed = false;
 let busy = false;
 let pollFailures = 0;
+let statusRequestSeq = 0;
+let pollTimer = null;
 let runs = {};
 let runCache = {};
 let displayId = null;
+let runRequestSeq = 0;
+let pendingRun = null;
 let hitFilter = null;
 let factorDay = null;
 let factorStatus = null;
@@ -99,7 +103,7 @@ const document = { getElementById: el, hidden: false };
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g,
   c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
 const errors = [];
-function showErr(m) { errors.push(m); }
+function showErr(m) { errors.push(m); el("err").textContent = m; }
 const liveQuotes = { setSymbols: () => {}, get: () => null, refresh: () => {} };
 const VisualLive = { price: v => (v == null ? "—" : String(v)) };
 const VisualMarketClock = { MarketClock: function () {
@@ -211,19 +215,21 @@ conditions = [{ metric: "above_ma20", label: "站上 MA20", kind: "bool" }];
 setLocked(true, "扫描中，取消后可修改条件");
 r.locked = { add: el("btn-add").disabled, metric: el("cond-metric").disabled,
              mode: el("cond-mode").disabled, price: el("cond-price").disabled,
+             load: el("btn-load").disabled,
              run: el("btn-run").disabled, stop: el("btn-stop").style.display,
              hint: el("lock-hint").textContent, chip: el("cond-list").innerHTML };
 setLocked(false);
-r.unlocked = { add: el("btn-add").disabled, stop: el("btn-stop").style.display,
+r.unlocked = { add: el("btn-add").disabled, load: el("btn-load").disabled, stop: el("btn-stop").style.display,
                hint: el("lock-hint").style.display };
 console.log(JSON.stringify(r));
 """)
-        for k in ("add", "metric", "mode", "price", "run"):
+        for k in ("add", "metric", "mode", "price", "run", "load"):
             self.assertTrue(out["locked"][k], f"{k} 扫描中应禁用")
         self.assertEqual(out["locked"]["stop"], "")
         self.assertIn("取消后可修改", out["locked"]["hint"])
         self.assertIn("chip locked", out["locked"]["chip"])
         self.assertFalse(out["unlocked"]["add"])
+        self.assertFalse(out["unlocked"]["load"])
         self.assertEqual(out["unlocked"]["stop"], "none")
 
     def test_edit_replaces_condition_in_place(self):
@@ -502,6 +508,66 @@ console.log(JSON.stringify(r));
         self.assertIn("600519.SH", out["rows"])
         self.assertEqual(out["histVal"], "5")
 
+    def test_history_latest_selection_owns_rows_cache_filter_and_quotes(self):
+        out = _run_page_script("""
+(async () => {
+  const pending = [];
+  globalThis.__apiHandler = () => new Promise((resolve, reject) => pending.push({resolve, reject}));
+  const detail = (id, symbol) => ({ id, status: "done", mode: "or", conditions: [],
+                                    results: [{ symbol, hit_count: 1 }] });
+  runCache[1] = detail(1, "PREV");
+  await showRun(1);
+  const a = showRun(2);
+  const loading = [el("result-wrap").style.display, el("filter-row").style.display,
+                   el("run-meta").textContent, quoteSyms.at(-1)];
+  const b = showRun(3);
+  const c = showRun(4);
+  const again = showRun(2);
+  pending[3].resolve(detail(2, "NEW"));
+  await again;
+  setHitFilter(1);
+  pending[0].resolve(detail(2, "OLD"));
+  pending[1].resolve(detail(3, "OTHER"));
+  pending[2].reject(new Error("过期错误"));
+  await Promise.all([a, b, c]);
+  console.log(JSON.stringify({loading, displayId, hitFilter, errors, rows: el("result-tbody").innerHTML,
+    meta: el("run-meta").textContent, cached: runCache[2].results[0].symbol, quoteSyms}));
+})();
+""")
+        self.assertEqual(out["loading"][:2], ["none", "none"])
+        self.assertIn("加载", out["loading"][2])
+        self.assertEqual(out["loading"][3], [])
+        self.assertEqual((out["displayId"], out["hitFilter"], out["cached"]), (2, 1, "NEW"))
+        self.assertIn("NEW", out["rows"])
+        self.assertNotIn("OLD", out["rows"])
+        self.assertNotIn("OTHER", out["rows"])
+        self.assertNotIn("过期错误", out["meta"])
+        self.assertEqual(out["errors"], [])
+        self.assertNotIn(["OLD"], out["quoteSyms"])
+        self.assertNotIn(["OTHER"], out["quoteSyms"])
+        self.assertEqual(out["quoteSyms"][-1], ["NEW"])
+
+    def test_poll_reuses_pending_detail_but_terminal_state_invalidates_it(self):
+        out = _run_page_script("""
+(async () => {
+  let finish;
+  globalThis.__apiHandler = () => new Promise(resolve => { finish = resolve; });
+  const run = { id: 3, status: "running", mode: "and", conditions: [] };
+  applyStatus({active: run, current: run, recent: []});
+  applyStatus({active: run, current: run, recent: []});
+  const done = {...run, status: "done", results: [{symbol: "FINAL", hit_count: 1}]};
+  applyStatus({active: null, current: done, recent: [done]});
+  finish({...run, results: []});
+  await Promise.resolve();
+  console.log(JSON.stringify({count: apiCalls.length, status: runCache[3].status,
+    rows: el("result-tbody").innerHTML, symbols: quoteSyms.at(-1)}));
+})();
+""")
+        self.assertEqual(out["count"], 1)
+        self.assertEqual(out["status"], "done")
+        self.assertIn("FINAL", out["rows"])
+        self.assertEqual(out["symbols"], ["FINAL"])
+
     def test_quote_subscription_is_capped(self):
         """回归: 结果全量订阅现价 → 每 tick 几十个批次, 挤占监控/其它页面额度。"""
         out = _run_page_script("""
@@ -585,6 +651,7 @@ class ScreenerPollStatusBehaviorTest(unittest.TestCase):
             "  return r;\n"
             "};\n"
             "globalThis.pollFailures = 0;\n"
+            "let statusRequestSeq = 0, pollTimer = null;\n"
             + body + "\n"
             + "(async () => {\n"
             + "  await pollStatus();\n"
@@ -620,6 +687,206 @@ class ScreenerPollStatusBehaviorTest(unittest.TestCase):
                          "失败退避 1.5s→3s, 恢复后回到 1.5s")
         self.assertEqual(out["failures"], 0, "成功即复位失败计数")
         self.assertEqual(out["applied"], 1)
+
+    def test_progress_and_completion_preserve_selected_history_until_pruned(self):
+        out = _run_page_script("""
+(async () => {
+  const a = {id:101, mode:'or', status:'done', conditions:[],
+    results:[{symbol:'A', hit_count:1}, {symbol:'OTHER', hit_count:2}]};
+  const b = {id:102, mode:'and', status:'running', progress:1, total:10, conditions:[], results:[]};
+  const active = {active:b, current:b, recent:[a]};
+  applyStatus(active);
+  let resolvePoll;
+  globalThis.__apiHandler = path => path === '/api/screener/status'
+    ? new Promise(resolve => { resolvePoll = resolve; }) : a;
+  const earlier = pollStatus();
+  el('hist-select').value = '101';
+  await showRun('101');
+  setHitFilter(1);
+  const subscriptions = quoteSyms.length;
+  const snapshots = [];
+  function read() {
+    const rows = el('result-tbody').innerHTML;
+    snapshots.push([displayId, el('hist-select').value, hitFilter, quoteSyms.at(-1),
+      rows.includes('>A</a>') && !rows.includes('>OTHER</a>'), busy, el('btn-load').disabled]);
+  }
+  resolvePoll({...active, active:{...b, progress:4}});
+  await earlier;
+  read();
+  const progress = el('prog-fill').style.width;
+  const next = pollStatus();
+  resolvePoll({...active, active:{...b, progress:7}});
+  await next;
+  read();
+  const done = {...b, status:'done', results:[{symbol:'B',hit_count:1}]};
+  applyStatus({active:null, current:done, recent:[done, a]});
+  read();
+  const extraSubscriptions = quoteSyms.length - subscriptions;
+  // 最近三次历史挤出 101 后应回到当前任务，不能留下失效的选择和筛选。
+  const latest = {...done, id:104, results:[{symbol:'C',hit_count:1}]};
+  applyStatus({active:null, current:latest, recent:[latest, {...done,id:103}, done]});
+  read();
+  console.log(JSON.stringify({snapshots, progress, timers, extraSubscriptions}));
+})();
+""")
+        selected = [101, "101", 1, ["A"], True]
+        self.assertEqual(out["snapshots"], [
+            selected + [True, True], selected + [True, True], selected + [False, False],
+            [104, "104", None, ["C"], False, False, False],
+        ])
+        self.assertEqual(out["progress"], "40%")
+        self.assertEqual(out["timers"], [1500, 1500])
+        self.assertEqual(out["extraSubscriptions"], 0, "进度刷新及扫描完成均不应重复订阅手选历史")
+
+    def test_submitted_run_replaces_old_results_even_when_first_status_fails(self):
+        out = _run_page_script("""
+(async () => {
+  const old = {id:201, mode:'or', status:'done', conditions:[], results:[{symbol:'A',hit_count:1}]};
+  applyStatus({active:null, current:old, recent:[old]});
+  setHitFilter(1);
+  const active = {id:202, mode:'and', status:'running', progress:3, total:10, conditions:[], results:[]};
+  const done = {...active, status:'done', results:[{symbol:'B',hit_count:1}]};
+  const queue = [];
+  globalThis.setTimeout = (fn, ms) => { timers.push(ms); return queue.push(fn); };
+  function readState() {
+    return [displayId, hitFilter, el('result-wrap').style.display, el('filter-row').style.display,
+      el('hist-row').style.display, quoteSyms.at(-1), busy, el('btn-run').disabled, el('btn-load').disabled,
+      el('err').textContent];
+  }
+  let statusCalls = 0, pending;
+  globalThis.__apiHandler = path => {
+    if (path === '/api/screener/run') return {ok:true,run_id:202};
+    if (++statusCalls === 1) {
+      pending = readState();
+      return Promise.reject(new Error('网络波动'));
+    }
+    return statusCalls === 2 ? {active, current:active, recent:[old]}
+                             : {active:null, current:done, recent:[done,old]};
+  };
+  await submitScan('{}');
+  const failed = readState();
+  const warning = el('scan-hint').textContent;
+  showErr('独立的条件错误');
+  await queue.shift()();
+  const resumed = [el('scan-hint').textContent, pollFailures, busy, el('btn-run').disabled];
+  await queue.shift()();
+  const final = [displayId, el('hist-select').value, el('scan-hint').textContent, el('err').textContent,
+    busy, el('btn-run').disabled, el('result-wrap').style.display, quoteSyms.at(-1), queue.length];
+  console.log(JSON.stringify({pending, failed, warning, resumed, final, timers, rows:el('result-tbody').innerHTML}));
+})();
+""")
+        self.assertEqual(out["pending"], [202, None, "none", "none", "none", [], True, True, True, ""])
+        self.assertEqual(out["failed"], out["pending"], "首次状态失败时应保持任务锁定和旧结果隐藏")
+        self.assertIn("网络波动", out["warning"])
+        self.assertIn("3/10", out["resumed"][0])
+        self.assertNotIn("网络波动", out["resumed"][0])
+        self.assertEqual(out["resumed"][1:], [0, True, True])
+        self.assertEqual(out["final"], [202, "202", "", "独立的条件错误", False, False, "block", ["B"], 0])
+        self.assertIn(">B</a>", out["rows"])
+        self.assertEqual(out["timers"], [1500, 1500])
+
+    def test_cached_submission_ignores_late_history_while_status_pending(self):
+        out = _run_page_script("""
+(async () => {
+  const old = {id:301, status:'done', conditions:[], results:[{symbol:'OLD'}]};
+  const cached = {...old, id:302, results:[{symbol:'NEW'}]};
+  let releaseOld, releaseStatus, statusStarted;
+  const pending = new Promise(resolve => { statusStarted = resolve; });
+  globalThis.__apiHandler = path => {
+    if (path.includes('/runs/301?')) return new Promise(resolve => { releaseOld = resolve; });
+    if (path === '/api/screener/run') return {ok:true, run_id:302, from_cache:true, n_results:1};
+    if (path === '/api/screener/status') return new Promise(resolve => {
+      releaseStatus = resolve;
+      statusStarted();
+    });
+    throw new Error(path);
+  };
+  const late = showRun(301);
+  const submitted = submitScan('{}');
+  await pending;
+  releaseOld(old);
+  await late;
+  const waiting = [displayId, busy, el('btn-stop').style.display, el('result-wrap').style.display,
+    quoteSyms.at(-1), !!runCache[301]];
+  releaseStatus({active:null, current:cached, recent:[cached,old]});
+  await submitted;
+  const final = [displayId, busy, el('hist-select').value, quoteSyms.at(-1), timers];
+  console.log(JSON.stringify({waiting, final, hint:el('scan-hint').textContent}));
+})();
+""")
+        self.assertEqual(out["waiting"], [302, True, "none", "none", [], False])
+        self.assertEqual(out["final"], [302, False, "302", ["NEW"], []])
+        self.assertIn("复用结果", out["hint"])
+
+    def test_stale_poll_after_stop_cannot_override_selected_history_or_schedule_retry(self):
+        out = _run_page_script("""
+(async () => {
+  const a = {id: 101, mode: 'or', status: 'done', conditions: [], results: [{symbol:'A', hit_count:1}]};
+  const b = {id: 102, mode: 'and', status:'running', conditions: [], results: [{symbol:'B', hit_count:1}]};
+  const active = {active:b, current:b, recent:[a]};
+  applyStatus(active);
+  const pending = [];
+  globalThis.__apiHandler = path => {
+    if (path === '/api/screener/stop') return {ok:true};
+    if (path === '/api/screener/runs/101?limit=3000') return a;
+    return new Promise((resolve, reject) => pending.push({resolve, reject}));
+  };
+  const oldSuccess = pollStatus();
+  const oldError = pollStatus(true);
+  const stop = stopScan();
+  await Promise.resolve();
+  const stopped = {...b, status:'stopped'};
+  pending[2].resolve({active:null, current:stopped, recent:[stopped, a]});
+  await stop;
+  el('hist-select').value = '101';
+  await showRun('101');
+  setHitFilter(1);
+  const prev = quoteSyms.length;
+  pending[0].resolve(active);
+  pending[1].reject(new Error('过期的轮询失败'));
+  await Promise.all([oldSuccess, oldError]);
+  console.log(JSON.stringify({busy, displayId, hitFilter, selected:el('hist-select').value, pollFailures,
+    rows:el('result-tbody').innerHTML, status:runCache[102].status,
+    symbols:quoteSyms.at(-1), changes:quoteSyms.length-prev, errors, timers}));
+})();
+""")
+        self.assertIn(">A</a>", out.pop("rows"))
+        self.assertEqual(out, {
+            "busy": False, "displayId": 101, "hitFilter": 1, "selected": "101", "pollFailures": 0,
+            "status": "stopped", "symbols": ["A"], "changes": 0, "errors": [], "timers": [],
+        })
+
+    def test_stop_replaces_pending_timer_and_polls_until_terminal_even_after_status_failure(self):
+        out = _run_page_script("""
+(async () => {
+  const queue = new Map();
+  let seq = 0;
+  globalThis.setTimeout = (fn, ms) => { timers.push(ms); queue.set(++seq, fn); return seq; };
+  globalThis.clearTimeout = id => queue.delete(id);
+  const active = {id: 1, status: 'running', mode:'and', conditions:[], results:[]};
+  const stopped = {...active, status:'stopped'};
+  const responses = [active, null, active, stopped];
+  globalThis.__apiHandler = path => {
+    if (path === '/api/screener/stop') return {ok:true};
+    const task = responses.shift();
+    if (!task) return Promise.reject(new Error('网络波动'));
+    return {active: task === active ? task : null, current:task, recent:[task]};
+  };
+  const snapshots = [];
+  function read() { snapshots.push([busy, pollFailures, queue.size]); }
+  await pollStatus(); read();
+  await stopScan(); read();
+  for (let i = 0; i < 2; i++) {
+    const [id, fn] = queue.entries().next().value;
+    queue.delete(id);
+    await fn(); read();
+  }
+  console.log(JSON.stringify({snapshots, timers, status:runCache[1].status}));
+})();
+""")
+        self.assertEqual(out["snapshots"], [[True, 0, 1], [True, 1, 1], [True, 0, 1], [False, 0, 0]])
+        self.assertEqual(out["timers"], [1500, 1500, 1500])
+        self.assertEqual(out["status"], "stopped")
 
 
 class ScriptOrderTest(unittest.TestCase):
@@ -781,14 +1048,16 @@ console.log(JSON.stringify({
     def _run_scan(self, extra: str) -> dict:
         src = SCREENER_HTML.read_text(encoding="utf-8")
         fns = "\n".join(_extract_fn(src, name)
-                        for name in _FACTOR_FNS + ("runScan", "submitScan"))
+                        for name in _FACTOR_FNS + ("runScan",))
         prelude = """
-async function refreshStatus() { return {}; }
-async function pollStatus() {}
 conditions = [{ metric: "above_ma20" }];
 function statusWith(st) {
   globalThis.__apiHandler = (path) => {
-    if (path === "/api/screener/run") return { ok: true, from_cache: true, n_results: 2, truncated: false };
+    if (path === "/api/screener/run") return { ok: true, run_id: 42, from_cache: true, n_results: 2, truncated: false };
+    if (path === "/api/screener/status") {
+      const current = { id: 42, status: "done", conditions, results: [{symbol:"A"}, {symbol:"B"}] };
+      return { active: null, current, recent: [current] };
+    }
     if (path === "/api/factors/status") {
       if (st instanceof Error) throw st;
       return st;
@@ -798,9 +1067,7 @@ function statusWith(st) {
 }
 const runPosts = () => apiPosts.filter(c => c.path === "/api/screener/run").length;
 """
-        proc = subprocess.run(["node", "-e", _PRELUDE + fns + "\n" + prelude + extra],
-                              capture_output=True, check=True, text=True, encoding="utf-8")
-        return json.loads(proc.stdout)
+        return _run_page_script(fns + "\n" + prelude + extra)
 
     def test_run_scan_confirms_when_outdated(self):
         out = self._run_scan("""

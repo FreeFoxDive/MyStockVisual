@@ -222,6 +222,31 @@ textarea:focus-visible, [tabindex]:focus-visible {
 #toolbar .spacer { flex: 1; }
 #toolbar .user { color: var(--text-secondary); font-size: 13px; }
 
+/* 账户内页允许整项换行，保留首页的紧凑工具栏布局。 */
+#toolbar.account-toolbar { flex-wrap: wrap; }
+/* 缩窄时立即完成换行，菜单定位读取的是按钮最终尺寸。 */
+#toolbar.account-toolbar button { transition-property: color, background-color, border-color; }
+#toolbar.account-toolbar .title { white-space: nowrap; }
+#toolbar.account-toolbar .user {
+  max-width: min(15em, 45vw);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#toolbar.account-toolbar .user-wrap { position: relative; }
+#toolbar.account-toolbar button.user { display: block; padding: 6px 8px; }
+#toolbar.account-toolbar button.user:disabled { opacity: 1; cursor: default; background: transparent; }
+#toolbar.account-toolbar .user-menu {
+  position: absolute; top: calc(100% + 4px); width: min(170px, 100vw - 24px);
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.2); z-index: 300; overflow: hidden;
+}
+#toolbar.account-toolbar .user-menu a {
+  display: block; padding: 9px 14px; font-size: 13px; color: var(--text); text-decoration: none;
+}
+#toolbar.account-toolbar .user-menu a:is(:hover, :focus-visible) { background: var(--btn-hover); outline-offset: -2px; }
+@media (max-width: 640px) {
+  #toolbar.account-toolbar { padding: 6px 10px; gap: 6px; }
+}
+
 button {
   padding: 6px 12px;
   border: 1px solid var(--input-border);

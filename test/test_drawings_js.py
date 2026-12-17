@@ -184,6 +184,78 @@ class TestDrawingsCoordinate(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "需要 node")
+class TestPolyExtreme(unittest.TestCase):
+    def test_active_endpoint_and_turning_point_use_the_same_extreme_in_either_direction(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          bars[7].high = 13;
+          bars[2].low = 8;
+          const left = {idx: 0, price: 10}, right = {idx: 9, price: 11};
+          const points = [left, right, {idx: 4, price: 12}, {idx: 4, price: 9}];
+          const read = () => JSON.stringify([bars, points]);
+          const before = read();
+          const hints = points.slice(2).map(pt =>
+            [[left], [right], [right, left]].map(ns => D.polyExtreme(bars, pt, ns)));
+          return {hints, unchanged: before === read()};
+        })()""")
+        self.assertTrue(out["unchanged"])
+        self.assertEqual(out["hints"], [
+            [{"idx": 7, "price": 13, "kind": "high"}] * 3,
+            [{"idx": 2, "price": 8, "kind": "low"}] * 3,
+        ])
+
+    def test_four_bars_each_side_of_nearest_candle_and_ties(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          const high = idx => D.polyExtreme(bars, {idx, price: 12}, [{idx: 1, price: 10}]);
+          const low = idx => D.polyExtreme(bars, {idx, price: 9}, [{idx: 8, price: 10}]);
+          bars[0].high = 20;
+          bars[9].low = 5;
+          const edges = [high(0), low(9), high(4.5), low(4.49)];
+          bars[3].high = bars[5].high = 15;
+          bars[3].low = bars[5].low = 7;
+          return {edges, ties: [high(5.1), low(4.49)]};
+        })()""")
+        self.assertEqual([x["idx"] for x in out["edges"]], [0, 9, 9, 0])
+        self.assertEqual([x["idx"] for x in out["ties"]], [5, 5])
+
+    def test_no_hint_for_ambiguous_direction_or_missing_prices(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          const pt = {idx: 5, price: 11}, left = {idx: 2, price: 10};
+          const hint = (idx, price) => D.polyExtreme(bars, {idx, price}, [left]);
+          const results = [
+            D.polyExtreme(bars, pt, []),
+            D.polyExtreme(bars, pt, [left, {idx: 8, price: 12}]),
+            D.polyExtreme(bars, pt, [left, {idx: 8, price: 11}]),
+            D.polyExtreme(bars, pt, [{idx: 10, price: 9}]),
+            D.polyExtreme(bars, pt, [left, null]),
+            hint(2, 11), hint(5, 10), hint(9.5, 11), hint(-0.51, 11),
+            hint(undefined, 11), hint(5, NaN),
+          ];
+          bars[7].high = Infinity;
+          bars[6].low = null;
+          results.push(hint(5, 11), hint(5, 9));
+          return results.every(value => value === null);
+        })()""")
+        self.assertTrue(out)
+
+    def test_first_and_last_half_slots_match_saved_candle(self):
+        out = run_expr("""(() => {
+          const bars = makeK(), dates = D.buildDateIndexMap(bars, '1d');
+          bars[0].high = 21;
+          bars[9].high = 22;
+          return [-0.51,-0.5,-0.1,9,9.25,9.499,9.5].map(idx => {
+            const saved = D.pointFromIdx(idx, 12, dates, bars.length);
+            const hint = D.polyExtreme(bars, {idx, price:12}, [{idx:5,price:10}]);
+            return [saved.t, hint ? dates.dates[hint.idx] : null];
+          });
+        })()""")
+        self.assertEqual([a for a, _ in out], [b for _, b in out])
+        self.assertEqual([bool(a) for a, _ in out], [False, True, True, True, True, True, False])
+
+
+@unittest.skipUnless(shutil.which("node"), "需要 node")
 class TestDrawingsGeom(unittest.TestCase):
     PEXPR = """{
       x: (idx) => 50 + 10 * idx,

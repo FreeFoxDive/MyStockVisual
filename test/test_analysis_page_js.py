@@ -136,8 +136,9 @@ class AnalysisPageStaticTest(unittest.TestCase):
         self.assertIn("loadAnalysis()", auth)
         self.assertNotIn("is_admin", auth, "分析页对所有登录用户开放")
         self.assertNotIn("/trades.html", auth)
-        menu = _extract_fn(self.src, "toggleUserMenu")
-        self.assertIn("is_admin", menu, "用户管理入口仍只给管理员")
+        self.assertIn("initUserMenu(data)", auth)
+        for page in (self.src, self.trades):
+            self.assertIn('src="/js/user-menu.js"', page)
         self.assertIn('href="/admin.html#users"', self.src)
         self.assertIn('href="/quant.html"', self.src)
 
@@ -178,6 +179,56 @@ class AnalysisPageHelpersTest(unittest.TestCase):
     def _run(self, body: str):
         raw = run_node(self.fns + "\n" + body)
         return json.loads(raw)
+
+    def test_user_menu_requires_admin_and_fits_after_wrap(self):
+        script = (STATIC_DIR / "js" / "user-menu.js").read_text(encoding="utf-8")
+        run_node(script + """
+const assert = require('node:assert/strict');
+const window = new EventTarget(), document = new EventTarget();
+document.documentElement = {clientWidth: 320};
+const wrap = new EventTarget(), menu = {style: {}, hidden: true, offsetWidth: 170};
+const button = new EventTarget();
+button.setAttribute = (key, value) => { button[key] = value; };
+document.getElementById = id => ({'user-wrap': wrap, 'toolbar-user': button, 'user-menu': menu})[id];
+initUserMenu({username: 'test', is_admin: false});
+button.dispatchEvent(new Event('click'));
+assert.ok(menu.hidden && button.disabled);
+initUserMenu({username: 'admin', is_admin: true});
+wrap.getBoundingClientRect = () => ({left: 16, right: 88});
+button.dispatchEvent(new Event('click'));
+assert.ok(!menu.hidden && !button.disabled);
+assert.equal(menu.style.left, '0px');
+wrap.getBoundingClientRect = () => ({left: 224, right: 296});
+window.dispatchEvent(new Event('resize'));
+assert.equal(menu.style.left, '-98px');
+wrap.contains = () => false;
+document.dispatchEvent(new Event('click'));
+assert.ok(menu.hidden);
+assert.equal(button['aria-expanded'], 'false');
+""")
+
+    def test_sort_direction_tracks_only_current_column(self):
+        src = ANALYSIS_HTML.read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(src, name) for name in ("sortTrades", "renderTrades"))
+        run_node(script + """
+const assert = require('node:assert/strict');
+const state = {sortKey: 'exit_date', sortDir: -1};
+const headings = ['symbol', 'exit_date', 'pnl'].map(key => ({
+  dataset: {key},
+  setAttribute(name, value) { this[name] = value; },
+  removeAttribute(name) { delete this[name]; }
+}));
+const document = {querySelectorAll: () => headings, getElementById: () => ({})};
+const active = () => headings.filter(h => h['aria-sort']).map(h => [h.dataset.key, h['aria-sort']]);
+renderTrades();
+assert.deepEqual(active(), [['exit_date', 'descending']]);
+sortTrades('symbol');
+assert.deepEqual(active(), [['symbol', 'ascending']]);
+sortTrades('symbol');
+assert.deepEqual(active(), [['symbol', 'descending']]);
+sortTrades('pnl');
+assert.deepEqual(active(), [['pnl', 'descending']]);
+""")
 
     def test_parse_capital_clamps(self):
         out = self._run("""

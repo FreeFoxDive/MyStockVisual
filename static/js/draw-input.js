@@ -5,7 +5,7 @@
 })(typeof self !== 'undefined' ? self : this, function() {
   'use strict';
   function bind(el, api) {
-    let active = null, suppressUntil = 0;
+    let active = null, suppressUntil = 0, mouseReleased = false;
     const listeners = [];
     const on = (type, fn) => {
       el.addEventListener(type, fn, {capture: true, passive: false});
@@ -39,6 +39,7 @@
       if (e.button !== 0 || e.isPrimary === false) return;
       // 新手势及其兼容鼠标/触摸事件不属于上一次捕获。
       suppressUntil = 0;
+      mouseReleased = false;
       if (!api.enabled()) return;
       const ev = eventAt(e);
       if (!api.owns(ev)) return;
@@ -68,6 +69,7 @@
       if (old.deferred) api.down(ev); // Touch can refine the point until release.
       active = null; // 先结束手势，up 里切工具时 cancel 才是空操作。
       suppressUntil = Date.now() + 500;
+      mouseReleased = e.pointerType === 'mouse';
       release(old.id);
       api.up(ev, old.deferred);
     });
@@ -78,7 +80,12 @@
     // zrender listens to mouse/touch as well as pointer events on some browsers.
     // Block their compatibility stream so one gesture cannot create two points.
     ['mousedown', 'mousemove', 'mouseup', 'click', 'touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach(type => {
-      on(type, e => { if (active || Date.now() < suppressUntil) stop(e); });
+      on(type, e => {
+        // 鼠标松手后立刻放行无按键的悬停，让 zrender 跟踪下一折点。
+        // 触屏、笔和取消操作仍保留完整的兼容事件去重窗口。
+        const hover = mouseReleased && type === 'mousemove' && !e.buttons && !e.sourceCapabilities?.firesTouchEvents;
+        if (active || (!hover && Date.now() < suppressUntil)) stop(e);
+      });
     });
     return {cancel, dispose() { cancel(); listeners.forEach(([type, fn]) => el.removeEventListener(type, fn, true)); }};
   }
