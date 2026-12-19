@@ -2239,9 +2239,11 @@ function buildOhlcPoint(k, impulseOn) {
   return { value, itemStyle: { color: c, color0: c, borderColor: c, borderColor0: c } };
 }
 
-function buildVolPoint(k) {
+function buildVolPoint(k, prevClose) {
   if (isHaltBar(k)) return { value: k.volume || 0, itemStyle: { color: C().halt } };
-  const up = (k.close || 0) >= (k.open || 0);
+  // 开收同价时按前一根收盘价定色，缺少参考价或持平时沿用红色。
+  const base = k.close === k.open && Number.isFinite(prevClose) ? prevClose : k.open;
+  const up = (k.close || 0) >= (base || 0);
   return { value: k.volume || 0, itemStyle: { color: up ? C().up : C().down } };
 }
 
@@ -4801,7 +4803,15 @@ VisualMarketStore.watch(() => marketStore.last, (change) => {
     updateQuoteDisplay(q);
     if (STATE.klineData && STATE.klineData.symbol === symbol) STATE.klineData.quote = q;
     updateLiveStockInfo(q, symbol);
-    updateLivePriceLine(q, symbol);
+    // 分时可能先于快照到达。昨收补齐或修订时才重画受影响的首根，并保留当前缩放。
+    const intra = STATE.intradayData;
+    const first = intra?.bars?.[0];
+    if (STATE.period === 'intraday' && first && syncIntradayPrevClose(intra)
+        && first.open === first.close && !isHaltBar(first) && document.getElementById('chk-volume').checked) {
+      renderIntraday(intra, true);
+    } else {
+      updateLivePriceLine(q, symbol);
+    }
     patchTodayBarOhlcv(q, symbol);
   } else if (change.kind === 'depth') {
     STATE.depth = change.value;
@@ -5252,7 +5262,7 @@ function patchLastBarOnChart() {
       pK.markPoint = { data: updated.concat(signals) };
     }
   }
-  copyLast('成交量', buildVolPoint(k));
+  copyLast('成交量', buildVolPoint(k, klines[lastIdx - 1]?.close));
   eff.ma.forEach((values, i) => {
     if (!isRepeatedAnnualMa(i)) copyLast(`MA${STATE.maPeriods[i]}`, values[lastIdx]);
   });
@@ -6048,6 +6058,17 @@ async function syncPanelConfigWithServer() {
 // ═══════════════════════════════════════════════════════════════
 // INTRADAY (分时图)
 // ═══════════════════════════════════════════════════════════════
+// 盘前仍可能在看上一交易日的分时，只接受与图中标的、交易日都匹配的快照。
+function syncIntradayPrevClose(data) {
+  if (!data?.date || data.symbol !== STATE.symbol) return false;
+  const quote = marketStore.quotes[data.symbol];
+  const prevClose = Number(quote?.prev_close);
+  if (!Number.isFinite(prevClose) || prevClose <= 0 || prevClose === data.prev_close
+      || chartQuoteDay(quote) !== data.date) return false;
+  data.prev_close = prevClose;
+  return true;
+}
+
 async function fetchIntraday(opts) {
   if (STATE.period !== 'intraday') return;
   const symbol = STATE.symbol;
@@ -6124,9 +6145,7 @@ async function fetchIntraday(opts) {
       delete id.rows;
     }
     if (!id.bars || id.bars.length === 0) { if (loading) showToast('暂无分时数据'); return; }
-    const latest = marketStore.quotes[symbol];
-    if (latest?.prev_close > 0 && chartQuoteDay(latest) === id.date) id.prev_close = latest.prev_close;
-    else if (base?.date === id.date) id.prev_close ??= base.prev_close;
+    if (base?.date === id.date) id.prev_close ??= base.prev_close;
     STATE.intradayData = id;
     renderIntraday(STATE.intradayData);
     finishMinuteViewRequest(minuteAttempt, id);
@@ -6201,6 +6220,7 @@ function barTooltip(bar) {
 
 function renderIntraday(data, keepZoom = false) {
   const chart = STATE.chart;
+  syncIntradayPrevClose(data);
   // 旧分时缓存可能没有 ETF 类型，等新响应后再为它设置股吧地址。
   if (data.symbol === STATE.symbol && (data.is_index || typeof data.is_etf === 'boolean')) updateSymbolLink(data);
   // 侧栏(基本信息) + 五档 显隐；五档手机在右缘且只分时
@@ -6270,10 +6290,9 @@ function renderIntraday(data, keepZoom = false) {
 
   // 成交量（可关闭）
   if (showVolume) {
-    const vols = pad((b) => {
-      if (isHaltBar(b)) return { value: b.volume || 0, itemStyle: { color: C().halt } };
-      const up = (b.close || 0) >= (b.open || 0);
-      return { value: b.volume || 0, itemStyle: { color: up ? C().up : C().down } };
+    const vols = pad((b, slot) => {
+      const prev = intradayBarAtOrBefore(slot - 1);
+      return buildVolPoint(b, prev ? prev.close : data.prev_close);
     });
     grids.push({ left: gridLeft, right: gridRight, top: `${nextTop}%`, height: '11%' });
     xAxes.push({ gridIndex: gi, type: 'category', data: times, show: false, axisLabel: { color: C().axisText, fontSize: 10, rotate: 30, interval: 29 } });
@@ -7456,7 +7475,7 @@ function updateChart(reTheme) {
   // ── Readonly series data ──
   const impulseOn = STATE.impulseEnabled && isElderPeriod(STATE.period);
   const ohlc = klines.map((k) => buildOhlcPoint(k, impulseOn));
-  const vols = klines.map((k) => buildVolPoint(k));
+  const vols = klines.map((k, i) => buildVolPoint(k, klines[i - 1]?.close));
   const eff = effectiveMaBoll(klines);
   const maColors = maLineColors();
   const maDefs = eff.ma.map((data, i) => ({ name: `MA${STATE.maPeriods[i]}`, data, color: maColors[i] }))

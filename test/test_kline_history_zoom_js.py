@@ -29,7 +29,9 @@ for (const name of [
   'toggleFullKlineHistory', 'historyPageWithQuotaRetry',
   'chartWindowKey', 'klineZoomWindow', 'segmentZoomWindow', 'finishKlineUpdateAnimations', 'updateChart',
   'applyFutureSlots', 'buildFutureZoneMarkArea', 'mergeFutureZone', 'buildKlineSignalMarks',
-  'buildOhlcPoint', 'isHaltBar', 'buildVolPoint', 'calcGridLayout', 'fmtVolume', 'barTooltip',
+  'buildOhlcPoint', 'isHaltBar', 'haltCandleStyle', 'buildVolPoint', 'calcGridLayout', 'fmtVolume', 'barTooltip',
+  'renderIntraday', 'intradaySessionSlots', 'intradayPad', 'intradayBarAtOrBefore', 'intradayBarAt', 'intradayAvgLabel',
+  'chartQuoteDay', 'syncIntradayPrevClose',
   'requestBarPatchDraw', 'patchLastBarOnChart', 'patchIndicatorLastPoints', 'buildMacdHistPoint',
   'initChart', 'chartModel', 'switchPeriod', 'resetKlineZoom', 'klineDataZoomOptions', 'scheduleChartZoomSync',
   'canLoadSegmentAfter', 'drawCtx', 'drawSupported', 'drawMapper', 'priceYMapper',
@@ -44,7 +46,8 @@ Object.assign(globalThis, {
   STATE: {}, window: { Drawings, addEventListener: noop }, Drawings,
   document: { createElement: () => null, getElementById: id => id === 'chart-history-loading' ? overlay
     : id === 'btn-full-history' ? fullButton : ({ checked: id === 'chk-volume' }) },
-  C: () => ({ up: '#f00', down: '#090' }), panelGridLeft: () => 60, panelGridRight: () => 20,
+  C: () => ({ up: '#f00', down: '#090', halt: '#888' }), panelGridLeft: () => 60, panelGridRight: () => 20,
+  sidePanelOn: () => false, INTRADAY_EMPTY_CANDLE: '-', marketStore: { quotes: {} },
   effectiveMaBoll: () => ({ ma: [] }), maLineColors: () => [],
   isChipPeriod: () => false, drawNeedsFuture: () => STATE.draw.autoLines,
   isPhoneUi: () => false, mainRowOffsets: () => ({ title: 0 }), MAIN_TITLE_FONT: '',
@@ -140,6 +143,93 @@ async function probe(period, position, panels = []) {
         has_more: end > page.length, rows: page.map(b => fields.map(f => b[f])),
         ...(minuteOverview ? { history_remote: true, history_extended: true } : {}) }) };
     };
+    if (position === 'latePrevClose') {
+      const day = '2026-12-18';
+      // 固定窗口缺少 09:30，首根实际成交落在 09:31。
+      const bars = [{ time: '09:31', open: 10, close: 10, high: 10, low: 10, volume: 100 }];
+      STATE.intradayData = { symbol, date: day, timestamp_phase: 'end_with_auction', bars };
+      let notify;
+      Object.assign(globalThis, {
+        VisualMarketStore: { watch: (_, fn) => { notify = fn; } },
+        updateQuoteDisplay: noop, updateLiveStockInfo: noop, updateLivePriceLine: noop, patchTodayBarOhlcv: noop,
+      });
+      vm.runInThisContext(html.match(/^VisualMarketStore\.watch\(\(\) => marketStore\.last[\s\S]*?^\}\);/m)[0]);
+      const quote = (quote_trade_date, prev_close) => {
+        const value = marketStore.quotes[symbol] = { quote_trade_date, prev_close };
+        notify({ kind: 'quote', symbol, value });
+      };
+      const series = () => chart.getModel().getSeriesByName('成交量')[0];
+      const color = () => series().option.data[1].itemStyle.color;
+      const zoom = () => chart.getModel().getComponent('dataZoom', 0).option.end;
+      renderIntraday(STATE.intradayData);
+      chart.dispatchAction({ type: 'dataZoom', start: 0, end: 40 });
+      const before = zoom(), initial = color();
+      quote('2026-12-17', 10.5);
+      const stale = color();
+      quote(day, 10.5);
+      const updated = color(), current = series();
+      quote(day, 10.5);
+      const stable = current === series();
+      // 同日缓存缺昨收，快照已先到，后续可能只有空增量。
+      STATE.intradayData = { ...STATE.intradayData, prev_close: undefined };
+      renderIntraday(STATE.intradayData, true);
+      return { initial, stale, updated, stable, cached: color(), before, after: zoom() };
+    }
+    if (position === 'openingVolume') {
+      const day = '2026-12-18';
+      const flat = (time, price) => ({ time, open: price, close: price, low: price, high: price, volume: 100 });
+      const bars = [flat('09:30', 10), flat('09:31', 10.1)];
+      const colors = () => chart.getModel().getSeriesByName('成交量')[0].option.data.map(p => p?.itemStyle.color);
+      const result = [];
+      for (const prev_close of [10.5, 9.5, 10]) {
+        if (period === 'intraday') {
+          STATE.intradayData = { symbol, date: day, timestamp_phase: 'end_with_auction', prev_close, bars };
+          renderIntraday(STATE.intradayData);
+          result.push(colors().slice(0, 2));
+        } else {
+          data.klines = [
+            { ...flat('15:00', prev_close), date: '2026-12-17 15:00' },
+            ...bars.map(b => ({ ...b, date: day + ' ' + b.time })),
+          ];
+          renderFetchedKline(data);
+          result.push(colors().slice(1));
+        }
+      }
+      return result;
+    }
+    if (position === 'volumeColors') {
+      // 普通涨跌按开收判断，开收相等才看前收。末三根取比亚迪 2026-12-18 的实际价量。
+      const bar = (time, open, close, volume = 100) => ({
+        time, open, close, volume, low: Math.min(open, close), high: Math.max(open, close),
+      });
+      const bars = [
+        bar('14:53', 74.50, 74.50), bar('14:54', 74.55, 74.55),
+        bar('14:55', 74.51, 74.53), bar('14:56', 74.60, 74.56),
+        bar('14:57', 74.51, 74.52), bar('14:58', 74.52, 74.52, 35),
+        bar('14:59', 74.52, 74.52, 0), bar('15:00', 74.45, 74.45, 10935),
+      ];
+      const colors = () => chart.getModel().getSeriesByName('成交量')[0].option.data
+        .slice(-bars.length).map(p => p?.itemStyle.color);
+      if (period === 'intraday') {
+        STATE.intradayData = { symbol, bars };
+        renderIntraday(STATE.intradayData);
+        const full = colors();
+        STATE.intradayData.bars = bars.filter(b => b.time !== '14:59');
+        renderIntraday(STATE.intradayData);
+        return { full, gap: colors().slice(-2) };
+      }
+      data.klines = bars.map((b, i) => ({ ...b, date: date(i) }));
+      renderFetchedKline(data);
+      const full = colors();
+      if (period !== '1d') return { full };
+      const patched = [];
+      for (const price of [74.60, 74.45]) {
+        Object.assign(data.klines.at(-1), { open: price, close: price, low: price, high: price });
+        if (!patchLastBarOnChart()) throw new Error('日 K 量柱未更新');
+        patched.push(colors().at(-1));
+      }
+      return { full, patched };
+    }
     if (position.startsWith('reset')) {
       // 让主页的真实 dblclick / dataZoom 监听器绑定到这个 SSR 图表。
       globalThis.echarts = { init: () => chart };
@@ -393,7 +483,12 @@ async function probe(period, position, panels = []) {
   }
   const full = await probe('1d', 'full');
   const minuteOverview = await probe('1m', 'resetMinuteOverview');
-  console.log(JSON.stringify({ pages: results, roundTrips, resets, nearLeft, gestureReset, indicators, correction, polyHistory, liveAppend, full, minuteOverview }));
+  const volume = {};
+  for (const period of ['intraday', '1m', '1d']) volume[period] = await probe(period, 'volumeColors');
+  volume.opening = await probe('intraday', 'openingVolume');
+  volume.overnight = await probe('1m', 'openingVolume');
+  volume.late = await probe('intraday', 'latePrevClose');
+  console.log(JSON.stringify({ pages: results, roundTrips, resets, nearLeft, gestureReset, indicators, correction, polyHistory, liveAppend, full, minuteOverview, volume }));
 })().catch(error => { console.error(error.stack); process.exit(1); });
 """
 
@@ -402,6 +497,29 @@ class KlineHistoryZoomTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.results = json.loads(run_node(PROBE, str(VISUAL / "static")))
+
+    def test_volume_colors_match_across_intraday_klines_and_live_patch(self):
+        red, green, gray = "#f00", "#090", "#888"
+        volume = self.results["volume"]
+        for period in ("intraday", "1m", "1d"):
+            with self.subTest(period=period):
+                self.assertEqual(volume[period]["full"], [red, red, red, green, red, red, gray, green])
+        self.assertEqual(volume["intraday"]["gap"], [None, green])
+        self.assertEqual(volume["1d"]["patched"], [red, green])
+
+    def test_intraday_opening_volume_matches_overnight_minute_chart(self):
+        volume = self.results["volume"]
+        red, green = "#f00", "#090"
+        # 低开、高开、平开。第二根始终比当日首根高，不能继续用昨收。
+        self.assertEqual(volume["overnight"], [[green, red], [red, red], [red, red]])
+        self.assertEqual(volume["opening"], volume["overnight"])
+
+    def test_intraday_opening_volume_uses_only_matching_quote_and_keeps_zoom(self):
+        late = self.results["volume"]["late"]
+        self.assertEqual([late["initial"], late["stale"], late["updated"], late["cached"]],
+                         ["#f00", "#f00", "#090", "#090"])
+        self.assertTrue(late["stable"], "相同昨收的后续快照不应重建分时图")
+        self.assertEqual(late["before"], late["after"])
 
     def test_full_refresh_shows_reference_lines_without_animation(self):
         frames = self.results["indicators"]
