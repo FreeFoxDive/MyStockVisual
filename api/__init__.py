@@ -21,6 +21,8 @@ from api import daily_chart  # noqa: E402,F401
 from api import factors  # noqa: E402,F401
 from api import ignores  # noqa: E402,F401
 from api import kline  # noqa: E402,F401
+from api import chan  # noqa: E402,F401
+from api import macd  # noqa: E402,F401
 from api import market  # noqa: E402,F401
 from api import me  # noqa: E402,F401
 from api import models  # noqa: E402,F401

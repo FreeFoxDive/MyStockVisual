@@ -6,12 +6,12 @@
   const magic = new TextEncoder().encode('VREVIEW\x01');
   const decoder = new TextDecoder('utf-8', {fatal:true});
   const periods = new Set(['1m','5m','15m','30m','60m','1d','1w','1M']);
-  const tools = new Set(('line arrow ray horizontal vertical rect ellipse polyline channel fibonacci ' +
+  const tools = new Set(('line arrow ray horizontal vertical rect ellipse macdEllipse polyline channel fibonacci ' +
     'regression zone pivot measure long short prediction pen marker text bubble label mosaic mask').split(' '));
   const fields = ('schema type title name symbol period targetPeriod capturedAt adjust volumeUnit amountUnit ' +
     'tags notes favorite objects indicators maPeriods bollParams macdParams logScale padding view startAt attempts ' +
     'practiceMode startBlind blindUntil timestamp_phase timestamp_phases trading_sessions warmupCloses ' +
-    'start end incomplete finalBar warm length tail').split(' ');
+    'start end incomplete finalBar warm length tail chanLines chanMode').split(' ');
   const text = (value,n) => typeof value === 'string' && value.length <= n;
   const record = v => v !== null && typeof v === 'object' && !Array.isArray(v);
   const integer = (v,lo,hi) => Number.isInteger(v) && v>=lo && v<=hi;
@@ -32,27 +32,101 @@
     }
   }
 
-  function checkBar(b) {
+  // 分钟柱可以按起点或终点标记。实际观察时间必须在同一天、相差至多一个周期。
+  function validThrough(period,date,through) {
+    return period?.endsWith('m') && time(date) && date.length===16 && time(through) && through.length===16 &&
+      date.slice(0,10)===through.slice(0,10) &&
+      Math.abs(Date.parse(date.replace(' ','T')+'Z')-Date.parse(through.replace(' ','T')+'Z'))<=parseInt(period,10)*60000;
+  }
+
+  function checkBar(b,period) {
     check(record(b) && time(b.time) && [b.open,b.high,b.low,b.close].every(number) &&
       b.low<=Math.min(b.open,b.close) && b.high>=Math.max(b.open,b.close), 'K 线时间或价格无效');
     check([b.volume,b.amount].every(v=>v==null || (number(v) && v>=0)), '成交量额无效');
     const keys=Object.keys(b);
-    check(keys.length<=120 && keys.every(k=>k==='time' ||
+    if ('through' in b) check(validThrough(period,b.time,b.through),'行情截止时间无效');
+    check(keys.length<=120 && keys.every(k=>k==='time' || k==='through' ||
       (/^[a-z][a-z0-9_]{0,39}$/i.test(k) && k!=='constructor' && k!=='prototype' &&
         (b[k]===null || number(b[k]) || typeof b[k]==='boolean'))),
       '行情字段无效');
   }
 
-  function checkObjects(objects, image) {
+  function checkFrozenGaps(line,period) {
+    const invalid='缠论冻结断点无效';
+    const valid=t=>time(t) && t.length===(period?.endsWith('m')?16:10);
+    check(valid(line.until) && !('missingRanges' in line) && Array.isArray(line.frozenGaps) &&
+      integer(line.frozenGaps.length,1,100000),invalid);
+    const drawings=typeof module==='object'?require('./drawings.js'):root.Drawings;
+    const slot=t=>drawings.periodBucket(t,period) ?? t;
+    const until=slot(line.until);
+    let previous='';
+    for (const gap of line.frozenGaps) {
+      check(Array.isArray(gap) && (gap.length===1 || gap.length===2) && gap.every(valid),invalid);
+      const left=slot(gap[0]),right=slot(gap.at(-1));
+      // 两个相邻开区间可共用实际柱，单点不能重复或与已有区间重叠。
+      check(right<=until && (gap.length===1 ? left>previous : left>=previous && right>left),invalid);
+      previous=right;
+    }
+  }
+
+  function checkFrozenBars(line,period) {
+    const legacy='frozenMinutes' in line;
+    const rows=legacy ? line.frozenMinutes : line.frozenBars;
+    const minute=period?.endsWith('m');
+    // 部分预判柱尚无正式槽，数量不能受当前回放根数限制。旧版只记录有 through 的行。
+    check(line.partialFrom && Array.isArray(rows) && integer(rows.length,1,100000) &&
+      (legacy ? minute && !('frozenBars' in line) :
+        rows[0]?.[0]===line.partialFrom && rows.at(-1)?.[0]===line.until),'缠论冻结范围无效');
+    let lastDate='', lastTime='';
+    for (const row of rows) {
+      check(Array.isArray(row) && (row.length===6 || (!legacy && row.length===5)),'缠论冻结行情无效');
+      const [date,high,low,hist,dif,through]=row;
+      check(time(date) && date.length===(minute?16:10) && date>lastDate &&
+        date>=line.partialFrom && date<=line.until && number(high) && number(low) && high>=low &&
+        [hist,dif].every(v=>v===null || number(v)),'缠论冻结行情无效');
+      if (row.length===6) {
+        check(validThrough(period,date,through) && through>lastTime,'缠论冻结分钟无效');
+        lastTime=through;
+      }
+      lastDate=date;
+    }
+  }
+
+  function checkMacd(o, image) {
+    check(!image && o.id!=='@missing' && periods.has(o.period) &&
+      ['range','wave','both'].includes(o.mode) && ['red','green'].includes(o.color) &&
+      (!('reverse' in o) || typeof o.reverse==='boolean') &&
+      ['forward','hfq','none'].includes(o.adjust) && time(o.start) && time(o.end) && o.start<=o.end &&
+      record(o.refs) && Object.entries(o.refs).every(([k,v])=>
+        ['red','green'].includes(k) && text(v,128) && v && v!==o.id) &&
+      Object.keys(o).every(k=>['id','type','period','adjust','mode','color','start','end','refs','reverse',
+        'hidden','locked','practice','progress'].includes(k)), 'MACD 统计椭圆无效');
+  }
+
+  function checkObjects({objects,period,warm}, image) {
     check(Array.isArray(objects) && objects.length<=300, '最多保存 300 个图形');
     const ids=new Set();
     for (const o of objects) {
       check(record(o) && text(o.id,128) && o.id && !ids.has(o.id) && tools.has(o.type) && text(o.text??'',300));
       ids.add(o.id);
-      check(Array.isArray(o.points) && integer(o.points.length,1,4096));
-      for (const p of o.points) {
+      if (o.type==='macdEllipse') checkMacd(o,image);
+      else check(Array.isArray(o.points) && integer(o.points.length,1,4096));
+      for (const p of o.points || []) {
         check(record(p) && number(p.price) && (image ? number(p.time) : time(p.time)) &&
           number(p.offset??0) && number(p.index??0) && text(p.panel??'',20), '绘图坐标无效');
+      }
+      if ('sourcePivot' in o) {
+        check(!image && o.type==='pivot' && o.sourcePivot===true && !o.practice &&
+          o.period===period && o.points.length===2,'中枢原图来源无效');
+      }
+      if ('pivotThrough' in o) {
+        check(o.sourcePivot && validThrough(period,o.points.map(p=>p.time).sort().at(-1),o.pivotThrough),
+          '中枢取证时间无效');
+      }
+      if ('pivotLeft' in o) {
+        check(!image && o.type==='pivot' && o.reference && o.locked && !o.practice && o.period===period &&
+          o.points.length===2 && Math.min(o.points[0].index,o.points[1].index)===0 &&
+          number(o.pivotLeft) && o.pivotLeft>=-warm && o.pivotLeft<0, '中枢左侧预热范围无效');
       }
       const style=o.style??{};
       check(record(style) && [style.color,style.bg].every(s=>s==null || (text(s,64) && /^[\w#.,%() -]+$/.test(s))));
@@ -74,7 +148,30 @@
     check(['favorite','incomplete','logScale','startBlind'].every(k=>!(k in doc) || typeof doc[k]==='boolean'));
     check([doc.warm,doc.length,doc.tail].every(n=>integer(n,0,100000)) && doc.warm<=5000);
     const total=doc.length+doc.tail, image=doc.type==='image';
-    checkObjects(doc.objects,image);
+    checkObjects(doc,image);
+    if ('chanMode' in doc) check(['off','source','new','old'].includes(doc.chanMode));
+    if ('chanLines' in doc) {
+      check(!image && Array.isArray(doc.chanLines) && doc.chanLines.length<=500);
+      for (const line of doc.chanLines) {
+        check(record(line) && time(line.start) && (!line.until || time(line.until)) &&
+          (line.partialFrom===undefined || (time(line.partialFrom) && time(line.until) && line.partialFrom<=line.until)) &&
+          (line.macdPending===undefined || (line.macdPending===true && !!line.partialFrom)) &&
+          ['old','new'].includes(line.rule) && Object.keys(line).every(k=>
+            ['start','until','partialFrom','macdPending','missingRanges','frozenGaps','frozenMinutes','frozenBars','rule','color','width','levels','show'].includes(k)), '缠论折线设置无效');
+        if ('frozenGaps' in line) checkFrozenGaps(line,doc.period);
+        if ('frozenBars' in line || 'frozenMinutes' in line) checkFrozenBars(line,doc.period);
+        if ('missingRanges' in line) {
+          const n=doc.warm+total;
+          check(time(line.until) && Array.isArray(line.missingRanges) && line.missingRanges.length<=n &&
+            line.missingRanges.every((range,i)=>Array.isArray(range) && range.length===2 &&
+              integer(range[0],i?line.missingRanges[i-1][1]:0,n-1) && integer(range[1],range[0]+1,n)),
+            '缠论冻结缺数范围无效');
+        }
+        check(!line.show || (record(line.show) && Object.values(line.show).every(v=>typeof v==='boolean')));
+        check(!line.levels || (Array.isArray(line.levels) && line.levels.every(n=>integer(n,1,100))));
+        check(!line.color || (text(line.color,7) && /^#[\da-f]{6}$/i.test(line.color)));
+      }
+    }
     check(Array.isArray(doc.attempts??[]) && (doc.attempts?.length??0)<=500);
     if ('trading_sessions' in doc) {
       check(record(doc.trading_sessions),'交易时段无效');
@@ -112,7 +209,7 @@
     if (doc.timestamp_phase!=null) check(phases.includes(doc.timestamp_phase));
     if (doc.timestamp_phases!=null) check(record(doc.timestamp_phases) &&
       Object.entries(doc.timestamp_phases).every(([k,v])=>time(k) && phases.includes(v)));
-    if (doc.finalBar) checkBar(doc.finalBar);
+    if (doc.finalBar) checkBar(doc.finalBar,doc.period);
   }
 
   function metadata(payload,portable=false) {
@@ -225,7 +322,7 @@
       check(Array.isArray(part) && integer(part.length,1,1536) &&
         rows.length+part.length<=doc.warm+doc.length+doc.tail,'行情分块无效');
       for (const bar of part) {
-        checkBar(bar);
+        checkBar(bar,doc.period);
         check(!rows.length || bar.time>rows.at(-1).time,'K 线时间不递增');
         rows.push(bar);
       }

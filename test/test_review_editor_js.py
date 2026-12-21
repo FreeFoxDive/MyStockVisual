@@ -112,6 +112,21 @@ ed.setContext({blind:false,practice:''});
 small.matches=true;small.events.change();
 assert.ok(!toolbar.children.find(x=>x.dataset.tool==='trend'));
 assert.deepEqual(ed.objects(),original);
+const anchor={time:'2007-06-14 10:00',price:101},later={time:'2007-06-14 10:05',price:104};
+const pivot={id:'source',type:'pivot',period:'5m',points:[anchor,later],progress:35};
+const trial={...pivot,id:'trial',practice:'p1'};
+const marks=[pivot,trial,{...trial,practice:'p2'},{...trial,hidden:true},{...trial,period:'1m'},
+  {...trial,progress:36},{...trial,type:'rect'},{...trial,type:'zone'},
+  {...trial,points:[anchor,{...later,panel:'macd'}]}];
+assert.deepEqual(ed.pivots(later.time,marks),[],'image annotations do not change analysis');
+ed.setContext({image:false,period:'5m',progress:35});
+assert.deepEqual(ed.pivots(later.time,marks),[pivot]);
+for (const blind of [true,false]) {
+  ed.setContext({blind,practice:'p1'});
+  assert.deepEqual(ed.pivots(later.time,marks),[trial]);
+  assert.deepEqual(ed.pivots(anchor.time,marks),[],'do not read an unrevealed anchor');
+  assert.deepEqual(ed.pivots(undefined,marks),[],'no session bars yet');
+}
 ed.destroy();
 assert.equal(stage.events.pointerdown,undefined);
 process.stdout.write('ok');

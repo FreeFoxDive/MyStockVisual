@@ -119,7 +119,7 @@ window.addEventListener('load', async () => {
   }
   function annualTooltip(index, value, color) {
     return [...candleTooltip(index).querySelectorAll('.trade-tip-field')].some(el =>
-      el.textContent === `MA(250)＝${value}` && (!color || el.querySelector(`b[style="color:${color}"]`)));
+      el.textContent === `MA250 ${value}` && (!color || el.querySelector(`b[style="color:${color}"]`)));
   }
   if (window.top !== window && !window.frameElement.dataset.drill) {
     await waitFor(() => pointDates(STATE.draw.drawings[0]?.points || []) === continuedDates.join()
@@ -139,11 +139,18 @@ window.addEventListener('load', async () => {
     tip.style.cssText = 'position:absolute;width:160px;white-space:normal;word-break:break-word';
     document.body.append(tip);
     const fields = [...tip.querySelectorAll('.trade-tip-field')];
-    assert(tip.textContent.includes('ATR(14)＝0.382 ｜ ATR(20)＝0.415'), 'both ATR windows in the mobile tooltip');
+    assert(tip.textContent.includes('ATR14 0.382ATR20 0.415'), 'both ATR windows in the mobile tooltip');
     assert(fields.every(el => getComputedStyle(el).whiteSpace === 'nowrap'
       && el.querySelector('b') && el.offsetWidth <= tip.clientWidth), 'mobile wraps only between fields');
-    const atrFields = fields.filter(el => el.textContent.startsWith('ATR('));
+    const atrFields = fields.filter(el => el.textContent.startsWith('ATR'));
     assert(atrFields[0].offsetTop < atrFields[1].offsetTop, 'narrow tooltip can wrap the ATR pair');
+    tip.style.width = '246px';
+    const priceFields = [...tip.querySelectorAll('.bar-tip-prices .trade-tip-field')];
+    const visualOrder = () => [...priceFields].sort((a, b) =>
+      a.offsetTop - b.offsetTop || a.offsetLeft - b.offsetLeft).map(el => el.textContent[0]).join('');
+    assert(visualOrder() === '开高收低量额', 'two-column tooltip pairs volume with amount');
+    tip.style.width = '304px';
+    assert(visualOrder() === '开高量收低额', 'three-column tooltip aligns quantity and turnover at the right');
     tip.remove();
     assert(STATE._chip, 'chips reduce the available legend width');
     const { labels, hoverBoxes } = legendReadouts();
@@ -389,7 +396,7 @@ window.addEventListener('load', async () => {
           && width === 2 && color === C().annualMa && color !== ma10.lineStyle.color,
         'daily MA10 and MA250 have distinct colors and widths in ' + theme);
         assert(annualLegend('1', color) && annualTooltip(0, '1.00', color), 'annual MA readouts match the curve color in ' + theme);
-        assert(candleTooltip(5).textContent.includes('ATR(14)＝0.050 ｜ ATR(20)＝0.055'), 'historical ATRs in ' + theme);
+        assert(candleTooltip(5).textContent.includes('ATR14 0.050ATR20 0.055'), 'historical ATRs in ' + theme);
       }
       applyTheme(originalTheme);
       updateChart(true);
@@ -407,8 +414,8 @@ window.addEventListener('load', async () => {
       requestBarPatchDraw();
       await waitFor(() => ma250().data.at(-1) === 1.002, 'live annual MA point');
       assert(annualLegend('1.002') && annualTooltip(299, '1.002'), 'live annual MA readouts use the patched close');
-      assert(candleTooltip(299).textContent.includes('ATR(20)＝0.444')
-        && candleTooltip(5).textContent.includes('ATR(20)＝0.055'), 'live ATR patch leaves earlier bars unchanged');
+      assert(candleTooltip(299).textContent.includes('ATR20 0.444')
+        && candleTooltip(5).textContent.includes('ATR20 0.055'), 'live ATR patch leaves earlier bars unchanged');
       applyServerBars([{ ...last, close: 1 }]);
       requestBarPatchDraw();
       await waitFor(() => ma250().data.at(-1) === 1, 'restore fixture close');
@@ -599,6 +606,418 @@ window.addEventListener('load', async () => {
     const { left, right, height } = button.getBoundingClientRect();
     return !button.hidden && height > 0 && left >= 0 && right <= doc.documentElement.clientWidth;
   }
+  async function checkChanLines() {
+    const symbol = '600004.SH', originalFetch = window.fetch;
+    const panel = document.getElementById('chan-panel');
+    const status = document.getElementById('chan-state');
+    const button = name => panel.querySelector('[data-act="' + name + '"]');
+    const lines = () => panel.querySelector('[data-select="line"]');
+    const reads = [], saves = [], styleSaves = [];
+    // 记录实测 Flask / SQLite 响应。行情由离线样本提供。
+    window.fetch = async (url, options) => {
+      const response = await originalFetch(url, options);
+      if (String(url).startsWith('/api/chan-lines')) {
+        const payload = await response.clone().json();
+        if (payload.symbol === symbol) reads.push(payload);
+        if (options?.method === 'PUT') (String(url).endsWith('/preferences') ? styleSaves : saves).push(payload);
+      }
+      return response;
+    };
+    function place(index, pointerType) {
+      document.querySelector('#draw-palette [data-tool="chan"]').click();
+      const P = drawMapper();
+      chartGesture(P.x(index), P.y(STATE.klineData.klines[index].close), pointerType);
+    }
+    function select(index) {
+      lines().value = String(index);
+      lines().dispatchEvent(new Event('change', {bubbles:true}));
+    }
+    async function checkChanTooltip() {
+      assert(button('layer-merged').getAttribute('aria-pressed') === 'false', 'merged candles start hidden');
+      assert(panel.textContent.includes('中枢需连续三段重叠'), 'explain why pens alone have no formal center');
+      button('show-overlaps').click();
+      await waitFor(()=>panel.querySelector('[data-select="kind"]')?.value==='overlap' &&
+        panel.textContent.includes('中间笔') && ChanDraw.capture()[0].show.overlaps,
+        'inspect a local pen overlap in its own category');
+      assert(!panel.querySelector('[data-select="kind"] option[value="center"]'),
+        'the helper alone does not populate the formal center list');
+      key('z',document,{ctrlKey:true});
+      await waitFor(()=>!status.hidden && !ChanDraw.capture()[0].show.overlaps,
+        'undo the per-line overlap display');
+      status.click();
+      await waitFor(()=>!panel.hidden && button('show-overlaps'), 'return to the line after undo');
+      const data = STATE.klineData, original = data.klines;
+      try {
+        // 让同一根 K 线同时位于第九笔、第三段和第一个已确认中枢。
+        const prices = [11,11,11,10];
+        for (const target of [14,12,16,13,15,11,14,12,17,14,15,10,11,10]) {
+          const start = prices.at(-1);
+          for (let j = 1; j <= 4; j++) prices.push(start + (target - start) * j / 4);
+        }
+        data.klines = original.map((b,i) => ({...b,open:prices[i],close:prices[i],high:prices[i],low:prices[i],
+          macd_hist:Math.sin(i-2)/10,macd_dif:Math.cos(i-2)/10}));
+        ChanDraw.dirty();
+        renderFetchedKline(data);
+        await waitFor(() => button('locate-center') && panel.textContent.includes('中枢 1 已确认'),
+          'first completed center can be located');
+        button('locate-center').click();
+        await waitFor(() => panel.querySelector('[data-select="kind"]')?.value === 'center', 'inspect the center');
+        await waitFor(() => drawMapper().x(39.5) + STATE.chart.getDom().getBoundingClientRect().left
+          < panel.getBoundingClientRect().left, 'right edge of the center is clear of the inspector');
+        toggleDrawMode();
+        await waitFor(() => !STATE.draw.enabled && STATE.draw.visible, 'return to reading mode');
+        const tip = candleTooltip(36).querySelector('.bar-tip .ch-tip')?.textContent || '';
+        assert(['笔 9 ↑','线段 3 ↑','基础中枢 1','11 – 16','构成段','盘整顶背驰 · 双指标','终点 DIF']
+          .every(s => tip.includes(s)), 'daily candle tooltip includes pen, center and divergence evidence: ' + tip);
+        assert(!candleTooltip(0).querySelector('.ch-tip'), 'no empty section before the analysis start');
+      } finally {
+        data.klines = original;
+        if (!STATE.draw.enabled) toggleDrawMode();
+        ChanDraw.dirty();
+        renderFetchedKline(data);
+        if (panel.hidden) status.click();
+        await waitFor(() => !panel.hidden && panel.textContent.includes('中枢需连续三段重叠'), 'restore the daily sample');
+      }
+    }
+    async function checkPenDrill() {
+      const back = document.getElementById('chan-back');
+      const picker = name => panel.querySelector('[data-select="' + name + '"]');
+      const choose = (name, value) => {
+        picker(name).value = value;
+        picker(name).dispatchEvent(new Event('change', {bubbles:true}));
+      };
+      choose('kind', 'pen');
+      await waitFor(() => picker('item').options[0].text.includes('2026-05-27'), 'pick a confirmed daily pen');
+      choose('item', '0');
+      const ready = () => !panel.hidden && picker('kind')?.value === 'pen' && picker('item')?.value === '0'
+        && button('drill') && panel.textContent.includes('2026-05-19');
+      await waitFor(ready, 'first confirmed pen selected');
+      let id;
+      for (const first of ['2026-05-19 10:00', '2026-05-19 10:30']) {
+        const now = Date.now;
+        Date.now = () => Date.parse('2026-12-02T10:00:00Z');
+        try { button('drill').click(); } finally { Date.now = now; }
+        await waitFor(() => STATE.draw._loadedKey === symbol + ':30m' && !back.hidden && drawMapper(),
+          'daily Chan pen opens 30-minute chart');
+        const [rect] = STATE.draw.drawings;
+        assert(STATE.draw.drawings.length === 1 && rect.type === 'rect' && rect.rectKind === 'normal'
+          && rect.coverBars && rect.text.includes('缠论第 1 笔'), 'one editable rectangle identifies the parent pen');
+        const range = STATE.klineData.segment_window;
+        assert(range.first === first && range.last === '2026-05-27 15:00'
+          && pointDates(rect.points) === [first, range.last].join()
+          && rect.points[0].p === 17.5 && rect.points[1].p === 8.5, 'child bounds use only the inclusive window');
+        const P = drawMapper(), ctx = drawCtx(), g = Drawings.geom(rect, P, ctx);
+        assert(g && g.x < P.x(ctx.dateMap.map[first]) && g.x + g.w > P.x(ctx.dateMap.map[range.last]),
+          'projected rectangle includes both endpoint candles');
+        const overlay = document.getElementById('draw-overlay').getContext('2d'), scale = devicePixelRatio || 1;
+        await waitFor(() => {
+          const strip = overlay.getImageData(Math.round((g.x + g.w / 2) * scale), Math.round(g.y * scale) - 2, 1, 5);
+          return strip.data.some((value, i) => i % 4 === 3 && value >= 160);
+        }, 'the upper edge is painted on the child drawing canvas');
+        if (!id) {
+          id = rect.id;
+          selectDrawing(id);
+          const [handle] = Drawings.handlesOf(rect, P, ctx);
+          const magnet = STATE.draw.magnet;
+          STATE.draw.magnet = false;
+          try {
+            chartGesture(handle.x, handle.y, 'mouse', null, [P.x(ctx.dateMap.map['2026-05-19 10:30']), handle.y]);
+          } finally { STATE.draw.magnet = magnet; }
+          assert(rect.points[0].t === '2026-05-19 10:30', 'move a child rectangle endpoint');
+        } else assert(rect.id === id, 'drilling again reuses the moved child rectangle');
+        back.click();
+        await waitFor(() => STATE.draw._loadedKey === symbol + ':1d' && back.hidden && ready(),
+          'return selects the original daily pen');
+      }
+    }
+    try {
+      switchChart(symbol);
+      await waitFor(() => reads.some(r => r.period === '1d') && STATE.klineData?.symbol === symbol
+        && STATE.draw._loadedKey === symbol + ':1d' && !STATE._foregroundLoading, 'load independent Chan chart');
+      if (!STATE.draw.enabled) toggleDrawMode();
+      const day = index => STATE.klineData.klines[index].date;
+      const firstStart = day(2), secondStart = day(9), frozenAt = day(59);
+      place(2, 'mouse');
+      await waitFor(() => !panel.hidden && STATE.draw.chanSelected && !button('copy-pens')?.disabled,
+        'single click creates and selects a Chan line');
+      assert(button('new').getAttribute('aria-pressed') === 'true' && lines().options[0].text.includes(firstStart),
+        'new pen rule and original starting candle');
+      await checkChanTooltip();
+      button('old').click();
+      await waitFor(() => button('old')?.getAttribute('aria-pressed') === 'true', 'change rule on one line');
+      button('compare').click();
+      await waitFor(() => panel.textContent.includes('仅当前'), 'compare confirmed pen rules');
+      place(9, 'touch');
+      await waitFor(() => lines()?.options.length === 2 && lines().value === '1' && saves.length >= 3,
+        'touch creates and saves an independent second line');
+      assert(button('new').getAttribute('aria-pressed') === 'true' && lines().options[1].text.includes(secondStart),
+        'each new line starts with its own rule');
+      // 行情完全不变时，手画框的增删、移动、类型切换和撤销仍要让两条线独立重选参照。
+      const reference=()=>ChanDraw.tip(33);
+      const originalRefs=reference();
+      assert(originalRefs.includes('对比笔3') && originalRefs.includes('对比笔2'), 'independent prior pens on both lines');
+      STATE.draw.draft={tool:'rect',pts:[{idx:18,price:10.1},{idx:24,price:15.9}]};
+      finalizeDraft();
+      const pivot=getSelected();
+      const manualRefs=()=>reference().includes('对比笔1') && reference().includes('无参照') &&
+        reference().match(/跳过手动中枢/g)?.length===2;
+      await waitFor(manualRefs, 'manual center changes frozen and live references without a price update');
+      assert(ChanDraw.pivotMembers(pivot.id).map(x=>x.pens.join()).join()==='3,2',
+        'center tooltip lists the correct pen numbers on each line');
+      toggleRectKind();
+      await waitFor(()=>reference()===originalRefs, 'normal rectangles are ignored');
+      const undo=()=>key('z',document,{ctrlKey:true});
+      undo();
+      await waitFor(manualRefs, 'undo restores the center');
+      const P=drawMapper(), handle=Drawings.handlesOf(pivot,P,drawCtx())[1];
+      const magnet=STATE.draw.magnet;
+      STATE.draw.magnet=false;
+      try {
+        chartGesture(handle.x,handle.y,'mouse',null,[P.x(19),P.y(10.3)]);
+      } finally { STATE.draw.magnet=magnet; }
+      await waitFor(()=>reference()===originalRefs,'moving a center changes its membership');
+      undo();
+      await waitFor(manualRefs,'undo moving the center');
+      deleteSelectedDrawing();
+      await waitFor(()=>reference()===originalRefs,'deleting a center restores the original references');
+      undo();
+      await waitFor(manualRefs,'undo deletion restores both manual references');
+      undo();
+      await waitFor(()=>reference()===originalRefs && !status.hidden,'remove test center and restore both lines');
+      status.click();
+      await waitFor(()=>!panel.hidden && lines()?.options.length===2,'return to Chan after editing a center');
+      const layers = () => panel.querySelector('[data-detail="layers"]');
+      const pressed = name => button(name)?.getAttribute('aria-pressed') === 'true';
+      select(0);
+      await waitFor(() => lines().value === '0', 'choose frozen daily line');
+      layers().open = true;
+      assert(pressed('scope-global'), 'the panel opens on account preferences');
+      assert(!pressed('layer-fractals') && !pressed('layer-turns') &&
+        ChanDraw.capture().every(line=>!line.show.fractals && !line.show.turns),
+        'fractals and MACD turns start hidden in the panel and replay snapshot');
+      button('layer-fractals').click();
+      await waitFor(() => pressed('layer-fractals'), 'enable fractals explicitly');
+      button('layer-turns').click();
+      await waitFor(() => pressed('layer-turns'), 'enable MACD turns explicitly');
+      button('scope-local').click();
+      await waitFor(() => pressed('scope-local'), 'edit only the first line');
+      button('width').click();
+      await waitFor(() => pressed('width') && button('follow-width'), 'override width');
+      button('pin-fractals').click();
+      await waitFor(() => button('follow-fractals'), 'pin even when global and local are equal');
+      layers().open = false;
+      await waitFor(() => pressed('scope-global'), 'closing the style panel restores global scope');
+      layers().open = true;
+      button('layer-fractals').click();
+      await waitFor(() => !pressed('layer-fractals'), 'turn off fractals globally');
+      button('color-2').click();
+      await waitFor(() => styleSaves.length >= 4 && saves.length >= 5, 'save global and independent overrides');
+      const [first,second] = ChanDraw.capture();
+      assert(first.show.fractals && !second.show.fractals && first.width === 2 && second.width === 1 &&
+        first.color === ChanLines.colors[2] && second.color === first.color, 'global edits respect per-line overrides');
+      switchPeriod('1w');
+      await waitFor(() => reads.some(r => r.period === '1w') && STATE.klineData.period === '1w', 'weekly Chan scope');
+      assert(panel.hidden && status.hidden && !ChanDraw.capture().length, 'no daily lines on a weekly chart');
+      assert(reads.find(r => r.period === '1w').style.preferences.fractals === false,
+        'account preferences are present even with no weekly lines');
+      switchPeriod('1d');
+      await waitFor(() => reads.filter(r => r.period === '1d').at(-1)?.lines.length === 2
+        && STATE.klineData.period === '1d' && !STATE._foregroundLoading, 'persist both lines across period changes');
+      if (!STATE.draw.enabled) toggleDrawMode();
+      await waitFor(() => !status.hidden, 'manage saved lines');
+      status.click();
+      await waitFor(() => !panel.hidden && lines()?.value === '0', 'previous selection restored on return');
+      assert(pressed('scope-global') && !pressed('layer-fractals') && pressed('layer-turns') && pressed('color-2'),
+        'global preferences survive switching periods');
+      layers().open = true;
+      button('scope-local').click();
+      await waitFor(() => pressed('scope-local') && pressed('layer-fractals') && pressed('width'),
+        'frozen line overrides survive switching periods');
+      button('follow-fractals').click();
+      await waitFor(() => !pressed('layer-fractals') && pressed('width') && !button('follow-fractals'),
+        'restore only one field while retaining the other override');
+      const changeAdjust = async (basis,checkPending=false) => {
+        onAdjustChange(basis);
+        if (checkPending) {
+          const count=STATE.draw.undo.length;
+          key('z', document, {ctrlKey:true});
+          assert(count && STATE.draw.undo.length===count, 'do not undo stale chart data during an adjustment request');
+        }
+        await waitFor(() => !STATE._foregroundLoading && STATE.klineData.meta.adjust === basis &&
+          STATE.draw.enabled && drawMapper(), 'switch to ' + basis + ' with drawings loaded');
+        _renderDrawingsNow();
+      };
+      await changeAdjust('none');
+      const pending = STATE.draw.undo.length;
+      key('z', document, {ctrlKey:true});
+      assert(pending && STATE.draw.undo.length === pending && !ChanDraw.capture().length,
+        'a hidden per-line style change remains undoable only in its original adjustment');
+      place(12,'mouse');
+      await waitFor(() => ChanDraw.capture().length === 1 && saves.at(-1)?.count === 3,
+        'save another adjustment without replacing either existing line');
+      await changeAdjust('hfq',true);
+      key('z', document, {ctrlKey:true});
+      assert(STATE.draw.undo.length === pending+1 && !ChanDraw.capture().length,
+        'Ctrl+Z on an empty adjustment must leave the invisible creation and style edit intact');
+      await changeAdjust('forward');
+      key('z', document, {ctrlKey:true});
+      await waitFor(() => !status.hidden && ChanDraw.capture()[0].show.fractals,
+        'undo restores the pinned option, not account preferences');
+      await changeAdjust('none');
+      assert(ChanDraw.capture().length === 1 && ChanDraw.capture()[0].start === day(12),
+        'undoing a forward style cannot erase the newer unadjusted line');
+      key('z', document, {ctrlKey:true});
+      await waitFor(() => !ChanDraw.capture().length && saves.at(-1)?.count === 2,
+        'undo the unadjusted creation independently');
+      const stored = await (await originalFetch('/api/chan-lines?symbol=' + symbol + '&period=1d')).json();
+      assert(stored.lines.length === 2 && stored.lines.every(l=>l.adjust === 'forward') &&
+        stored.lines[0].overrides.fractals && stored.lines[0].overrides.width === 2,
+        'server retains both forward lines including the restored override');
+      await changeAdjust('forward');
+      status.click();
+      await waitFor(() => !panel.hidden && lines()?.value === '0', 'restore selected line after undo');
+      select(1);
+      await waitFor(() => lines().value === '1', 'return to latest line');
+      const bars = STATE.klineData.klines, newDay = '2026-08-03';
+      STATE.klineData.klines = [...bars, {...bars.at(-1), date:newDay}];
+      renderFetchedKline(STATE.klineData);
+      await waitFor(() => panel.textContent.includes('跟踪至 ' + newDay), 'latest follows new candle');
+      select(0);
+      await waitFor(() => panel.textContent.includes('冻结至 ' + frozenAt), 'old line retains its pre-update snapshot');
+      assert(button('old').getAttribute('aria-pressed') === 'true', 'old pen choice survives storage');
+      select(1);
+      await waitFor(() => panel.textContent.includes('跟踪至 ' + newDay), 'selection does not reassign live updates');
+      button('delete').click();
+      await waitFor(() => !status.hidden && saves.at(-1)?.count === 1, 'delete latest line');
+      status.click();
+      await waitFor(() => !panel.hidden && lines()?.options.length === 1 && panel.textContent.includes('跟踪至 ' + newDay),
+        'previous line catches up after deletion');
+      key('z', document, {ctrlKey:true});
+      await waitFor(() => !status.hidden && saves.at(-1)?.count === 2, 'undo restores the latest line');
+      status.click();
+      await waitFor(() => !panel.hidden && lines()?.value === '1', 'restored newest line takes over');
+      button('delete').click();
+      await waitFor(() => !status.hidden && saves.at(-1)?.count === 1, 'remove restored line');
+      status.click();
+      await waitFor(() => !panel.hidden && !button('copy-pens').disabled, 'confirmed pens can be copied');
+      await checkPenDrill();
+      button('copy-pens').click();
+      assert(getSelected()?.type === 'poly' && getSelected().points.length >= 3 && ChanDraw.capture().length === 1,
+        'copy selects a separately editable ordinary polyline and preserves automatic analysis');
+      flushPendingSave();
+      await Promise.all(pendingDrawingWrites(symbol));
+    } finally {
+      window.fetch = originalFetch;
+      if (STATE.draw.enabled) toggleDrawMode();
+    }
+  }
+  async function checkMacdEllipses() {
+    const symbol='600004.SH';
+    const panel=document.querySelector('#chart-wrap .me-tools:not(.me-new)');
+    const tool=()=>document.querySelector('#draw-palette [data-tool=macdEllipse]').click();
+    const snapshot=()=>MacdDraw.snapshot();
+    const row=k=>panel.querySelector('[data-side='+k+']');
+    function change(el,value) {
+      el.value=value;
+      el.dispatchEvent(new Event('change',{bubbles:true}));
+    }
+    const ready=()=>STATE.draw._loadedKey===symbol+':1d'&&STATE.klineData?.symbol===symbol&&
+      !STATE._foregroundLoading&&STATE.draw._chanMacd&&drawMapper();
+    if (!STATE.draw.enabled) toggleDrawMode();
+    try {
+      await waitFor(ready,'MACD daily sample');
+      const day=i=>STATE.klineData.klines[i].date;
+      const y=n=>STATE.chart.convertToPixel({yAxisIndex:STATE.draw._chanMacd},n);
+      function circle(first,last,sign=1,type='mouse',afterDown=null) {
+        tool();
+        assert(STATE.draw.tool==='macdEllipse','statistics tool activates');
+        _renderDrawingsNow();
+        const P=drawMapper();
+        chartGesture(P.x(first),y(sign*.12),type,afterDown,[P.x(last),y(-sign*.12)]);
+        _renderDrawingsNow();
+      }
+      const before=STATE.draw.undo.length;
+      circle(34,38,1,'touch',()=>onDrawEscape());
+      assert(!snapshot().length&&STATE.draw.undo.length===before,'cancelled touch does not create an ellipse');
+      // 选择模式后立即触屏下笔，期间没有机会等待下一帧重绘。
+      tool();_renderDrawingsNow();
+      change(document.querySelector('.me-new select'),'wave');
+      chartGesture(drawMapper().x(36),y(.1),'touch');_renderDrawingsNow();
+      assert(snapshot()[0].mode==='wave'&&snapshot()[0].start===day(34)&&snapshot()[0].end===day(38),
+        'preselected wave takes effect without a separate redraw');
+      drawUndo();_renderDrawingsNow();
+      circle(48,34,1,'touch');
+      change(panel.querySelector('[data-mode]'),'wave');_renderDrawingsNow();
+      assert(snapshot()[0].start===day(46)&&snapshot()[0].end===day(50),'reverse range snaps to the gesture origin');
+      drawUndo();drawUndo();_renderDrawingsNow();
+      circle(34,38);
+      assert(snapshot().length===1&&snapshot()[0].start===day(34)&&snapshot()[0].end===day(38),
+        'MACD interval snaps to the real first and last bars');
+      assert(!panel.hidden&&row('red').textContent.includes('5 根 · 0.9'), 'five complete red columns');
+      const a=snapshot()[0].id;
+      circle(43,41,-1,'touch');
+      assert(snapshot()[1].color==='green'&&row('green').textContent.includes('3 根 · 0.7'),
+        'backwards touch crossing zero keeps start direction');
+      circle(47,49);
+      assert(row('red').textContent.includes('● 背驰')&&row('red').textContent.includes('-22.22%'),
+        'auto compares to the last red ellipse, skipping green');
+      const c=snapshot()[2].id;
+      change(panel.querySelector('[data-ref=red]'),a);
+      _renderDrawingsNow();
+      assert(snapshot()[2].refs.red===a,'manual reference saved');
+      panel.querySelector('[data-shift="2"]').click();
+      _renderDrawingsNow();
+      assert(snapshot()[2].end===day(50),'fine tune the right endpoint by one actual bar');
+      drawUndo();_renderDrawingsNow();
+      assert(snapshot()[2].end===day(49),'undo restores anchors');
+      chartGesture(drawMapper().x(36),y(.15));
+      _renderDrawingsNow();
+      assert(MacdDraw.selected()===a,'click selects another ellipse');
+      panel.querySelector('[data-remove]').click();
+      _renderDrawingsNow();
+      chartGesture(drawMapper().x(48),y(.15));
+      _renderDrawingsNow();
+      assert(MacdDraw.selected()===c&&row('red').textContent.includes('参照失效')&&!row('red').textContent.includes('●'),
+        'deleted manual reference does not fall back to an automatic reference');
+      drawUndo();_renderDrawingsNow();
+      assert(snapshot().length===3&&MacdDraw.tip(48).includes('● 背驰'),'undo deletion restores comparison');
+      chartGesture(drawMapper().x(48),y(.15));
+      _renderDrawingsNow();
+      change(panel.querySelector('[data-mode]'),'both');
+      _renderDrawingsNow();
+      assert(!row('green').hidden&&row('green').textContent.includes('无绿柱'),'empty side is not 100% divergence');
+      change(panel.querySelector('[data-mode]'),'wave');
+      _renderDrawingsNow();
+      assert(snapshot()[2].start===day(46)&&snapshot()[2].end===day(50),'whole red segment is snapped');
+      const bars=STATE.klineData.klines,tail=bars.at(-1), old={...tail};
+      try {
+        tail.partial=true;tail.macd_hist=.1;
+        circle(bars.length-1,bars.length-1);
+        assert(MacdDraw.tip(bars.length-1).includes('○ 背驰'),'forming bar is a candidate');
+        tail.macd_hist=2;MacdDraw.quoteChanged();
+        await waitFor(()=>!MacdDraw.tip(bars.length-1).includes('背驰'),'retract on larger area');
+        tail.macd_hist=.1;tail.partial=false;MacdDraw.quoteChanged();
+        await waitFor(()=>MacdDraw.tip(bars.length-1).includes('● 背驰'),'confirm on close');
+        drawUndo();
+      } finally {bars[bars.length-1]=old;}
+      toggleDrawMode();
+      assert(panel.hidden,'leaving edit mode closes ellipse details');
+      const meta=STATE.klineData.meta;
+      meta.adjust='none';_renderDrawingsNow();
+      assert(snapshot().length===0&&!MacdDraw.tip(48),'other adjustment hides the group and its tooltip');
+      assert(!MacdDraw.canUndo(STATE.draw.undo.at(-1)),'hidden adjustment cannot be undone accidentally');
+      meta.adjust='forward';_renderDrawingsNow();
+      assert(snapshot().length===3,'return from other adjustment restores the group');
+      switchPeriod('1w');switchPeriod('1d');
+      await waitFor(()=>ready()&&snapshot().length===3,'ellipse snapshot after a period round trip');
+      assert(snapshot()[2].id===c&&snapshot()[2].mode==='wave'&&snapshot()[2].refs.red===a,
+        'mode, id and manual binding survive server round trip');
+      const saved=await fetch('/api/macd-ellipses?symbol='+symbol+'&period=1d').then(r=>r.json());
+      assert(saved.items.length===3&&saved.items[2].refs.red===a,'persisted SQLite snapshot');
+    } finally {
+      if (STATE.draw.enabled) toggleDrawMode();
+    }
+  }
   async function editSavedPolyline() {
     const symbol = '600002.SH';
     switchChart(symbol);
@@ -645,6 +1064,55 @@ window.addEventListener('load', async () => {
       await mouse([mouseMove(start), mouseButton('mousePressed', start),
         mouseMove(end, 1), mouseButton('mouseReleased', end)]);
     }
+
+    // 固定主图范围时，圆心超出 2px 的上下沿折点仍露出一部分。
+    const savedPoints = drawing.points, priorLog = STATE.logScale;
+    for (const logScale of [false, true]) {
+      STATE.logScale = logScale;
+      updateChart(false);
+      const P = drawMapper();
+      const prices = STATE.klineData.klines;
+      assert(P.y(Math.max(...prices.map(b=>b.high))) - P.grid.top >= Drawings.HANDLE_R + 5
+        && P.grid.bottom - P.y(Math.min(...prices.map(b=>b.low))) >= Drawings.HANDLE_R + 5,
+        'automatic edge room on ' + (logScale ? 'log' : 'linear') + ' scale');
+    }
+    STATE.logScale = priorLog;
+    updateChart(false);
+    const edgeMap = drawMapper();
+    for (const side of ['top', 'bottom']) {
+      const edge = edgeMap.grid[side], inward = side === 'top' ? 1 : -1;
+      for (const index of [0, 1, 2]) {
+        drawing.points = savedPoints.map((pt, i) =>
+          i === index ? { ...pt, p: edgeMap.priceAt(edge - inward * 2) } : pt);
+        const before = JSON.stringify(drawing.points);
+        const idx = Drawings.polyAnchorIdx(drawing.points[index], drawCtx());
+        const pos = coords(idx, edgeMap.priceAt(edge + inward * 2));
+        for (const kind of ['mouse', 'pen', 'touch']) {
+          selectDrawing(null);
+          pointer('pointerdown', pos, kind);
+          pointer('pointerup', pos, kind);
+          assert(STATE.draw.selectedPoint === index && JSON.stringify(drawing.points) === before,
+            kind + ' must select original ' + side + ' handle ' + index + ' without moving it');
+          positionDrawMenu();
+          menu.click();
+          assert(STATE.draw.draft?.fromStart === (index === 0), 'continue at the selected end');
+          cancelDraft();
+        }
+        pointer('pointerdown', pos);
+        const destination = coords(idx, edgeMap.priceAt(edge + inward * 22));
+        pointer('pointermove', destination);
+        assert(STATE.draw.drag?.ptIdx === index && drawing.points[index].p !== JSON.parse(before)[index].p,
+          'drag the partial handle into the grid');
+        pointer('pointercancel', destination);
+        assert(JSON.stringify(drawing.points) === before, 'cancelling restores the exact original anchor');
+        selectDrawing(null);
+        const outside = coords(idx, edgeMap.priceAt(edge - inward * 3));
+        pointer('pointerdown', outside, 'touch');
+        pointer('pointerup', outside, 'touch');
+        assert(!STATE.draw.selectedId && !STATE.draw.drag, 'never capture outside the main grid');
+      }
+    }
+    drawing.points = savedPoints;
 
     function extremeLabels() {
       const labels = [], originalFill = canvas.fillText;
@@ -705,8 +1173,14 @@ window.addEventListener('load', async () => {
       'one nearby high above the wick: ' + JSON.stringify(highs));
     assert(Math.abs(STATE.draw._pointer.price - 10.55) < 1e-6, 'hint leaves pointer price unchanged');
     STATE.chart.dispatchAction({ type: 'dataZoom', startValue: 3, endValue: 12 });
+    const padded = drawMapper();
+    assert(padded.y(10.2) - padded.grid.top >= Drawings.HANDLE_R + 5
+      && padded.grid.bottom - padded.y(9.8) >= Drawings.HANDLE_R + 5,
+      'automatic price axis reserves the selected handle radius on zoom');
+    STATE.chart.setOption({ yAxis: [{ max: 10.2 }] });
     assert(!extremeLabels().length && drawMapper().y(10.2) <= drawMapper().grid.top + 1,
-      'hide a label when zoom puts its wick at the top edge');
+      'hide a label when a fixed axis puts its wick at the top edge');
+    STATE.chart.setOption({ yAxis: [{ max: null }] });
     STATE.chart.dispatchAction({ type: 'dataZoom', startValue: 0, endValue: 12 });
     const zoomed = extremeLabels();
     assert(zoomed.length === 1 && zoomed[0].text === highs[0].text && zoomed[0].x !== highs[0].x,
@@ -762,6 +1236,17 @@ window.addEventListener('load', async () => {
 
     clickPoint(3, 9.8);
     assert(STATE.draw.selectedId === drawing.id && STATE.draw.selectedPoint === null, 'select line body');
+    const headContinuation = document.getElementById('dm-poly-head');
+    for (const button of [headContinuation, menu]) {
+      positionDrawMenu();
+      assert(!headContinuation.hidden && !headContinuation.disabled && !menu.disabled,
+        'the line body offers both directions');
+      button.click();
+      assert(STATE.draw.draft?.fromStart === (button === headContinuation) && headContinuation.hidden,
+        'continue from either end without hitting a handle');
+      cancelDraft();
+      clickPoint(3, 9.8);
+    }
     key('Delete');
     assert(JSON.stringify(drawing.points) === original && hasLine(drawing.id), 'body Delete must keep polyline');
 
@@ -1073,11 +1558,11 @@ window.addEventListener('load', async () => {
       applyTheme(theme);
       tip.innerHTML = STATE.chart.getOption().tooltip[0].formatter([{ dataIndex: 5 }]);
       const row = prefix => [...tip.querySelectorAll('div')].find(el => el.textContent.startsWith(prefix));
-      const indicator = getComputedStyle(row('MACD DIF'));
+      const indicator = getComputedStyle(row('DIF '));
       for (const [prefix, color] of [['MACD 红柱面积', C().up], ['MACD 绿柱面积', C().down]]) {
         const area = row(prefix), computed = getComputedStyle(area);
-        assert(computed.fontSize === indicator.fontSize && computed.fontFamily === indicator.fontFamily
-            && computed.lineHeight === indicator.lineHeight, 'shared tooltip typography');
+        assert(computed.fontSize === indicator.fontSize && computed.lineHeight === indicator.lineHeight,
+          'compact indicator and detailed MACD rows share a baseline rhythm');
         const probe = document.createElement('span');
         probe.style.color = color;
         tip.append(probe);
@@ -1921,6 +2406,8 @@ window.addEventListener('load', async () => {
       assert(!popup.open, id + ' closes');
     }
     await checkFullHistorySymbolSwitch();
+    await checkChanLines();
+    await checkMacdEllipses();
     await editSavedPolyline();
     await checkPolylineDrill();
     switchChart(a);

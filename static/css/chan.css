@@ -1,0 +1,70 @@
+.ch-tip {font:12px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+.ch-tip strong {display:flex;gap:6px;align-items:center;font-weight:600}
+.ch-tip strong::before {content:"";width:12px;border-top:3px solid var(--ch-ink)}
+.ch-tip .ch-line {display:flex;flex-wrap:wrap;gap:0 5px;align-items:baseline;color:var(--tip-label)}
+.ch-tip .ch-line b {margin-left:auto;color:var(--text);font-weight:500}
+.ch-tip .ch-line:is(.pen,.segment,.center) {color:var(--text);font-weight:600;margin-top:2px}
+.ch-tip .signal b {font-weight:700;color:color-mix(in srgb,#168cba 65%,var(--text))}
+.ch-tip .points {font-size:11.5px}
+#chan-panel, #chan-back, #chan-state {
+  position:absolute; z-index:31; right:12px; top:26px;
+  background:var(--bg-panel); color:var(--text); font-size:12px;
+  border:1px solid var(--border); border-radius:8px;
+  box-shadow:0 3px 16px rgba(0,0,0,.15);
+}
+#chan-panel { width:min(322px,calc(100% - 82px)); max-height:calc(100% - 58px);
+  overflow:auto; overscroll-behavior:contain; font-variant-numeric:tabular-nums; line-height:1.65; }
+#chan-panel[data-side="left"] {right:auto; left:60px}
+#chart-wrap.side-on #chan-panel[data-side="left"] {left:min(266px,calc(100% - 344px))}
+#chan-panel button, #chan-panel select, #chan-back, #chan-state {
+  appearance:auto; font:inherit; font-size:12px; color:var(--text);
+  cursor:pointer; padding:4px 7px; border:1px solid var(--border);
+  border-radius:5px; background:var(--bg-panel); min-height:26px;
+}
+#chan-panel button:hover, #chan-back:hover, #chan-state:hover {background:color-mix(in srgb,var(--text) 8%,var(--bg-panel))}
+#chan-panel [aria-pressed=true] {background:color-mix(in srgb,#109bba 16%,var(--bg-panel)); border-color:#109bba}
+#chan-panel button:disabled {cursor:default;opacity:.55}
+#chan-panel .ch-row {display:flex;gap:5px; align-items:center;flex-wrap:wrap}
+#chan-panel select {min-width:0;max-width:100%;flex:1}
+#chan-panel select[data-select="kind"] {flex:0 0 78px}
+#chan-panel section {padding:8px 10px;border-top:1px solid var(--border)}
+#chan-panel header {position:sticky;top:0;z-index:1;padding:6px 9px;background:var(--bg-panel)}
+#chan-panel .ch-space {margin-right:auto}
+#chan-panel .ch-label, #chan-panel summary {font-weight:600}
+#chan-panel summary {cursor:pointer}
+#chan-panel .ch-note {color:var(--text-secondary);font-size:11.5px;overflow-wrap:anywhere}
+#chan-panel .ch-scope {
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;
+  position:sticky;top:38px;background:var(--bg-panel);padding:5px 0;
+}
+#chan-panel .ch-pref {
+  display:flex;align-items:center;gap:4px 6px;flex-wrap:wrap;padding:4px 0;
+  border-bottom:1px solid var(--border)
+}
+#chan-panel .ch-pref .ch-row {margin-right:auto}
+#chan-panel .ch-pref [data-act^="follow-"], #chan-panel .ch-pref [data-act^="pin-"] {
+  background:transparent;border:none;padding-inline:3px;
+  color:color-mix(in srgb,#109bba 70%,var(--text));text-decoration:underline;text-underline-offset:2px
+}
+#chan-panel .ch-pref .ch-row button:not(.ch-dot) {min-width:90px;text-align:left}
+#chan-panel .ch-pref .ch-row button:not(.ch-dot)::before {content:"○";margin-right:5px}
+#chan-panel .ch-pref .ch-row button:not(.ch-dot)[aria-pressed=true]::before {content:"●"}
+#chan-panel .ch-rows {margin-top:6px}
+#chan-panel .ch-danger {color:var(--up-color)}
+#chan-panel .ch-list {margin-top:6px; max-height:132px;overflow:auto}
+#chan-panel .ch-dot {border-radius:50%;padding:0;width:19px;height:19px;min-height:0;border:3px solid var(--bg-panel)}
+#chan-panel .ch-dot[aria-pressed=true] {outline:1px solid var(--text)}
+#chan-panel .ch-key {display:inline-block;height:3px;width:14px;vertical-align:middle;margin:0 4px 1px 0}
+#chan-back {top:auto;bottom:8px;right:12px}
+#chan-state {max-width:calc(100% - 88px);text-align:left}
+#chan-panel [hidden],#chan-panel[hidden],#chan-back[hidden],#chan-state[hidden] {display:none}
+@media (pointer:coarse) {
+  #chan-panel button, #chan-panel select, #chan-back, #chan-state {min-height:36px}
+  #chan-panel .ch-dot {width:26px;height:26px}
+  #chan-panel .ch-row {gap:7px}
+  #chan-panel .ch-scope {top:48px}
+}
+@media (max-width:600px) {
+  #chan-panel {top:auto; bottom:36px; max-height:46%; right:6px}
+  #chan-panel[data-side="left"], #chart-wrap.side-on #chan-panel[data-side="left"] {top:8px;bottom:auto;left:auto;right:6px}
+}

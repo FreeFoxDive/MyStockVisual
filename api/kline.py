@@ -25,6 +25,7 @@ import perf
 import premium
 import quote_snapshots
 from trades import DRAWING_DRILL_PERIODS as SEGMENT_PERIODS, DRAWING_PARENT_PERIODS
+from trades import CHAN_EXTRA_STEPS as _CHAN_STEPS
 from api import api_bp
 from api.common import _error, _json
 from chips import get_chips
@@ -518,6 +519,29 @@ def _minute_sessions_for_day(market, day):
     return _segment_sessions(market, day, kline_source.exchange_zone(market), month_end)
 
 
+@lru_cache(maxsize=512)
+def _period_close(market, period, stamp):
+    """末柱对应的交易所当地收盘时刻。周、月的标签可以停留在期内任一交易日。"""
+    if period not in HISTORY_PERIODS or not stamp:
+        return None
+    try:
+        first = day = date.fromisoformat(stamp[:10])
+        if period == "1w":
+            day += timedelta(days=6 - day.weekday())
+            first = day - timedelta(days=6)
+        if period == "1M":
+            day = day.replace(day=calendar.monthrange(day.year, day.month)[1])
+            first = day.replace(day=1)
+        while day >= first:
+            sessions = _minute_sessions_for_day(market, day)
+            if sessions:
+                return sessions[-1][1].strftime("%Y-%m-%d %H:%M")
+            day -= timedelta(days=1)
+    except (ValueError, KeyError, ImportError, OverflowError):
+        pass
+    return None
+
+
 def _minute_timestamp_phases(symbol, period, index):
     """从同源完整窗口的交易时段边界识别柱标签；切页前调用，内点不构成按日证据。"""
     if period not in MINUTE_PERIODS:
@@ -576,7 +600,7 @@ def _segment_trading_days(market, start, end, now, listing):
         day += timedelta(days=1)
 
 
-def _segment_endpoint_bars(symbol, source, first, last, now):
+def _segment_endpoint_bars(symbol, source, first, last, now, target=None, phases=("end", "end")):
     market = _symbol_market(symbol)
     if source == "1w":
         listing = _listing_day(symbol)
@@ -589,18 +613,32 @@ def _segment_endpoint_bars(symbol, source, first, last, now):
             days.update(trading_days)
         return days
 
-    step = timedelta(minutes=int(SEGMENT_PERIODS[source][:-1]))
+    step = timedelta(minutes=int((target or SEGMENT_PERIODS[source])[:-1]))
     parent_span = timedelta(minutes=int(source[:-1])) if source in MINUTE_PERIODS else None
     expected = set()
-    for anchor in {first, last}:
+    for anchor, phase in zip((first, last), phases):
         sessions = _segment_sessions(market, anchor.date(), now.tzinfo, anchor.date())
         closes = set()
         for opened, closed in sessions:
             start, end = opened, closed
             if parent_span is not None:
-                if not opened < anchor <= closed:
+                if phase == "start":
+                    if not opened <= anchor < closed:
+                        continue
+                    if (anchor - opened) % parent_span:
+                        return set()
+                    start, end = anchor, min(anchor + parent_span, closed)
+                elif not opened < anchor <= closed:
                     continue
-                start, end = max(opened, anchor - parent_span), anchor
+                elif target:
+                    # 每个连续交易时段独立分桶。港美股末根 60 分钟柱可能只有 30 分钟。
+                    slot = (anchor - opened - timedelta(microseconds=1)) // parent_span
+                    start = opened + slot * parent_span
+                    end = min(start + parent_span, closed)
+                    if end != anchor:
+                        return set()
+                else:
+                    start, end = max(opened, anchor - parent_span), anchor
             while start < end:
                 start = min(start + step, end)
                 closes.add(start)
@@ -608,6 +646,20 @@ def _segment_endpoint_bars(symbol, source, first, last, now):
             return set()
         expected.update(closes)
     return expected
+
+
+def _chan_segment_labels(symbol, period, expected, phases):
+    """以目标周期自己的开/闭标签校验端点。短尾柱需从开市时刻推算，不能倒减整周期。"""
+    step = timedelta(minutes=int(period[:-1]))
+    labels = set()
+    for close in expected:
+        day = close.date()
+        if phases["timestamp_phases"].get(day.isoformat(), phases["timestamp_phase"]) == "start":
+            sessions = _minute_sessions_for_day(_symbol_market(symbol), day)
+            opened = next(a for a, b in sessions if a < close <= b)
+            close = opened + (close - opened - timedelta(microseconds=1)) // step * step
+        labels.add(close)
+    return labels
 
 
 def _segment_clock(symbol, period):
@@ -618,8 +670,20 @@ def _segment_clock(symbol, period):
     return now, retention
 
 
+def _segment_tail_meta(symbol, period, stamp, now):
+    # 与主图一致，行情取样时间用北京时间，收盘时间用交易所当地时间。
+    return {
+        "bars_asof": now.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S"),
+        "period_close": _period_close(_symbol_market(symbol), period, _bar_date(stamp, period)),
+    }
+
+
 def _review_tail_incomplete(symbol, period, stamp, now, phases):
     """只标记当前仍在形成的柱；日、周、月的标签为最后实际交易日。"""
+    if period in ("1w", "1M"):
+        # 日内收盘和换日只改变标签，周、月须等交易所该周期的最后一场交易结束。
+        close = _period_close(_symbol_market(symbol), period, _bar_date(stamp, period))
+        return stamp.date() <= now.date() and bool(close and now.strftime("%Y-%m-%d %H:%M") < close)
     if stamp.date() != now.date():
         return False
     try:
@@ -627,8 +691,8 @@ def _review_tail_incomplete(symbol, period, stamp, now, phases):
     except (ValueError, KeyError, OverflowError, ImportError):
         return False
     wall = now.replace(tzinfo=None)
-    if period in HISTORY_PERIODS:
-        # 午休后当日柱仍会变化。收盘后的周/月换日由已有的 rollover 分支处理。
+    if period == "1d":
+        # 午休后当日柱仍会变化。
         return bool(sessions) and sessions[0][0] <= wall < sessions[-1][1]
     phase = phases.get("timestamp_phases", {}).get(now.date().isoformat(), phases.get("timestamp_phase"))
     step = timedelta(minutes=int(period[:-1]))
@@ -782,8 +846,9 @@ def _segment_extend_right(frame, symbol, period, adjust, retention, now):
 def _segment_page_response(symbol, period, adjust):
     before = "segment_before" in request.args
     after = "segment_after" in request.args
+    chan = request.args.get("chan") == "1"
     if before == after or (period not in SEGMENT_PERIODS and period not in DRAWING_PARENT_PERIODS
-                           and not (after and period in ("15m", "60m"))):
+                           and not ((after or chan) and period in _CHAN_STEPS)):
         return _error("无效的下钻补页方向或周期")
     fmt = "%Y-%m-%d %H:%M" if period in MINUTE_PERIODS else "%Y-%m-%d"
     value = request.args["segment_before" if before else "segment_after"]
@@ -821,7 +886,8 @@ def _segment_page_response(symbol, period, adjust):
         if after:
             return _error(f"已加载的分钟行情超出 AlphaFeed 最近 {MINUTE_HISTORY_DAYS} 天的范围，请重新下钻", 422)
         return _json(payload, compact=True)
-    if after and cursor >= latest:
+    unfinished = after and request.args.get("review_incomplete") == "1"
+    if after and (cursor > latest or (cursor == latest and not unfinished)):
         return _json(payload, compact=True)
 
     try:
@@ -847,8 +913,11 @@ def _segment_page_response(symbol, period, adjust):
             matches = _history_close_matches(frame.at[anchor, "close"], anchor_close)
         # An unfinished capture may change before the next bar. Only accept a
         # changed close if the preceding *completed* candle still aligns.
-        finalized = (after and not rollover and request.args.get("review_incomplete") == "1"
-                     and index + 1 < len(frame)
+        phases = _minute_timestamp_phases(symbol, period, frame.index)
+        # 末柱到达实际收盘后，即使尚无下一根、标签也没改，仍可用前一根已完成柱核对并校准。
+        finalized = (unfinished and not rollover
+                     and (index + 1 < len(frame)
+                          or not _review_tail_incomplete(symbol, period, anchor, now, phases))
                      and ((client_verify and index > 0)
                           or (previous is not None and _segment_previous_bar_matches(frame, index, previous))))
         if not matches and not finalized:
@@ -861,7 +930,7 @@ def _segment_page_response(symbol, period, adjust):
         else:
             start, stop = index + 1, min(len(frame), index + 1 + limit)
             more = stop < len(frame) or more_after
-        if start == stop and not rollover:
+        if start == stop and not (rollover or finalized):
             return _json(payload, compact=True)
         seed = max(0, (start if before else index) - SEGMENT_WARMUP_BARS)
         computed, _ = compute_all_indicators(frame.iloc[seed:max(stop, index + 1)], period, serialize=False)
@@ -869,7 +938,8 @@ def _segment_page_response(symbol, period, adjust):
             payload["anchor_row"] = serialize_bars(computed.iloc[index - seed:index - seed + 1], period, packed=True)[0]
             if previous is not None or (client_verify and index > seed):
                 payload["previous_obv"] = _safe_float(computed["obv"].iloc[index - seed - 1])
-        phases = _minute_timestamp_phases(symbol, period, frame.index)
+        if after:
+            payload["meta"].update(_segment_tail_meta(symbol, period, frame.index[stop - 1], now))
         # 仅替换周/月接缝时 rows 为空，末柱仍是返回的 anchor_row。
         if (after and client_verify and stop == len(frame)
                 and _review_tail_incomplete(symbol, period, frame.index[stop - 1], now, phases)):
@@ -941,8 +1011,11 @@ def review_range():
 def _segment_kline_response(symbol, period, adjust):
     source = request.args.get("source_period")
     exact = request.args.get("segment_exact") == "1"
-    returning = exact and DRAWING_PARENT_PERIODS.get(source) == period
-    if not returning and SEGMENT_PERIODS.get(source) != period:
+    chan = request.args.get("chan") == "1"
+    returning = exact and (DRAWING_PARENT_PERIODS.get(source) == period
+                           or (chan and _CHAN_STEPS.get(period) == source))
+    if not source or (not returning and SEGMENT_PERIODS.get(source) != period
+                      and not (chan and _CHAN_STEPS.get(source) == period)):
         return _error("不支持这个线段跳转周期")
     bucket_range = returning and period in ("1w", "1M")
     include_next = returning and request.args.get("segment_next") == "1"
@@ -978,7 +1051,17 @@ def _segment_kline_response(symbol, period, adjust):
             upper = datetime.combine(min(_segment_week(last).end_time.date(), now.date()), clock_time.max)
             expected = {first, last}
         else:
-            expected = {first, last} if exact else _segment_endpoint_bars(symbol, source, first, last, now)
+            if exact:
+                expected = {first, last}
+            elif chan and source in MINUTE_PERIODS:
+                phases = tuple(request.args.get(f"chan_{field}_phase", "end") for field in ("first", "last"))
+                if any(p not in ("start", "end", "end_with_auction") for p in phases):
+                    return _error("无效的线段端点时间标签")
+                expected = _segment_endpoint_bars(symbol, source, first, last, now, target=period, phases=phases)
+                if expected:
+                    lower, upper = min(expected), max(expected)
+            else:
+                expected = _segment_endpoint_bars(symbol, source, first, last, now)
             if not expected:
                 return _error("所选线段端点没有对应的交易时段", 404)
             if period in MINUTE_PERIODS and max(expected) > now.replace(tzinfo=None):
@@ -1006,6 +1089,10 @@ def _segment_kline_response(symbol, period, adjust):
         if truncated_bucket or not covered(frame):
             frame = _segment_history(symbol, period, adjust, lower, upper, retention, now)
             vendor = "alphafeed"
+        if chan and not exact and period in MINUTE_PERIODS and frame is not None and not frame.empty:
+            phases = _minute_timestamp_phases(symbol, period, frame.index)
+            expected = _chan_segment_labels(symbol, period, expected, phases)
+            lower, upper = min(expected), max(expected)
         if not covered(frame):
             return _error("目标周期行情未覆盖线段的两端", 404)
 
@@ -1031,9 +1118,13 @@ def _segment_kline_response(symbol, period, adjust):
         rows = serialize_bars(computed.tail(stop - start), period, packed=True)
         inst_meta = peek_instrument_meta(symbol) or {}
         is_etf = _is_etf(symbol)
+        phases = _minute_timestamp_phases(symbol, period, frame.index)
+        tail = frame.index[stop - 1]
+        if stop == len(frame) and _review_tail_incomplete(symbol, period, tail, now, phases):
+            phases["tail_incomplete"] = True
         return _json({
             "symbol": symbol, "period": period, "name": inst_meta.get("name") or name or symbol,
-            **_minute_timestamp_phases(symbol, period, frame.index),
+            **phases,
             "count": len(rows), "has_more": False, "is_etf": is_etf, "is_index": _instrument_is_index(symbol),
             "fields": ["date", *(field for field, _ in _BAR_FIELDS)], "rows": rows,
             "segment_window": {"first": rows[left - start][0], "last": rows[right - start - 1][0]},
@@ -1042,7 +1133,8 @@ def _segment_kline_response(symbol, period, adjust):
                              or period in MINUTE_PERIODS and frame.index[-1] < now.replace(tzinfo=None)},
             "warmup_closes": [_short_chart_price(float(close)) for close in frame["close"].iloc[seed:start]],
             "macd_params": indicators.get("macd", {}).get("params"),
-            "meta": {**_session_meta(), "source": vendor, "adjust": adjust,
+            "meta": {**_session_meta(), **_segment_tail_meta(symbol, period, tail, now),
+                     "source": vendor, "adjust": adjust,
                      "deferred": ["premium"] if is_etf and period == "1d" else [],
                      "last_trade_date": _bar_date(frame.index[-1], period)},
         }, compact=True)
@@ -1162,6 +1254,7 @@ def _kline_body(timing):
         with perf.Span(timing, "json_ms"):
             return _json(resp, compact=packed)
 
+    bars_asof = market_hours.now()
     try:
         df, name, source = fetch_kline_ex(symbol, period, count, adjust=adjust,
                                          timing=timing, quote_fresh=TODAY_BAR_QUOTE_FRESH,
@@ -1256,6 +1349,9 @@ def _kline_body(timing):
             "cached": False,
             **_session_meta(now),
             "last_trade_date": last_date,
+            # 缓存命中只刷新时钟。不能把上一分钟取到的未收盘柱误认为已经校准。
+            "bars_asof": str(bars_asof),
+            "period_close": _period_close(_symbol_market(symbol), period, last_date),
             "source": source,
             "adjust": adjust,
             "adjust_fallback": adjust_fallback,
@@ -1389,6 +1485,7 @@ def _build_kline_tail(symbol, period, count, adjust, n, quote_fresh, cache_key, 
         return resp
 
     revision = time.time_ns() // 1000
+    bars_asof = market_hours.now()
     try:
         df, name, source = fetch_kline_ex(symbol, period, count, adjust=adjust,
                                            quote_fresh=quote_fresh)
@@ -1418,6 +1515,8 @@ def _build_kline_tail(symbol, period, count, adjust, n, quote_fresh, cache_key, 
         "meta": {
             **_session_meta(now),
             "last_trade_date": bars[-1]["date"] if bars else None,
+            "bars_asof": str(bars_asof),
+            "period_close": _period_close(_symbol_market(symbol), period, bars[-1]["date"] if bars else None),
             "source": source,
             "adjust": adjust,
             **quote_fields,

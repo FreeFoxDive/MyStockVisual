@@ -76,21 +76,75 @@
     return { type, points, style, text: type === 'text' ? drawing.text || '' : '' };
   }
 
-  function clipObjects(frame, box) {
+  // 统计圈不能像普通矩形一样裁短。先给完整的圈分配副本 ID，再分别绑定红绿参照。
+  function captureMacd(frame, box) {
+    if (!frame.macdEllipses?.length) return [];
+    const drawings = typeof module==='object' ? require('./drawings.js') : Drawings;
+    const key = t => drawings.periodBucket(t,frame.period) ?? t;
+    const bars = frame.bars.slice(box.start-frame.offset, box.end-frame.offset+1);
+    const index = new Map(bars.map((b,i)=>[key(b.time),i]));
+    const adjust = ['none','hfq'].includes(frame.adjust) ? frame.adjust : 'forward';
+    const copies = new Map();
+    for (const o of frame.macdEllipses) {
+      if (o.adjust!==adjust) continue;
+      const a=index.get(key(o.start)), b=index.get(key(o.end));
+      if (a==null || b==null || b<a) continue;
+      // 连续段从首柱按已揭示行情推演，不能把尚未揭示的最终段尾写入锚点或可见进度。
+      const last = o.mode==='wave' ? a : b;
+      copies.set(o.id, {id:newKey(),type:'macdEllipse',period:frame.period,adjust,
+        start:bars[a].time,end:bars[last].time,progress:last+1,mode:o.mode,color:o.color,
+        ...(o.reverse?{reverse:true}:{}),refs:{}});
+    }
+    for (const o of frame.macdEllipses) {
+      const copy=copies.get(o.id);
+      if (!copy) continue;
+      for (const color of ['red','green']) {
+        const ref=o.refs?.[color];
+        if (ref) copy.refs[color]=copies.get(ref)?.id ?? '@missing';
+        // 自动参照完整时继续动态比较。若缺数或被裁掉，不能让副本跳到更早的圈。
+        else if (o.autoRefs?.[color] && !copies.has(o.autoRefs[color])) copy.refs[color]='@missing';
+      }
+    }
+    return [...copies.values()];
+  }
+
+  function clipObjects(frame, box, warmup, chanLines) {
     const { start, end } = box;
     const { mapper, bars, offset } = frame;
     const output = [];
-    const anchor = ({ index, price }) => {
-      const base = Math.min(Math.floor(index), end);
-      const p = { time: bars[base - offset].time, price, index: index - start };
+    // 原图末端的留白可能已有连续的分钟合成柱。只把已投影的时间绑定到中枢锚点，
+    // 不向复盘行情插入合成柱，纯预测区仍相对最后一个已知槽定位。
+    const slots = new Map(), liveTimes = new Map();
+    if (end === frame.total-1) for (const line of chanLines) {
+      for (const [delta,date,through] of line.previewTimes || []) {
+        slots.set(end+delta,date);
+        if (!line.until) liveTimes.set(date,through);
+      }
+    }
+    let last = end;
+    while (slots.has(last+1)) last++;
+    const anchor = ({ index, price }, pivot) => {
+      const base = Math.min(Math.floor(index), pivot ? last : end);
+      const p = { time: base>end ? slots.get(base) : bars[base - offset].time, price, index: index - start };
       if (index > base) p.offset = index - base;
       return p;
     };
     function emit(o, points, reference = false) {
       // 在区间内部另设回放起点时，尚未发生的锚点不能借图层或参考线透露走势。
-      const progress = 1 + Math.min(end, Math.ceil(Math.max(...points.map(p => p.index)))) - start;
-      const copy = { ...o, id: newKey(), period: frame.period, points: points.map(anchor), progress };
+      const pivot = o.type === 'pivot';
+      const right = Math.max(...points.map(p => p.index));
+      const progress = 1 + Math.min(pivot ? last : end, Math.ceil(right)) - start;
+      const copy = { ...o, id: newKey(), period: frame.period, points: points.map(p=>anchor(p,pivot)), progress };
+      if (pivot) {
+        copy.sourcePivot = true;
+        const date = slots.get(start+progress-1);
+        if (liveTimes.has(date)) copy.pivotThrough = liveTimes.get(date);
+      }
       if (reference) { copy.reference = true; copy.locked = true; }
+      // 左裁的锁定中枢仍以可见锚点绘制。判断预热区内的笔时沿用原框宽度，
+      // 仅保存相对选区首柱的左边界，预热区之前的数据与坐标均不带入。
+      if (reference && o.type === 'pivot' && warmup > 0)
+        copy.pivotLeft = Math.max(-warmup, Math.min(...o.points.map(p => p.index)) - start);
       output.push(copy);
     }
     function segment(o, a, b, ray) {
@@ -120,7 +174,7 @@
         for (let i = 1; i < pts.length; i++) segment(o, pts[i - 1], pts[i], o.type === 'ray');
       }
     }
-    return output;
+    return output.concat(captureMacd(frame,box));
   }
 
   function payload(frame, box, flags, period) {
@@ -133,11 +187,38 @@
       return { type: 'history', symbol, name, start: start.slice(0, 10), end: end.slice(0, 10), period,
         studies: { indicators, maPeriods: frame.maPeriods, bollParams: frame.bollParams, logScale: frame.logScale } };
     }
-    const low = Math.max(0, a - 249);
+    const slot = t => ChanLines.slot(t, frame.period);
+    const chanLines = draw ? (frame.chanLines || []).filter(l =>
+      slot(l.start) <= slot(end) && (!l.until || slot(l.until) >= slot(start))) : [];
+    let low = Math.max(0, a - 249);
+    if (chanLines.length) {
+      // 周、月 K 线会改标到期内最新交易日。选区、预热与回放统一按所属周期定位。
+      const index = new Map(frame.bars.map((bar,i) => [slot(bar.time), i]));
+      for (const line of chanLines) {
+        const origin = index.get(slot(line.start));
+        if (origin == null || a - origin > 4998) throw Error('缠论起点超出复盘预热区，请扩大选区或取消画线图层');
+        low = Math.min(low, Math.max(0, origin - 2));
+      }
+    }
     let high = Math.min(frame.bars.length, b + 513);
     // 续接会核对缓存最后一根的收盘价。未收盘末柱只在用户选中时保留为快照，
     // 否则用上一根已收盘柱作接缝，续接时再读取末柱。
     if (frame.incomplete && frame.offset + high === frame.total && high > b + 1) high--;
+    // 冻结断点只去掉预热区左侧已结束的部分，跨页或尚未读入的时间锚点仍要保留。
+    // 只有旧版的下标范围需要按稿件重定位。
+    const base = frame.offset + low;
+    for (const [i,line] of chanLines.entries()) if (line.frozenGaps) {
+      const copy = chanLines[i] = {...line}, first = slot(frame.bars[low].time);
+      copy.frozenGaps = line.frozenGaps.filter(([left,right])=>
+        right ? slot(right)>first : slot(left)>=first);
+      if (!copy.frozenGaps.length) delete copy.frozenGaps;
+    } else if (line.missingRanges) {
+      const copy = chanLines[i] = {...line};
+      copy.missingRanges = line.missingRanges
+        .map(([a,b])=>[Math.max(0,a-base),Math.min(high-low,b-base)])
+        .filter(([a,b])=>a<b);
+      if (!copy.missingRanges.length) delete copy.missingRanges;
+    }
     const firstDay = frame.bars[low].time.slice(0, 10), lastDay = frame.bars[high - 1].time.slice(0, 10);
     const within = days => days && Object.fromEntries(Object.entries(days)
       .filter(([day]) => day >= firstDay && day <= lastDay));
@@ -146,7 +227,8 @@
       capturedAt: frame.capturedAt, adjust: frame.adjust, start, end,
       bars: frame.bars.slice(a, b + 1), warmup: frame.bars.slice(low, a),
       warmupCloses: low===0 && a<249 ? frame.warmupCloses?.slice(a-249) : undefined,
-      future: frame.bars.slice(b + 1, high), objects: draw ? clipObjects(frame, box) : [],
+      future: frame.bars.slice(b + 1, high), objects: draw ? clipObjects(frame, box, a-low, chanLines) : [],
+      ...(chanLines.length?{chanLines:chanLines.map(({previewTimes,...line})=>line),chanMode:'source'}:{}),
       indicators, maPeriods: frame.maPeriods, bollParams: frame.bollParams, macdParams: frame.macdParams,
       logScale: frame.logScale, timestamp_phase: frame.timestamp_phase,
       timestamp_phases: within(frame.timestamp_phases), trading_sessions: within(frame.trading_sessions),
@@ -192,6 +274,8 @@
     if (!draw) return;
     paintLegend(ctx, draw, boxes);
     if (!STATE.draw.visible || !mapper) return;
+    globalThis.ChanDraw?.paint(ctx,mapper,draw,true,boxes);
+    globalThis.MacdDraw?.exportPaint(ctx);
     const { left, top, right, bottom } = mapper.grid;
     const tags = [], labels = [], titles = [];
     ctx.save();
@@ -246,7 +330,8 @@
       width, height, canvas, mapper, panels, range, total: raw.length };
     if (!range) return frame;
     const bottom = Math.max(mapper.grid.bottom, ...(STATE._gridRects || []).map(r => r.bottom));
-    const offset = Math.max(0, range.start - 249);
+    const chanLines=draw ? (globalThis.ChanDraw?.capture()||[]) : [];
+    const offset = Math.max(0, range.start - (chanLines.length ? 5000 : 249));
     const limit = Math.min(raw.length, range.end + 1 + 512);
     const effective = effectiveMaBoll(raw);
     const phases = { ...data.timestamp_phases }, sessions = { ...data.trading_sessions };
@@ -277,12 +362,18 @@
     flags.channel = flags.channel && isElderPeriod(period);
     const drawings = draw ? STATE.draw.drawings
       .map(d => freezeDrawing(d, draw.dateMap, period, Drawings.periodBucket)).filter(Boolean) : [];
-    const { today, phase } = marketClock.state;
-    const last = raw.at(-1).date;
-    const incomplete = !!today && ['trading', 'break'].includes(phase) && (last.startsWith(today)
-      || (['1w', '1M'].includes(period) && Drawings.periodBucket(last, period) === Drawings.periodBucket(today, period)));
+    // 按原始柱的行情时间和交易所收盘时刻判断，例如周一收盘后周柱仍未完成。
+    // 不带实时合成帧，与本次截取的原生 K 线保持一致。
+    const { forming, indicatorsPending, bars:native } = ChanLive.merge(data);
+    const incomplete = forming || indicatorsPending;
+    if (limit===raw.length) {
+      if (indicatorsPending) bars.at(-1).macd_pending=true;
+      // 仅跟随截取时的末柱；续播换成正式柱时不再使用原来的观察时间。
+      if (forming && native.at(-1).through) bars.at(-1).through=native.at(-1).through;
+    }
     return Object.assign(frame, {
-      bottom: Math.min(bottom, height), bars, offset, drawings, flags, incomplete,
+      bottom: Math.min(bottom, height), bars, offset, drawings, flags, incomplete, chanLines,
+      macdEllipses: draw ? globalThis.MacdDraw?.snapshot() || [] : [],
       adjust: data.meta?.adjust || STATE.adjust,
       maPeriods: [...STATE.maPeriods], bollParams: { ...STATE.bollParams },
       macdParams: data.macd_params && { ...data.macd_params }, logScale: STATE.logScale,

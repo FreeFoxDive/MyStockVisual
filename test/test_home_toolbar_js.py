@@ -25,6 +25,7 @@ from pathlib import Path
 
 _VISUAL_DIR = Path(__file__).resolve().parents[1]
 INDEX_HTML = _VISUAL_DIR / "static" / "index.html"
+READOUTS = "const BarReadouts = require(" + json.dumps(str(_VISUAL_DIR / "static/js/bar-readouts.js")) + ");\n"
 
 
 def _extract_fn(src: str, name: str) -> str:
@@ -642,22 +643,42 @@ process.stdout.write(JSON.stringify(cases.map(c => {
         """手机提示框: 贴屏内 + 限宽换行 + 小一号字; 日K 与分时两个都要。"""
         chart = _extract_fn(self.src, "updateChart")
         self.assertIn("const phoneTip = isPhoneUi();", chart)
-        self.assertIn("confine: phoneTip,", chart)
-        self.assertIn("max-width: calc(100vw - 22px)", chart)
+        self.assertIn("confine: true, position: placeBarTooltip", chart)
+        self.assertIn("calc(100vw - 22px)", _css_block(self.src, ".trade-axis-tooltip"))
         self.assertIn("const tipFontSize = phoneTip ? 11 : 12", chart)
         self.assertIn("fontSize: tipFontSize", chart)
         intra = _extract_fn(self.src, "renderIntraday")
-        self.assertIn("confine: isPhoneUi()", intra)
-        self.assertIn("max-width: calc(100vw - 22px)", intra)
+        self.assertIn("confine: true, position: placeBarTooltip", intra)
+        self.assertIn("max-width: calc(100% - 12px)", intra)
         self.assertIn("fontSize: isPhoneUi() ? 11 : 12", intra)
+
+    def test_shared_readout_precision_and_units(self):
+        out = self._run(READOUTS + """
+const {compact, value, price, change, macd, period} = BarReadouts;
+process.stdout.write(JSON.stringify([
+  [0,1234,200000,16820000,215000000,2e12,null,NaN].map(compact),
+  [0,12.34,1.072,5432.106].map(price),
+  [macd(-.00000016),macd(.01500041,.01500049),macd(.01500049,.01500041),
+   macd(0),macd(null),macd(-.001)],
+  [value('atr20',0),value('atr14',undefined),value('bias6',-.00001),value('premium',2.54)],
+  [change(12.86,12.64),change(1,0),change(1,null),change(99.999,100),change(90,100)],
+  ['1d','1w','1M','30m','intraday'].map(period)
+]));
+""", [])
+        self.assertEqual(out[0], ['0','1,234','20万','1,682万','2.15亿','2万亿','—','—'])
+        self.assertEqual(out[1], ['0.00','12.34','1.072','5,432.106'])
+        self.assertEqual(out[2], ['-0.00000016','0.01500041','0.01500049','0.000','—','-0.001'])
+        self.assertEqual(out[3], ['0.000','—','0.00%','+2.54%'])
+        self.assertEqual(out[4], ['+1.74%','','','0.00%','-10.00%'])
+        self.assertEqual(out[5], ['日线','周线','月线','30分钟','分时'])
 
     def test_kline_tooltip_groups_fields_and_uses_hovered_bar(self):
         """实际 formatter 读取悬停柱。主图与副图独立，手机在完整字段间换行。"""
         self.assertIn('white-space: nowrap', _css_block(self.src, '.trade-tip-field'))
-        script = (_extract_fn(self.src, "barTooltip") + _extract_fn(self.src, "fmtVolume")
+        script = (READOUTS + _extract_fn(self.src, "barTooltip") + _extract_fn(self.src, "fmtVolume")
                   + _extract_formatter(_extract_fn(self.src, "updateChart"))) + """
 const C = () => new Proxy({}, { get: () => '#111' });
-const STATE = { hoveredGrid: 0, maPeriods: [5, 10, 20] };
+const STATE = { hoveredGrid: 0, period:'1d', maPeriods: [5, 10, 20] };
 const panels = ['atr', 'bias', 'rsi', 'wr', 'cci', 'dmi', 'obv'];
 const indicatorStartGi = 2, hasVolume = true;
 const first = {date: '2026-12-14', open: 10.2, high: 10.65, low: 10.1, close: 10.5,
@@ -676,24 +697,24 @@ const output = JSON.parse(process.argv[1]).map(([index, grid, enabled, phone]) =
   STATE.hoveredGrid = grid;
   showAtr = enabled;
   tipFontSize = phone ? 11 : 12;
-  return formatter([{dataIndex: index}]).replace(/<\\/div>/g, '|').replace(/<[^>]+>/g, '');
+  return formatter([{dataIndex: index}]).replace(/<\\/span>/g, '|').replace(/<[^>]+>/g, '');
 });
 process.stdout.write(JSON.stringify(output));
 """
         out = self._run(script, [[0, 0, True, False], [0, 0, True, True], [1, 0, True], [2, 0, True],
                                  [0, 0, False], [0, 2, False], [0, 3], [0, 4], [4, 0, True]])
         self.assertEqual(out[0], out[1])
-        self.assertIn("开 10.20 ｜ 高 10.65|低 10.10 ｜ 收 10.50|", out[0])
-        self.assertIn("MA(5)＝10.32 ｜ MA(10)＝10.21|MA(20)＝10.05 ｜ MA(250)＝—", out[0])
-        self.assertIn("量 1,234 ｜ 额 1.10亿", out[0])
-        self.assertIn("RSI1＝61.2 ｜ RSI2＝55.0 ｜ RSI3＝50.1|ATR(14)＝0.382 ｜ ATR(20)＝0.415", out[0])
-        self.assertIn("ATR(14)＝0.000 ｜ ATR(20)＝—", out[2])
-        self.assertIn("ATR(14)＝— ｜ ATR(20)＝—", out[3])
+        self.assertIn("2026-12-14日线开 10.20|高 10.65|量 1,234|收 10.50|低 10.10|额 1.1亿|", out[0])
+        self.assertNotIn("%", out[0])
+        self.assertIn("MA5 10.32|MA10 10.21|MA20 10.05|MA250 —", out[0])
+        self.assertIn("RSI6 61.2|RSI12 55.0|RSI24 50.1|ATR14 0.382|ATR20 0.415", out[0])
+        self.assertIn("ATR14 0.000|ATR20 —", out[2])
+        self.assertIn("ATR14 —|ATR20 —", out[3])
         self.assertNotIn("ATR", out[4])
-        self.assertIn("ATR(14)＝0.382", out[5])
-        self.assertNotIn("ATR(20)", out[5])
-        self.assertIn("BIAS(6)＝1.23% ｜ BIAS(12)＝-3.40% ｜ BIAS(24)＝—", out[6])
-        self.assertIn("RSI1＝61.2 ｜ RSI2＝55.0 ｜ RSI3＝50.1", out[7])
+        self.assertIn("ATR14 0.382", out[5])
+        self.assertNotIn("ATR20", out[5])
+        self.assertIn("BIAS6 1.23%|BIAS12 -3.40%|BIAS24 —", out[6])
+        self.assertIn("RSI6 61.2|RSI12 55.0|RSI24 50.1", out[7])
         self.assertEqual(out[8], "")
 
     def test_intraday_tooltip_switches_by_panel(self):
@@ -713,13 +734,13 @@ process.stdout.write(JSON.stringify(output));
         self.assertIn("if (showVolume && STATE.hoveredGrid === 1)", intra, "成交量面板")
 
         # 面板分支必须提前 return, 不能拼在 K 线全套后面
-        branches = intra[intra.index("const ihdr = "):
+        branches = intra[intra.index("const panelCard = "):
                          intra.index("const prevBar = intradayBarAtOrBefore(slot - 1);")]
-        self.assertEqual(branches.count("return ihdr"), 5,
+        self.assertEqual(branches.count("return panelCard("), 5,
                          "成交量 + MACD/KDJ/RSI/ATR 五个面板分支")
         self.assertNotIn("tip-", branches,
                          "面板分支只看面板本身 (由 chk-* 决定画不画), 不受 K 线 extras 复选框影响")
-        self.assertIn("let h = ihdr + tip.ohlc(", intra, "主图与未命中时兜底")
+        self.assertIn("return tip.card(b.time, 'intraday'", intra, "主图与未命中时兜底")
 
         # 两条路径用同一套文案，ATR 副图仍只读 14。
         for frag in ("tip.volumePanel()", "tip.macd()", "tip.kdj()", "tip.rsi()", "tip.atr()"):
@@ -734,7 +755,8 @@ process.stdout.write(JSON.stringify(output));
         STATE.hoveredGrid 实跑, 覆盖 showVolume 开关导致的面板下标平移, 以及
         K 线面板/指针在图外时的兜底。
         """
-        script = _extract_fn(self.src, "barTooltip") + _extract_formatter(_extract_fn(self.src, "renderIntraday")) + """
+        script = READOUTS + _extract_fn(self.src, "barTooltip") + _extract_formatter(_extract_fn(self.src, "renderIntraday")) + """
+const escHtml = String;
 const C = () => new Proxy({}, { get: () => '#000000' });
 const STATE = { hoveredGrid: 0, intradayData: { bars: [] } };
 const BAR = { time: '09:31', open: 10, high: 10.5, low: 9.9, close: 10.4,
@@ -775,7 +797,7 @@ process.stdout.write(JSON.stringify(cases.map(c => {
   STATE.hoveredGrid = c.g;
   extras = !!c.extras;
   STATE.intradayData.bars = c.nobar ? [] : [BAR, null, {...BAR, time: '09:33', atr20: null}];
-  return formatter([{ dataIndex: c.slot || 0 }]).replace(/<[^>]+>/g, '');
+  return formatter([{ dataIndex: c.slot || 0 }]).replace(/<\\/span>/g, '|').replace(/<[^>]+>/g, '');
 })));
 """
         allPanels = {"vol": True, "macd": True, "kdj": True, "rsi": True, "atr": True}
@@ -801,13 +823,13 @@ process.stdout.write(JSON.stringify(cases.map(c => {
         self.assertNotIn("成交量", out[0], "K 线面板不该出现成交量面板的专属行")
         self.assertNotIn("均价", out[1], "成交量面板只报成交量/成交额")
 
-        self.assertEqual(out[1], "09:31成交量 1万 ｜ 成交额 1.50亿VOL MA(5)＝1万 ｜ VOL MA(10)＝2万 ｜ VOL MA(20)＝3万")
+        self.assertEqual(out[1], "09:31分时成交量 1.23万|成交额 1.5亿|VOL MA5 1万|VOL MA10 2万|VOL MA20 3万|")
         self.assertNotIn("开", out[1], "成交量面板只报成交量/成交额")
 
-        self.assertEqual(out[2], "09:31DIF＝0.012 ｜ DEA＝0.008 ｜ 柱＝0.004")
-        self.assertEqual(out[3], "09:31K＝45.20 ｜ D＝52.10 ｜ J＝31.40")
-        self.assertEqual(out[4], "09:31RSI1＝61.2 ｜ RSI2＝55.0 ｜ RSI3＝50.1")
-        self.assertEqual(out[5], "09:31ATR(14)＝0.123")
+        self.assertEqual(out[2], "09:31分时DIF 0.012|DEA 0.008|柱 0.004|")
+        self.assertEqual(out[3], "09:31分时K 45.20|D 52.10|J 31.40|")
+        self.assertEqual(out[4], "09:31分时RSI6 61.2|RSI12 55.0|RSI24 50.1|")
+        self.assertEqual(out[5], "09:31分时ATR14 0.123|")
 
         for i, name in ((6, "超出面板范围"), (7, "指针不在面板上")):
             self.assertIn("开 10.00", out[i], f"{name} → 兜底回 K 线全套")
@@ -815,10 +837,10 @@ process.stdout.write(JSON.stringify(cases.map(c => {
                          "关掉成交量面板后, 第一个指标面板就是 grid 1")
         self.assertEqual(out[9], "", "没有 bar 时返回空串")
         self.assertNotIn("ATR", out[0])
-        self.assertIn("ATR(14)＝0.123 ｜ ATR(20)＝0.415", out[10])
-        self.assertIn("RSI1＝61.2 ｜ RSI2＝55.0 ｜ RSI3＝50.1", out[10])
+        self.assertIn("ATR14 0.123|ATR20 0.415", out[10])
+        self.assertIn("RSI6 61.2|RSI12 55.0|RSI24 50.1", out[10])
         self.assertEqual(out[11], "", "分时空槽不出提示框")
-        self.assertIn("ATR(14)＝0.123 ｜ ATR(20)＝—", out[12])
+        self.assertIn("ATR14 0.123|ATR20 —", out[12])
 
     def test_chip_band_geometry(self):
         """手机筹码带按「可用宽度」取像素, 没地方时返回 null 不画。

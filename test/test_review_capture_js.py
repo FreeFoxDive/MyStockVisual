@@ -19,6 +19,12 @@ const f = {bars,mapper,offset:0,bottom:255,range:C.realWindow(mapper,10),width:1
 
 
 class ReviewCaptureTest(unittest.TestCase):
+    def test_pivot_membership_survives_cropping_replay_and_export(self):
+        run_node("require(process.argv[1]);", str(Path(__file__).with_name("review_pivots.js").resolve()))
+
+    def test_macd_capture_replay_and_round_trip(self):
+        run_node("require(process.argv[1]);", str(Path(__file__).with_name("review_macd.js").resolve()))
+
     def run_case(self, snippet):
         folder = Path(__file__).resolve().parents[1] / "static" / "js"
         run_node(BOOT + snippet, str(folder / "review-capture.js"), str(folder / "drawings.js"),
@@ -39,6 +45,19 @@ A.equal(C.pickInterval(f,45,45).end,4);
 A.deepEqual(C.pixels({x1:1.1,y1:1.1,x2:135,y2:280},
   {...f,canvas:{width:270,height:420}}),{x:2,y:1,w:268,h:419});
 A.deepEqual(C.shift({x1:12,x2:30,y1:0,y2:201},-20,220,f),{x1:0,x2:18,y1:79,y2:280});
+""")
+
+    def test_captured_manual_pivots_keep_their_type_and_reveal_progress(self):
+        self.run_case("""
+const frame=(a,b,rectKind)=>C.freezeDrawing(D.createDrawing('rect',[
+  {t:bars[a].time,p:12},{t:bars[b].time,p:18}],{rectKind}),map,'1d',D.periodBucket);
+f.drawings=[frame(1,5),frame(6,4,'zhongshu'),frame(4,6,'normal'),frame(4,8,'zhongshu')];
+const box=C.pickInterval(f,35,75);
+const {objects}=C.payload(f,box,{draw:true});
+A.deepEqual(objects.map(o=>[o.type,o.progress,o.points.map(p=>p.index)]),[
+  ['pivot',3,[0,2]],['pivot',4,[3,1]],['rect',4,[1,3]]]);
+A.ok(objects[0].locked && objects[0].reference);
+A.deepEqual(C.payload(f,box,{draw:false}).objects,[]);
 """)
 
     def test_no_future_exposure_and_no_drawing_links(self):

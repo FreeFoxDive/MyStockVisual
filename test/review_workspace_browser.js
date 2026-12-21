@@ -73,13 +73,123 @@
     check($('quote').textContent.includes('暂无') && !ec.getOption().series.length,'clear premarket blind chart');
     $('next').click();
     check($('quote').textContent.includes('收 32') && ec.getOption().series.length,'resume after premarket');
+    // Hover on the third visible candle in a six-candle viewport, inside pen 2.
+    const wave=[13,12,13,14,15,16,15,14,13,12,13].map((p,i)=>({
+      time:'2007-06-14 09:'+(31+i),open:p,close:p,high:p+.2,low:p-.2,volume:50,amount:600}));
+    for (const hidden of [false,true]) {
+      await win.ReviewApp.load({type:'interval',source:'test',period:'1m',symbol:'000001.SH',
+        bars:wave,view:{span:6},chanMode:'new',indicators:{volume:true},startBlind:hidden,blindUntil:wave.at(-1).time});
+      const tip=axisIndex=>ec.getOption().tooltip[0].formatter([{axisIndex,dataIndex:2}]);
+      const main=tip(0);
+      check(main.includes('笔 2') && !tip(1).includes('缠论'),'Chan details only on main chart, with viewport offset');
+      check(hidden ? main.includes('第6根') && main.includes('第10根') && !/2007-|09:/.test(main)
+        : main.includes(wave[5].time) && main.includes(wave[9].time),'Chan tooltip respects blind mode');
+    }
+    // 笔 3 在手动中枢内。第 5 笔面积、DIF 只比第 1 笔小，参照切换必须同时更新信号。
+    const path=[13,12,13,14,15,16,15,14,13,12,14,16,17,18,17,16,15,14,16,18,19,20,19,18,17,16,17,18];
+    const prices=path.map((p,i)=>({time:'2007-06-14 09:'+(31+i),open:p,close:p,low:p-.2,high:p+.2,
+      volume:50,amount:600,macd_hist:i<8?5:i<15?1:2,macd_dif:i<8?5:i<15?1:2}));
+    const pivot={id:'captured',type:'pivot',period:'1m',progress:23,
+      points:[{time:prices[12].time,index:0,offset:1,price:19},{time:prices[9].time,index:0,price:11}]};
+    const example={type:'interval',source:'chart',period:'1m',symbol:'000001.SH',warmup:prices.slice(0,5),
+      bars:prices.slice(5),chanLines:[{start:prices[0].time,rule:'new'}],objects:[pivot]};
+    const checkPivot=(manual,action,confirmed,dataIndex=14)=>{
+      const tip=ec.getOption().tooltip[0].formatter([{axisIndex:0,dataIndex}]);
+      check(tip.includes('笔 5') && tip.includes('对比笔'+(manual?'1':'3')) &&
+        tip.includes('手动中枢')===manual && tip.includes('双指标')===manual,action+' / '+tip);
+      if (confirmed) check(tip.includes('信号确认于  '+confirmed),action+' / '+tip);
+      if (confirmed?.startsWith('第')) check(!/2007-|09:/.test(tip),action+' exposed dates / '+tip);
+    };
+    await win.ReviewApp.load(example);
+    checkPivot(true,'captured pivot on initial draw with warmup and reversed time anchors',prices[27].time);
+    $('layers').querySelector('.rv-ed-row button[title="隐藏"]').click();
+    checkPivot(false,'hide pivot');
+    $('properties').querySelector('button[title^="撤销"]').click();
+    checkPivot(true,'undo pivot edit',prices[27].time);
+    $('prev').click();
+    checkPivot(false,'rewind before pivot progress');
+    $('next').click();
+    checkPivot(true,'reveal pivot');
+    $('privacy').click();
+    checkPivot(true,'hide identity keeps source pivots','第23根');
+    $('privacy').click();
+    $('blind').click();
+    $('scrub').value='23';$('scrub').dispatchEvent(new win.Event('input'));
+    checkPivot(false,'blind practice cannot read original pivots');
+    $('prev').click();
+    const pad=$('stage');
+    pad.setPointerCapture=()=>{}; // synthetic pointer is outside the native pointer registry
+    const gesture=(type,i,p)=>{
+      const stageRect=pad.getBoundingClientRect();
+      pad.dispatchEvent(new win.PointerEvent(type,{
+        pointerType:'mouse',pointerId:1,isPrimary:true,buttons:type==='pointerup'?0:1,
+        clientX:stageRect.left+ec.convertToPixel({xAxisIndex:0},i),
+        clientY:stageRect.top+ec.convertToPixel({yAxisIndex:0},p)
+      }));
+    };
+    const drawPivot=(a,low,b,high)=>{
+      $('toolbar').querySelector('[data-tool="trend"]').click();
+      win.document.querySelector('[data-tool="pivot"]').click();
+      gesture('pointerdown',a,low);gesture('pointermove',b,high);gesture('pointerup',b,high);
+    };
+    drawPivot(4,12,8,18);
+    checkPivot(true,'practice pivot takes effect as soon as it is drawn','第22根');
+    $('next').click();
+    gesture('pointerdown',6,15);gesture('pointermove',7,15);gesture('pointerup',7,15);
+    checkPivot(true,'drag practice pivot at next frame','第23根');
+    $('prev').click();
+    checkPivot(false,'rewind cannot read edits from a later frame');
+    $('next').click();
+    checkPivot(true,'reveal edited practice pivot');
+    $('layers').querySelector('.rv-ed-row button[title="隐藏"]').click();
+    checkPivot(false,'hidden practice pivot cannot fall back to original');
+    $('blind').click();
+    checkPivot(false,'comparison view keeps practice references independent');
+    $('attempt').value='';$('attempt').dispatchEvent(new win.Event('change'));
+    checkPivot(true,'original references after practice');
+    // 第 23 根时将框画到第 27 根的留白处。越过右端、回退再重放都不能改写确认时间。
+    for (const blind of [false,true]) {
+      await win.ReviewApp.load({type:'interval',source:'chart',period:'1m',symbol:'000001.SH',
+        bars:prices,padding:40,startAt:23,startBlind:blind,blindUntil:prices[22].time,
+        chanLines:[{start:prices[0].time,rule:'new'}]});
+      const proof=blind?'第23根':prices[22].time;
+      checkPivot(false,'before forecast pivot',null,19);
+      drawPivot(9,12,26,13);
+      checkPivot(true,'draw into forecast zone',proof,19);
+      for (const n of [24,27,28,23,22,28]) {
+        $('scrub').value=String(n);$('scrub').dispatchEvent(new win.Event('input'));
+        checkPivot(n>=23,'forecast pivot at '+n,n>=23?proof:null,19);
+      }
+    }
+    // 原图 11:26 冻结，复盘时已是 11:30。编辑同一个槽必须按当时的行情进度重新取证。
+    const morning=prices.slice(0,24).map((b,i)=>({...b,
+      time:new Date(Date.UTC(2007,5,14,9,35+5*i)).toISOString().slice(0,16).replace('T',' ')}));
+    const tail=morning.at(-1),proof='2007-06-14 11:26';
+    const frozenDoc={type:'interval',source:'chart',period:'5m',symbol:'000001.SH',bars:morning,
+      chanLines:[{start:morning[0].time,until:tail.time,partialFrom:tail.time,rule:'new',
+        frozenBars:[[tail.time,tail.high,tail.low,tail.macd_hist,tail.macd_dif,proof]]}]};
+    await win.ReviewApp.load({...frozenDoc,objects:[{id:'original',type:'pivot',progress:24,
+      sourcePivot:true,period:'5m',points:[{time:morning[9].time,index:9,price:12},
+        {time:tail.time,index:23,price:13}]}]});
+    checkPivot(true,'unmodified source pivot',proof,19);
+    gesture('pointerdown',23,13);gesture('pointermove',23,13.5);gesture('pointerup',23,13.5);
+    checkPivot(true,'price edit resets original evidence',tail.time,19);
+    $('properties').querySelector('button[title^="撤销"]').click();
+    checkPivot(true,'undo restores frozen evidence',proof,19);
+    await win.ReviewApp.load({...frozenDoc,objects:[]});
+    drawPivot(9,12,22,13);
+    checkPivot(true,'draw before frozen slot',tail.time,19);
+    gesture('pointerdown',22,13);gesture('pointermove',23,13);gesture('pointerup',23,13);
+    checkPivot(true,'drag onto frozen slot',tail.time,19);
+    delete pad.setPointerCapture;
     const bars=Array.from({length:240},(_,i)=>{
       const n=571+i+(i>=120?90:0);
       return {time:'2007-06-14 '+String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0'),
         open:4110+i,high:4112+i,low:4108+i,close:4111+i,volume:1000,amount:410000};
     });
     const doc={type:'interval',period:'1m',bars:bars.slice(0,200),future:bars.slice(200),source:'test',
-      name:'测试上证',symbol:'000001.SH',adjust:'none',notes:'hidden name',objects:[]};
+      name:'测试上证',symbol:'000001.SH',adjust:'none',notes:'hidden name',objects:[],
+      indicators:{ma:true,volume:true,macd:false}};
     function saveAs(expectedTitle,accept=false) {
       const prompt=win.prompt;
       let suggested;
@@ -92,6 +202,8 @@
     }
     await win.ReviewApp.load(doc);
     check($('counter').textContent.startsWith('200 / 240'),'release');
+    $('chan-mode').value='new';$('chan-mode').dispatchEvent(new win.Event('change'));
+    check(!$('review-chan').hidden && $('review-chan').width>0,'Chan analysis without an original drawing');
     $('next').click();await sleep(20);
     check($('counter').textContent.startsWith('201 / 240'),'next');
     $('prev').click();
@@ -103,6 +215,9 @@
     check($('quote').textContent.includes('13:01'),'lunch');
     $('period').value='5m';$('period').dispatchEvent(new win.Event('change'));
     check($('counter').textContent.includes('25 根合成'),'resample');
+    check(!$('review-chan').hidden,'Chan analysis follows synthetic timeframe');
+    $('chan-mode').value='off';$('chan-mode').dispatchEvent(new win.Event('change'));
+    check($('review-chan').hidden,'Chan overlay cleared');
     $('blind').click();await sleep(30);
     check(!$('desk').innerText.includes('2007-') && !$('desk').innerText.includes('000001') &&
       !$('desk').innerText.includes('测试上证') && !$('notes').value,'blind');
@@ -166,11 +281,33 @@
     $('attempt').dispatchEvent(new win.Event('change'));
     $('resume').click();
     check($('symbol').textContent==='盲练中','resume earlier practice');
+    // Draw a statistical ellipse on the synthesized 5m panel while playing 1m source data.
+    const tool=k=>win.document.querySelector('[data-tool="'+k+'"]');
+    tool('stats').click();
+    tool('macdEllipse').click();
+    const practiceChart=win.echarts.getInstanceByDom($('chart'));
+    const index=practiceChart.getOption().series.find(s=>s.name==='MACD').yAxisIndex;
+    const rect=practiceChart.getModel().getComponent('grid',index).coordinateSystem.getRect();
+    const stage=$('stage'), origin=stage.getBoundingClientRect();
+    stage.setPointerCapture=()=>{}; // synthetic touch is outside the native pointer registry
+    for (const [type,i] of [['pointerdown',8],['pointermove',12],['pointerup',12]]) {
+      stage.dispatchEvent(new win.PointerEvent(type,{pointerType:'touch',pointerId:7,isPrimary:true,
+        clientX:origin.left+practiceChart.convertToPixel({xAxisIndex:index},i),clientY:origin.top+rect.y+rect.height*.3,
+        buttons:type==='pointerup'?0:1,bubbles:true}));
+    }
+    delete stage.setPointerCapture;
+    const detail=stage.querySelector('.me-tools');
+    check(!detail.hidden && detail.innerText.includes('第 9 根') && !detail.innerText.includes('2007-'),
+      'blind circle uses relative labels');
     saveAs('复盘副本',true);
     await wait(()=>win.location.hash!==original && $('status').textContent.includes('v1'),'blind copy saved');
     check($('symbol').textContent==='盲练中' && !$('title').value && !$('notes').value,'copy stays blind');
     const copyId=win.location.hash.slice(4);
     check(/^L[a-f0-9]{32}$/.test(copyId),'local identifier');
+    const stored=(await io.open(copyId,uid)).doc;
+    const ellipse=stored.objects.find(o=>o.type==='macdEllipse');
+    check(ellipse && ellipse.period==='5m' && ellipse.practice===stored.practiceMode.key &&
+      ellipse.progress===120 && ellipse.adjust==='none','local statistical ellipse');
     let exported;
     const click=win.HTMLAnchorElement.prototype.click, createUrl=win.URL.createObjectURL;
     win.URL.createObjectURL=blob=>{exported=blob;return createUrl.call(win.URL,blob);};
@@ -208,6 +345,8 @@
     $('importPack').dispatchEvent(new win.Event('change'));
     await wait(()=>!$('desk').hidden && $('symbol').textContent==='盲练中','open offline practice');
     check(!win.location.hash && $('counter').textContent.startsWith('120 /'),'pack loads as new draft');
+    check($('layers').textContent.includes('MACD 统计椭圆') && !detail.textContent.includes('2007-'),
+      'imported MACD layer respects practice and privacy');
     $('save').click();
     await wait(()=>win.location.hash.startsWith('#id=L'),'save imported copy');
     const imported=await io.open(win.location.hash.slice(4),uid);
@@ -342,7 +481,7 @@
     $('next').click();
     await wait(()=>$('quote').textContent.includes('2026-03-13'),'corrected weekly candle');
     io.request=request;
-    check($('quote').textContent.includes('BOLL_MID 12') && $('quote').textContent.includes('量 140') &&
+    check($('quote').textContent.includes('BOLL中 12.00') && $('quote').textContent.includes('量 140') &&
       $('counter').textContent.startsWith('2 / 2'),'corrected studies without duplicate week');
     $('save').click();
     await wait(()=>$('status').textContent.includes('v2'),'save corrected weekly candle');

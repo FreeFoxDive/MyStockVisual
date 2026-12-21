@@ -69,12 +69,18 @@ class ReviewCaptureBrowserTest(unittest.TestCase):
                 return {"error": "Unexpected review request"}, 502
             if not p.startswith('/api/') or p.startswith(('/api/auth/', '/api/me/', '/api/review', '/api/drawings')):
                 return None
+            if p == '/api/macd-ellipses':
+                items = [dict(id=f'live-{a}', mode='range', color='red', adjust='forward',
+                              start=f'2026-10-{a:02}', end=f'2026-10-{b:02}',
+                              refs={"red": "live-5"} if a == 8 else {})
+                         for a, b in [(3, 6), (5, 6), (8, 11), (9, 12)]]
+                return jsonify(user_id=user, symbol="600000.SH", period="1d", revision=1, items=items)
             if p == '/api/kline':
                 return jsonify(symbol="600000.SH", period="1d", name="离线样本", has_more=False,
                     fields=["date", "open", "high", "low", "close", "volume", "amount",
-                            "ma5", "ma20", "macd_dif", "macd_dea", "atr14", "ema13", "impulse"],
+                            "ma5", "ma20", "macd_dif", "macd_dea", "atr14", "ema13", "impulse", "macd_hist"],
                     rows=[[f"2026-10-{day:02}", 10, 12, 9, 11, 1000, 10000, 9 + .15*day,
-                           10, day - 8, 0, .7, 10, 1] for day in range(1, 16)],
+                           10, day - 8, 0, .7, 10, 1, 1 if day < 8 else .25] for day in range(1, 16)],
                     meta={"adjust": "forward"})
             if p == '/api/ping':
                 return jsonify(market={"session_phase": "closed", "is_trading_day": False, "is_live": False})

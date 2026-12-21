@@ -73,6 +73,7 @@ _IMMUTABLE_VENDOR = re.compile(r"^vendor/[\w.-]+-\d[\w.]*\.(?:js|css)$")
 _VENDOR_CACHE = "public, max-age=31536000, immutable"
 _COMPRESSIBLE_JSON_ROUTES = frozenset({
     "/api/kline", "/api/kline/tail", "/api/kline/deferred", "/api/intraday",
+    "/api/chan-lines", "/api/chan-preview",
     "/api/chips", "/api/quote", "/api/quotes", "/api/depth", "/api/stock-info",
     "/api/screener/status",
 })

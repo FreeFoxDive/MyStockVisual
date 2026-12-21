@@ -21,6 +21,7 @@ const path = require('node:path');
 const root = process.argv[1];
 const realEcharts = require(path.join(root, 'vendor', 'echarts-5.5.0.min.js'));
 globalThis.ChartIndicators = require(path.join(root, 'js', 'chart-indicators.js'));
+globalThis.BarReadouts = require(path.join(root, 'js', 'bar-readouts.js'));
 const Drawings = require(path.join(root, 'js', 'drawings.js'));
 const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 for (const name of [
@@ -31,7 +32,7 @@ for (const name of [
   'toggleFullKlineHistory', 'historyPageWithQuotaRetry',
   'chartWindowKey', 'klineZoomWindow', 'segmentZoomWindow', 'finishKlineUpdateAnimations', 'updateChart',
   'applyFutureSlots', 'buildFutureZoneMarkArea', 'mergeFutureZone', 'buildKlineSignalMarks',
-  'buildOhlcPoint', 'isHaltBar', 'haltCandleStyle', 'buildVolPoint', 'calcGridLayout', 'fmtVolume', 'barTooltip',
+  'buildOhlcPoint', 'isHaltBar', 'haltCandleStyle', 'buildVolPoint', 'calcGridLayout', 'fmtVolume', 'barTooltip', 'placeBarTooltip',
   'renderIntraday', 'intradaySessionSlots', 'intradayPad', 'intradayBarAtOrBefore', 'intradayBarAt', 'intradayAvgLabel',
   'chartQuoteDay', 'syncIntradayPrevClose',
   'requestBarPatchDraw', 'patchLastBarOnChart', 'patchIndicatorLastPoints', 'buildMacdHistPoint',
@@ -294,7 +295,7 @@ async function probe(period, position, panels = []) {
         const opt = chart.getOption();
         const tooltip = opt.tooltip[0].formatter([{ dataIndex: data.klines.length - 1 }]);
         const k = opt.series.find(s => s.name === 'K').data.at(-1);
-        return { k, tooltipMatches: tooltip.replace(/<[^>]+>/g, '').includes('K＝' + k.toFixed(2)) };
+        return { k, tooltipMatches: tooltip.replace(/<[^>]+>/g, '').includes('K ' + k.toFixed(2)) };
       };
       const duplicate = receive(65);
       STATE.klineData.klines.at(-1).kdj_k = 79;
@@ -794,6 +795,57 @@ const fetch = async url => {
   assert.deepEqual(cursors, dates);
   assert.equal(zooms, 3);
 })().catch(error => { console.error(error); process.exit(1); });
+""")
+
+    def test_segment_partial_tail_corrected_only_by_verified_right_page(self):
+        html = (VISUAL / "static" / "index.html").read_text(encoding="utf-8")
+        script = "\n".join(_extract_fn(html, name) for name in (
+            "extendSegmentHistory", "chartWindowKey", "nextSegmentAfterCheck", "unpackChartRows", "shiftSegmentObv",
+        ))
+        run_node(INDICATORS + script + r"""
+const assert = require('node:assert/strict');
+const MINUTE_PERIODS = ['30m'];
+const prior='2026-03-09 09:30', tail='2026-03-09 10:00', next='2026-03-09 10:30';
+const identity={symbol:'600000.SH',period:'30m',meta:{adjust:'forward'}};
+const data={...identity,klines:[{date:prior,close:5},{date:tail,close:2}],
+  tail_incomplete:true, segment_more:{before:true,after:true}, segment_window:{first:prior,last:tail}};
+const page={...identity,fields:['date','close'],has_more:false,rows:[],timestamp_phase:'start',
+  previous_time:prior,previous_close:5,anchor_time:tail,anchor_close:3,
+  meta:{adjust:'forward',bars_asof:'2026-03-09 10:30:00'}};
+let response;
+const historyRequest=async url=>{
+  const params=new URL(url,'http://localhost').searchParams;
+  assert.equal(params.has('review_incomplete'),params.has('segment_after') && data.tail_incomplete);
+  return response;
+};
+const load=(payload,side='after')=>{
+  response={...page,...payload};
+  return extendSegmentHistory(data,side,{},()=>true);
+};
+(async()=>{
+  // 空页及向左补页都不能把当前末柱转实心。
+  assert.equal(await load({}),0);
+  assert.equal(data.tail_incomplete,true);
+  assert.equal(await load({anchor_time:prior,anchor_close:5,rows:[['2026-03-06 14:30',3]]},'before'),1);
+  assert.equal(data.tail_incomplete,true);
+  assert.equal(data.meta.bars_asof,undefined);
+  await assert.rejects(load({anchor_row:[tail,3],previous_close:99}),/无法对齐/);
+  assert.equal(data.klines.at(-1).close,2);
+  await load({anchor_row:[tail,3]});
+  assert.equal(data.klines.length,3);
+  assert.equal(data.klines.at(-1).close,3);
+  assert.equal(data.klines.at(-1).timestamp_phase,'start');
+  assert.equal(data.meta.bars_asof,page.meta.bars_asof);
+  assert.equal(data.tail_incomplete,false);
+  await assert.rejects(load({anchor_row:[tail,9]}),/无法对齐/);
+  await load({rows:[[next,4]],tail_incomplete:true});
+  assert.equal(data.tail_incomplete,true);
+  await load({previous_time:tail,previous_close:3,anchor_row:[next,5],rows:[['2026-03-09 11:00',7]],
+    meta:{adjust:'forward',bars_asof:'2026-03-09 11:30:00'}});
+  assert.equal(data.tail_incomplete,false);
+  assert.equal(data.klines.length,5);
+  assert.deepEqual(data.klines.slice(-2).map(b=>b.close),[5,7]);
+})().catch(error=>{console.error(error);process.exit(1);});
 """)
 
     def test_segment_reset_excludes_prediction_slots_from_padding(self):

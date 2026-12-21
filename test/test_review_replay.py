@@ -67,11 +67,10 @@ class LiveTailTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.get_json())
         return response.get_json()
 
-    def test_only_current_trading_day_can_change_daily_and_longer_bars(self):
+    def test_only_current_trading_day_can_change_daily_bars(self):
         for symbol, period, prior, day, active, close in (
             ("600000.SH", "1d", "2026-03-09", "2026-03-10", "12:00", "15:00"),
-            ("600000.SH", "1w", "2026-03-06", "2026-03-10", "13:15", "15:00"),
-            ("00700.HK", "1M", "2026-01-30", "2026-02-16", "11:59", "12:00"),
+            ("00700.HK", "1d", "2026-01-30", "2026-02-16", "11:59", "12:00"),
             ("AAPL", "1d", "2026-11-25", "2026-11-27", "12:59", "13:00"),
         ):
             with self.subTest(symbol=symbol, period=period):
@@ -86,6 +85,31 @@ class LiveTailTest(unittest.TestCase):
         stale = self.page("600000.SH", "1d", ["2026-03-06", "2026-03-09"], "2026-03-10 10:00")
         self.assertNotIn("tail_incomplete", stale)
 
+    def test_period_close_not_daily_close_controls_replay_tail(self):
+        for symbol, period, prior, day, last, close in (
+            ("600000.SH", "1w", "2026-03-06", "2026-03-09", "2026-03-13", "15:00"),
+            ("600000.SH", "1M", "2026-02-27", "2026-03-09", "2026-03-31", "15:00"),
+            ("00700.HK", "1M", "2026-01-30", "2026-02-16", "2026-02-27", "16:00"),
+            ("AAPL", "1w", "2026-11-20", "2026-11-25", "2026-11-27", "13:00"),
+        ):
+            with self.subTest(symbol=symbol, period=period):
+                for when in [day+" 16:00", day+" 11:59", last+" 09:05"]:
+                    live = self.page(symbol, period, [prior, day], when)
+                    self.assertIs(live.get("tail_incomplete"), True, when)
+                    self.assertEqual(live["meta"]["period_close"], last+" "+close)
+                # 同一周期改标，只有替换柱，没有下一根可追加。
+                active = self.page(symbol, period, [prior, last], last+" 10:30", segment_after=day)
+                self.assertEqual(active["anchor_row"][0], last)
+                self.assertTrue(active["tail_incomplete"])
+                # 到真正收盘时，即使末柱日期没再变化，也能校准这根未完成柱。
+                settled = self.page(symbol, period, [prior, last], last+" "+close,
+                                    segment_after=last, review_incomplete="1", closes=[11., 12.])
+                self.assertNotIn("tail_incomplete", settled)
+                self.assertEqual(settled["rows"], [])
+                self.assertEqual(settled["previous_time"], prior)
+                self.assertEqual(settled["anchor_row"][settled["fields"].index("close")], 12.)
+                self.assertNotIn("tail_incomplete", self.page(symbol, period, [prior, last], last+" "+close))
+
     def test_next_day_corrects_live_close_with_previous_completed_anchor(self):
         days = ["2026-03-09", "2026-03-10", "2026-03-11"]
         first = self.page("600000.SH", "1d", days[:2], days[1]+" 12:05")
@@ -97,6 +121,21 @@ class LiveTailTest(unittest.TestCase):
         self.assertEqual(second["anchor_row"][second["fields"].index("close")], 12.)
         self.assertEqual([row[0] for row in second["rows"]], days[2:])
         self.assertNotIn("tail_incomplete", second)
+
+    def test_same_label_minute_settles_at_actual_close_only(self):
+        day = "2026-03-09 "
+        for first, last in [("09:30", "10:00"), ("10:00", "10:30")]:
+            with self.subTest(first=first):
+                values = "600000.SH", "30m", [day+first, day+last]
+                query = dict(segment_after=day+last, review_incomplete="1", closes=[10., 12.])
+                active = self.page(*values, day+"10:29:59", **query)
+                self.assertNotIn("anchor_row", active)
+                saved = self.page(*values, day+"10:30", **query)
+                self.assertEqual(saved["anchor_row"][0], day+last)
+                self.assertEqual(saved["previous_time"], day+first)
+                self.assertNotIn("tail_incomplete", saved)
+                self.assertEqual(saved["rows"], [])
+                self.assertNotIn("anchor_row", self.page(*values, day+"10:30", segment_after=day+last))
 
     def test_week_rollover_with_only_a_replacement_anchor(self):
         page = self.page("600000.SH", "1w", ["2026-03-06", "2026-03-10"],

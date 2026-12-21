@@ -12,6 +12,9 @@
       listeners.push([type, fn]);
     };
     const stop = e => { e.preventDefault(); e.stopImmediatePropagation(); };
+    // 复盘编辑区与属性面板共用父节点。原生控件的操作不属于图表，也不应被
+    // 上一次画线的兼容事件去重窗口吞掉（尤其是键盘或触屏触发的 click）。
+    const control = e => !active && e.target?.closest?.('button,select,input,textarea,[data-draw-control]');
     const eventAt = e => {
       const r = el.getBoundingClientRect();
       return {offsetX: (e.clientX - r.left) * el.clientWidth / r.width,
@@ -32,6 +35,7 @@
       release(old.id);
     }
     on('pointerdown', e => {
+      if (control(e)) return;
       if (active && e.pointerId !== active.id) {
         cancel({handoff: true}); // 取消未确认的落点，放行捏合。
         return;
@@ -76,11 +80,12 @@
     on('pointercancel', e => { if (active && e.pointerId === active.id) { stop(e); cancel(); } });
     on('lostpointercapture', e => { if (active && e.pointerId === active.id) cancel(); });
     // 指针捕获会把 dblclick 发到图表外层，折线需在这里定稿。
-    on('dblclick', e => { if (api.enabled() && api.doubleClick?.()) stop(e); });
+    on('dblclick', e => { if (!control(e) && api.enabled() && api.doubleClick?.()) stop(e); });
     // zrender listens to mouse/touch as well as pointer events on some browsers.
     // Block their compatibility stream so one gesture cannot create two points.
     ['mousedown', 'mousemove', 'mouseup', 'click', 'touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach(type => {
       on(type, e => {
+        if (control(e)) return;
         // 鼠标松手后立刻放行无按键的悬停，让 zrender 跟踪下一折点。
         // 触屏、笔和取消操作仍保留完整的兼容事件去重窗口。
         const hover = mouseReleased && type === 'mousemove' && !e.buttons && !e.sourceCapabilities?.firesTouchEvents;

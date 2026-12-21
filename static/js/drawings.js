@@ -90,6 +90,7 @@
         out.coverBars = true;
         if (typeof d.sourceDrawingId === 'string' && d.sourceDrawingId) out.sourceDrawingId = d.sourceDrawingId;
         if (typeof d.sourceSegmentKey === 'string' && d.sourceSegmentKey) out.sourceSegmentKey = d.sourceSegmentKey;
+        if (typeof d.chanSourceKey === 'string' && d.chanSourceKey) out.chanSourceKey = d.chanSourceKey;
       }
     }
     // 监控趋势线: name 供展示/推送, monitor={enabled, pct, dir} (仅趋势线类可监控)
@@ -564,19 +565,23 @@
     return overlap - span / 2 > roundoff;
   }
 
+  // 普通折线和缠论笔共用手动中枢的几何判定，坐标均为当前图表的柱位置及价格。
+  function inZhongshu(x1, p1, x2, p2, {left, right, low, high}) {
+    if (!(left < right && low < high) || x2 < left || x1 > right ||
+        Math.max(p1, p2) < low || Math.min(p1, p2) > high) return false;
+    if (!clipSeg(x1, p1, x2, p2, {left, right, top:low, bottom:high}, true)) return false;
+    return overlapsMoreThanHalf(x1, x2, left, right)
+      || overlapsMoreThanHalf(Math.min(p1, p2), Math.max(p1, p2), low, high);
+  }
+
   function polySegments(d, ctx, regions) {
     return polySegmentsInTimeOrder(d, ctx).map(({ start, end, sameTime }, index) => {
       const delta = end.p - start.p;
       const dir = sameTime ? 0 : Math.sign(delta);
       // 有日期但未加载的端点只有估算位置，无法准确判断是否相交。
       const insideZhongshu =
-        (start.loaded || !start.date) && (end.loaded || !end.date) && regions.some(region => {
-          const { left, right, low, high } = region;
-          if (!clipSeg(start.i, start.p, end.i, end.p, { left, right, top: low, bottom: high }, true)) return false;
-          // 相交后，分别计算整段在时间轴和价格轴上的重叠。
-          return overlapsMoreThanHalf(start.i, end.i, left, right)
-            || overlapsMoreThanHalf(Math.min(start.p, end.p), Math.max(start.p, end.p), low, high);
-        });
+        (start.loaded || !start.date) && (end.loaded || !end.date) &&
+        regions.some(region => inZhongshu(start.i, start.p, end.i, end.p, region));
       return { number: index + 1, start, end, delta, dir, insideZhongshu };
     });
   }
@@ -721,7 +726,12 @@
     });
     const segments = [];
     const segmentIndexes = [];
-    const handles = Array(points.length).fill(null);
+    // 只对上下边界按实际圆半径放宽；左右仍按时间窗口裁剪。
+    // 即使只剩手柄的一小段圆弧，命中坐标仍是原圆心，不是线身与边框的交点。
+    const { left, right, top, bottom } = P.grid;
+    const handles = points.map((pt, i) => pt && (points[i - 1] || points[i + 1])
+      && pt.x >= left && pt.x <= right && pt.y > top - HANDLE_R && pt.y < bottom + HANDLE_R
+      ? pt : null);
     for (let i = 1; i < points.length; i++) {
       const a = points[i - 1], b = points[i];
       if (!a || !b) continue;
@@ -729,9 +739,6 @@
       if (!visible) continue;
       segments.push(visible);
       segmentIndexes.push(i - 1);
-      // 手柄保留原锚点序号；裁剪出来的交点不能拖。
-      if (pointInGrid(a.x, a.y, P.grid)) handles[i - 1] = a;
-      if (pointInGrid(b.x, b.y, P.grid)) handles[i] = b;
     }
     // 画线保留原连接顺序，标号按整条折线的时间顺序，缩放或缺档时也沿用全局段号。
     const numbersByIndex = [];
@@ -928,6 +935,7 @@
 
   /** 悬停按图形占位测试，端点手柄由调用方按选中状态检查。 */
   function hitTest(d, P, ctx, px, py, radius, hover = false) {
+    if (d.type === 'poly' && !pointInGrid(px, py, P.grid)) return null;
     var hitPx = radius == null ? HIT_PX : radius;
     var g = geom(d, P, ctx);
     if (!g) return null;
@@ -964,6 +972,12 @@
         if (px >= P.grid.left && px <= P.grid.right) bd = Math.abs(px - g.x);
         break;
       case 'poly': {
+        // 只有圆心被上下边界裁掉时才优先保留图内的手柄残片。
+        // 图内短线的两个手柄可能重叠，中段仍需参与下面的距离判断。
+        if (bestH && bestH.dist <= HANDLE_R) {
+          const h = handles[Number(bestH.part.slice(1))];
+          if (h.y < P.grid.top || h.y > P.grid.bottom) return bestH;
+        }
         let best = null;
         let bestLine = null;
         g.segments.forEach((line, i) => {
@@ -1104,6 +1118,23 @@
     return { idx: Math.max(0, Math.min(n - 1 + FUTURE_BARS, keepFraction ? idxF : base)), price: price };
   }
 
+  // 下钻响应还包括两侧用于缩放的行情。矩形只覆盖目标闭区间内的真实 K 线。
+  function drillBounds(data) {
+    const {first, last} = data.segment_window;
+    const bars = data.klines;
+    const left = bars.findIndex(bar => bar.date === first), right = bars.findIndex(bar => bar.date === last);
+    if (left < 0 || right < left) throw new Error('无法定位子周期矩形两端');
+    let high = -Infinity, low = Infinity;
+    for (let i = left; i <= right; i++) {
+      const bar = bars[i];
+      if (!Number.isFinite(bar.high) || !Number.isFinite(bar.low) || bar.high < bar.low)
+        throw new Error('子周期行情缺少有效高低价');
+      high = Math.max(high, bar.high);
+      low = Math.min(low, bar.low);
+    }
+    return {first, last, high, low};
+  }
+
   return {
     TYPES: TYPES,
     FUTURE_BARS: FUTURE_BARS,
@@ -1140,10 +1171,12 @@
     polySegmentsInTimeOrder: polySegmentsInTimeOrder,
     polyDivergenceAccents: polyDivergenceAccents,
     zhongshuRegions: zhongshuRegions,
+    inZhongshu: inZhongshu,
     zhongshuSegments: zhongshuSegments,
     polyAnchorIdx: polyAnchorIdx,
     newPolyNode: newPolyNode,
     polyDrillRange: polyDrillRange,
+    drillBounds: drillBounds,
     rrOf: rrOf,
     geom: geom,
     handlesOf: handlesOf,

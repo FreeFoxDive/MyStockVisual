@@ -6,6 +6,7 @@
 <title>我的复盘 · Visual</title>
 <link rel="stylesheet" href="/css/review.css">
 <link rel="stylesheet" href="/css/review-editor.css">
+<link rel="stylesheet" href="/css/macd-ellipse.css">
 <link rel="stylesheet" href="/css/review-history.css">
 <script src="/js/theme.js"></script>
 <script>VisualTheme.init()</script>
@@ -48,6 +49,10 @@
  <div class="bar" id="view">
   <strong id="symbol"></strong><span id="source"></span>
   <select class="interval" id="period" aria-label="图表周期"></select>
+  <select class="interval" id="chan-mode" aria-label="复盘缠论折线">
+   <option value="off">缠论关</option><option value="source">沿用原图缠论</option>
+   <option value="new">缠论 · 新笔</option><option value="old">缠论 · 老笔</option>
+  </select>
   <button class="interval" id="studies">指标</button>
   <button class="interval" id="drill">按日期切换</button>
   <button id="minus" aria-label="缩小">−</button><button id="fit">适配</button><button id="plus" aria-label="放大">＋</button>
@@ -58,7 +63,7 @@
  <aside id="toolbar"></aside>
  <div id="work">
   <div id="quote" class="interval"></div>
-  <div id="stage"><div id="chart"></div><canvas id="ink"></canvas></div>
+  <div id="stage"><div id="chart"></div><canvas id="review-chan" hidden style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"></canvas><canvas id="ink"></canvas></div>
   <div id="replay" class="bar interval">
    <input type="range" id="scrub" min="1" max="1" value="1" aria-label="回放进度">
    <div class="transport">
@@ -120,7 +125,16 @@
 <script src="/js/review-pack.js"></script>
 <script src="/js/review-io.js"></script>
 <script src="/js/chart-indicators.js"></script>
+<script src="/js/bar-readouts.js"></script>
 <script src="/js/review-replay.js"></script>
+<script src="/js/chan-analysis.js"></script>
+<script src="/js/drawing-store.js"></script>
+<script src="/js/macd-ellipses.js"></script>
+<script src="/js/macd-ellipse-ui.js"></script>
+<script src="/js/chan-lines.js"></script>
+<script src="/js/chan-overlay.js"></script>
+<script src="/js/chan-tooltip.js"></script>
+<script src="/js/chan-review.js"></script>
 <script src="/js/review-chart.js"></script>
 <script src="/js/review-editor.js"></script>
 <script src="/js/review-history-store.js"></script>

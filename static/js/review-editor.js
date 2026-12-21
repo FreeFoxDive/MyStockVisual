@@ -11,13 +11,13 @@
     select:'选择', pen:'画笔', marker:'荧光笔', arrow:'箭头', line:'趋势线', rect:'矩形', ellipse:'椭圆',
     text:'文字', bubble:'气泡', label:'序号', horizontal:'水平线', vertical:'垂直线', ray:'射线',
     polyline:'折线', channel:'平行通道', regression:'回归通道', fibonacci:'斐波那契回撤',
-    zone:'支撑压力区', pivot:'缠论中枢', measure:'区间测量', long:'多头仓位', short:'空头仓位',
+    zone:'支撑压力区', pivot:'缠论中枢', measure:'区间测量', macdEllipse:'MACD 统计椭圆', long:'多头仓位', short:'空头仓位',
     prediction:'走势推演', mask:'遮挡', mosaic:'马赛克', eraser:'橡皮擦',
   };
   const groups = {
     shape:['marker','ellipse','bubble','label','mask','mosaic'],
     trend:['line','horizontal','vertical','ray','polyline','channel','regression','fibonacci','zone','pivot'],
-    stats:['measure','long','short'],
+    stats:['measure','macdEllipse','long','short'],
   };
   const icons = {
     select:'M4 3L20 13L13 14L10 21Z', pen:'M4 20L5 15L16 4Q18 2 21 6L9 19ZM14 6L19 11',
@@ -33,8 +33,9 @@
     open:'M6 10H18V21H6ZM8 10V7A4 4 0 0 1 16 7M12 14V17',
   };
   const names = {shape:'形状',trend:'技术',stats:'测量',prediction:'推演',eraser:'擦除'};
-  const mobileTools = new Set(['select','pen','arrow','rect','text','eraser','mask','mosaic']);
-  const technical = new Set(['channel','regression','fibonacci','zone','pivot','long','short','measure']);
+  const mobileTools = new Set(['select','pen','arrow','rect','text','eraser','mask','mosaic','macdEllipse']);
+  const technical = new Set(['channel','regression','fibonacci','zone','pivot','long','short','measure','macdEllipse']);
+  const isMacd = o => o?.type==='macdEllipse';
   const free = new Set(['pen','marker','prediction']);
   const privacy = new Set(['mask','mosaic']);
   const textual = new Set(['text','bubble','label']);
@@ -52,6 +53,11 @@
     if (o.period && o.period !== ctx.period) return false;
     if (o.practice ? o.practice !== ctx.practice : ctx.blind) return false;
     if (o.progress != null && o.progress > ctx.progress) return false;
+    if (isMacd(o)) {
+      if (!lastTime || ctx.image || !ctx.macd || ctx.adjust!==o.adjust) return false;
+      const slot=t=>D.periodBucket(t,ctx.period) ?? t;
+      return slot(o.mode==='wave'?o.start:o.end)<=slot(lastTime);
+    }
     // A forecast point is dated at the known anchor, with a positive offset.
     if (!ctx.image && lastTime && o.points.some(p => p.time && p.time > lastTime)) return false;
     return true;
@@ -166,11 +172,66 @@
     }
     const available = type => (!mobile.matches || mobileTools.has(type)) && (!ctx.image || !technical.has(type));
     const active = o => canShow(o,ctx,ctx.image ? null : getBars().at(-1)?.time);
+    // 回放进度取原始行情计数，时间边界取本帧的最后一根可见柱。
+    // 练习结束后可叠看原稿，笔的参照仍只取当前这份练习中的中枢。
+    function pivots(lastTime, source=items) {
+      if (ctx.image || !lastTime) return [];
+      return source.filter(o=>o.type==='pivot' && !o.hidden && (o.practice||'')===ctx.practice &&
+        o.points?.length===2 && !o.points.some(p=>p.panel) && canShow(o,ctx,lastTime));
+    }
     const writable = o => !o.reference && available(o.type) && !!labels[o.type] &&
       (o.practice || '') === (ctx.practice || '') && active(o);
     const editable = o => writable(o) && !o.locked && !o.hidden;
     const chosen = o => selection.has(o.id) && editable(o);
     const selected = () => items.filter(chosen);
+    let macdRedraw, macdMode='range';
+    const macd = opts.macdFrame && globalThis.MacdEllipseUI?.create({
+      host:stage, notify:message,
+      refresh() {
+        if (!macd.selected() && selected().some(isMacd)) {
+          selection.clear();attrs();stack();
+        }
+        if (!macdRedraw) macdRedraw=requestAnimationFrame(()=>{macdRedraw=null;redraw();});
+      },
+      commit(next,prev) {
+        const old=prev && items.find(o=>o.id===prev.id);
+        if (prev && (!old || !editable(old))) return false;
+        if (!old && items.length>=maxObjects) {message('每份复盘最多 '+maxObjects+' 个图形');return false;}
+        if (!next) {commit(items.filter(o=>o!==old));return true;}
+        const {id,start,end,mode,color,adjust,refs,reverse}=next;
+        const item=stamp({...old,type:'macdEllipse',id,start,end,mode,color,adjust,reverse:!!reverse,refs:{...refs}});
+        commit(old ? items.map(o=>o===old?item:o) : items.concat(item),[item.id]);
+        return true;
+      },
+      finish() {
+        if (!repeat) tool='select';
+        else selection.clear();
+        ui();
+      }
+    });
+
+    function paintMacd(g,rows,editing) {
+      if (!macd) return;
+      const circles=rows.filter(isMacd);
+      const frame=ctx.macd && (circles.length || tool==='macdEllipse') && opts.macdFrame();
+      if (!frame) {
+        if (editing) macd.suspend();
+        return;
+      }
+      // 练习对照允许叠看原稿，但不允许两套图层互作参照。
+      if (ctx.practice && !ctx.blind) {
+        const source=circles.filter(o=>!o.practice);
+        if (source.length) macd.paint(g,{...frame,items:source},true);
+      }
+      frame.items=circles.filter(o=>(o.practice || '')===ctx.practice);
+      frame.mode=macdMode;
+      if (editing && !macd.dragging()) {
+        const id=frame.items.find(chosen)?.id;
+        if (id && id!==macd.selected()) macd.select(id);
+        if (!id && macd.selected()) macd.clear();
+      }
+      macd.paint(g,frame,!editing);
+    }
 
     // A hit is calculated on the exact same projected paths as a painted shape.
     function drawShape(g, o, w, h, source, selecting) {
@@ -360,6 +421,7 @@
         return under;
       };
       const rows = (editing && preview || items).filter(o => active(o) && !o.hidden);
+      paintMacd(g,rows,editing);
       if (editing && (draft.length || hover) && tool!=='select' && tool!=='eraser') {
         const points = hover ? draft.concat(hover) : draft;
         if (points.length) rows.push({type:tool,points,style});
@@ -367,7 +429,7 @@
       // Always redact after rendering text, technical labels, and other layers.
       for (const mask of [false,true]) {
         for (const o of rows) {
-          if (privacy.has(o.type) !== mask) continue;
+          if (isMacd(o) || privacy.has(o.type) !== mask) continue;
           const hit = drawShape(g,o,w,h,source,editing && chosen(o));
           if (editing && hit && o.id) cache.push(hit);
         }
@@ -404,6 +466,11 @@
 
     function closeMenu() { menu?.remove(); menu = null; }
     function resetGesture() {
+      if (drag?.macd && macd.cancel()) {
+        const id=macd.selected();
+        selection=new Set(id?[id]:[]);
+        attrs();stack();
+      }
       drag = preview = hover = pending = null;
       draft = [];
       cursor.textContent = '';
@@ -419,6 +486,15 @@
     }
     function choose(type) {
       if (!available(type) && !groups[type]) return;
+      if (type==='macdEllipse') {
+        opts.prepareMacd?.();
+        if (!ctx.macd) {
+          closeMenu();
+          message('请先在「指标」中打开 MACD');
+          return;
+        }
+        macdMode='range';
+      }
       adapter?.cancel();
       resetGesture();
       closeMenu();
@@ -434,6 +510,11 @@
         return;
       }
       if (next !== items) {
+        // 拖动和精确改价会替换锚点。即使两端仍落在过去，也不能让新位置改变之前的背驰。
+        for (const [i,o] of next.entries()) {
+          if (o.type==='pivot' && o.id===items[i]?.id && o.points!==items[i].points)
+            next[i]=stamp({...o});
+        }
         before.push({items,selection,progress:ctx.progress});
         if (before.length > 50) before.shift();
         after = [];
@@ -469,6 +550,7 @@
       if (picked.length) commit(front ? rest.concat(picked) : picked.concat(rest),selection);
     }
     function group(split) {
+      if (selected().some(isMacd)) return;
       const id = split ? '' : uid();
       editSelected(o => {
         const obj = {...o,group:id};
@@ -481,6 +563,8 @@
       commit(items.map(p => p===o ? {...p,[prop]:!p[prop]} : p));
     }
     function select(o,add=false) {
+      // 统计圈使用副图专用坐标和手柄，不与主图几何图形一起移动或成组。
+      if (isMacd(o) || selected().some(isMacd)) add=false;
       const ids = items.filter(p => editable(p) && (p===o || o.group && o.group===p.group)).map(p => p.id);
       const next = new Set(add ? selection : []);
       for (const id of ids) {
@@ -492,6 +576,11 @@
     }
 
     function stamp(o) {
+      // 复制、拖动、改价都产生新的取证时刻。原图来源只随未改锚点的对象及其撤销记录保留。
+      if (o.type==='pivot') {
+        delete o.sourcePivot;
+        delete o.pivotThrough;
+      }
       if (ctx.practice) o.practice = ctx.practice;
       if (!ctx.image && ctx.progress > 0) o.progress = ctx.progress;
       if (!ctx.image) o.period = ctx.period;
@@ -523,6 +612,7 @@
       })};
     }
     function duplicate() {
+      if (selected().some(isMacd)) return;
       const groups = new Map();
       const copies = selected().map(o => {
         const item = stamp({...shifted(o,12,12),id:uid()});
@@ -593,7 +683,9 @@
     function guide() {
       const next = draft.length;
       let text = '';
-      if (tool === 'polyline') text = '逐点落笔 · 双击或点完成结束';
+      if (tool === 'macdEllipse') text = macdMode==='wave' ? '点选波段内任意一根柱' :
+        macdMode==='both' ? '在 MACD 副图横向拖选 · 红绿柱分别累计' : '在 MACD 副图横向拖动 · 零轴上方选红柱，下方选绿柱';
+      else if (tool === 'polyline') text = '逐点落笔 · 双击或点完成结束';
       else if (tool === 'channel') text = ['通道起点','基准线终点','平行线经过的点'][next];
       else if (tool === 'long' || tool === 'short') text = ['入场','目标','止损'][next];
       else if (tool === 'eraser') text = '点按图形擦除';
@@ -617,7 +709,13 @@
     function start(e) {
       const pixel = pos(e);
       const add = multi || e.event.shiftKey || e.event.ctrlKey || e.event.metaKey;
-      if (tool==='select' || tool==='eraser') {
+      if (pending?.macd) {
+        if (!macd.down(pixel.x,pixel.y,tool==='macdEllipse',e.event.pointerType!=='mouse')) return;
+        drag={macd:true,at:pixel};
+        const id=macd.selected();
+        selection=new Set(id?[id]:[]);
+        attrs();stack();
+      } else if (tool==='select' || tool==='eraser') {
         if (!pending) return;
         const {o,handle:index} = pending;
         if (tool==='select') {
@@ -639,6 +737,10 @@
       if (!drag) return;
       const pixel = pos(e);
       drag.last = pixel;
+      if (drag.macd) {
+        if (tool!=='eraser') macd.move(pixel.x,pixel.y);
+        return;
+      }
       const moved = dist(pixel,drag.at)>=3;
       if (tool==='select') {
         if (drag.add || !selection.has(drag.o.id)) return;
@@ -680,6 +782,16 @@
       const gesture = drag;
       drag = pending = hover = null;
       cursor.textContent = '';
+      if (gesture.macd) {
+        if (tool==='eraser') {
+          const id=macd.selected();
+          macd.cancel();
+          commit(items.filter(o=>o.id!==id || !editable(o)));
+        }
+        else macd.up(e.offsetX,e.offsetY);
+        redraw();
+        return;
+      }
       if (tool==='eraser') {
         if (gesture.o) commit(items.filter(o=>o!==gesture.o));
         return;
@@ -758,6 +870,14 @@
       creating:() => false, // Defer document mutations until pointerup for all devices.
       owns(e) {
         if (e.event.target?.closest?.('button,input,select,textarea,a,[role=dialog]')) return false;
+        pending=null;
+        if (tool==='macdEllipse' || tool==='select' || tool==='eraser') {
+          if (macd?.owns(e.offsetX,e.offsetY,tool==='macdEllipse',e.event.pointerType!=='mouse')) {
+            pending={macd:true};
+            return true;
+          }
+          if (tool==='macdEllipse') return false;
+        }
         if (tool!=='select' && tool!=='eraser') return true;
         pending = hitAt(pos(e),e.event.pointerType!=='mouse');
         if (!pending && selection.size && !multi) {selection.clear();ui();}
@@ -859,6 +979,13 @@
       }
       attr('撤销 (Ctrl+Z)',undo,false,!before.length,'undo');
       attr('重做 (Ctrl+Shift+Z)',redo,false,!after.length,'redo');
+      if (isMacd(o) || tool==='macdEllipse') {
+        if (tool==='macdEllipse') option('圈选方式',macdMode,
+          [['range','区间同色'],['wave','连续同色段'],['both','红绿分算']],v=>{macdMode=v;guide();redraw();});
+        if (o) attr('删除',remove);
+        attr('连续',()=>{repeat=!repeat;attrs();},repeat).title='落笔后继续使用当前工具';
+        return;
+      }
       if (o) {
         if (textual.has(o.type)) attr('改文字',()=>askText(o,false));
         attr('复制',duplicate);
@@ -934,8 +1061,14 @@
       for (const o of visible) {
         const row = el('div','rv-ed-row');
         const dis = !writable(o);
-        const panel = o.points[0].panel;
-        const detail = [o.reference?'参考':dis?'只读':'',o.group?'组':'',panel && String(panel).toUpperCase(),labels[o.type]||'未知图形',o.text]
+        const panel = o.points?.[0]?.panel;
+        let summary=o.text;
+        if (isMacd(o)) {
+          const from=globalThis.MacdEllipses.indexOf(getBars(),o.start,ctx.period);
+          const mode=o.mode==='both'?'红绿分算':o.mode==='wave'?'连续同色':o.color==='red'?'红柱':'绿柱';
+          summary=from>=0 ? mode+' · 第 '+(from+1)+' 根起' : mode;
+        }
+        const detail = [o.reference?'参考':dis?'只读':'',o.group?'组':'',panel && String(panel).toUpperCase(),labels[o.type]||'未知图形',summary]
           .filter(Boolean).join(' · ');
         const pick = button(detail,e=>{
           if (!editable(o)) return;
@@ -992,6 +1125,8 @@
       const changed = Object.keys(next).some(k=>next[k]!==ctx[k]);
       if (!changed) return;
       const reset = ['practice','period','image','blind'].some(k => k in next && next[k]!==ctx[k]);
+      if (drag?.macd && (next.progress!==ctx.progress || !next.macd)) adapter.cancel();
+      if (tool==='macdEllipse' && next.macd===false) cancel();
       if (!reset && next.progress < ctx.progress && (drag || draft.length || editor)) {
         dismiss();
         adapter.cancel();
@@ -1029,6 +1164,8 @@
     }
     function destroy() {
       dismiss(); closeMenu(); adapter.dispose();
+      if (macdRedraw) cancelAnimationFrame(macdRedraw);
+      macd?.destroy();
       listeners.abort();
       clearTimeout(toastTimer);
       hint.remove();note.remove();cursor.remove();
@@ -1037,7 +1174,8 @@
       canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
     }
     ui();
-    return {load,objects:()=>copy(items),redraw,cancel,undo,redo,setContext,destroy,renderTo:target=>paint(target,false)};
+    return {load,objects:()=>copy(items),pivots,redraw,cancel,undo,redo,setContext,destroy,
+      macdTip:i=>macd?.tip(i),renderTo:target=>paint(target,false)};
   }
 
   return {create,canShow,measurement,validAnchors};

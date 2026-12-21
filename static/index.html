@@ -6,6 +6,8 @@
 <title>📈 股票K线图 — Visual</title>
 <link rel="stylesheet" href="/css/theme.css">
 <link rel="stylesheet" href="/css/review-capture.css">
+<link rel="stylesheet" href="/css/chan.css">
+<link rel="stylesheet" href="/css/macd-ellipse.css">
 <script defer src="/js/review-pack.js"></script>
 <script defer src="/js/review-io.js"></script>
 <script defer src="/js/review-capture.js"></script>
@@ -527,9 +529,50 @@ body {
   min-height: 0;
   position: relative;
 }
-/* 只有长成交清单接收滚动手势；指标、画线和短提示继续透传给图表。 */
-.trade-axis-tooltip { pointer-events: none !important; }
-.trade-tip-field { display: inline-block; white-space: nowrap; word-break: normal; }
+/* 普通提示透传，只有超出可用高度的明细接收滚动。 */
+.trade-axis-tooltip { pointer-events: none !important; width: min(304px, calc(100vw - 22px)); }
+.bar-tip {
+  container-type: inline-size;
+  box-sizing: border-box;
+  --tip-label: color-mix(in srgb, var(--text) 32%, var(--text-secondary));
+  background: var(--bg-card);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 9px 11px;
+  font: 12px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.bar-tip.long { pointer-events: auto; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; }
+.bar-tip-head { display: flex; align-items: baseline; gap: 0 8px; flex-wrap: wrap; line-height: 21px; }
+.bar-tip-head time { font-size: 13px; font-weight: 600; letter-spacing: .2px; }
+.bar-tip-head small { font-size: 12px; color: var(--tip-label); }
+.bar-tip-head strong { margin-left: auto; font-size: 14px; }
+.bar-tip-section { border-top: 1px solid var(--chart-tip-border); margin-top: 5px; padding-top: 5px; }
+.bar-tip-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px 10px; }
+.bar-tip-row + .bar-tip-row { margin-top: 2px; }
+.trade-tip-field {
+  display: flex; white-space: nowrap; word-break: normal; align-items: baseline;
+  justify-content: space-between; color: var(--tip-label); gap: 3px;
+}
+.trade-tip-field b { color: var(--text); font: 500 12.5px/18px Consolas, "SFMono-Regular", monospace; }
+.bar-tip-prices b { font-size: 13px; }
+.bar-tip-extras { font: 12px/18px Consolas, "Microsoft YaHei", monospace; }
+.bar-tip-row:has(.wide) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* 双列或单列时先读完开高、收低，再读量额。三列时量额留在最右。 */
+.bar-tip-prices .bar-tip-row:has(.wide, .full) > :nth-child(3n) { order: 1; }
+@container (width < 266px) {
+  .bar-tip-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bar-tip-prices .trade-tip-field:nth-child(3n) { order: 1; }
+}
+@container (width < 230px) {
+  .bar-tip-row:has(.wide) { grid-template-columns: 1fr; }
+}
+@container (width < 178px) {
+  .bar-tip-row { grid-template-columns: 1fr; }
+}
+.bar-tip-row:has(.full) { grid-template-columns: 1fr; }
 .trade-tip-scroll {
   pointer-events: auto;
   max-height: min(36vh, 18em);
@@ -1301,6 +1344,9 @@ body {
   <button id="side-reopen" title="展开侧栏" onclick="unfoldSidePanel()">›</button>
   <div id="depth-dock"></div>
   <div id="draw-palette" style="display:none"></div>
+  <aside id="chan-panel" hidden aria-label="缠论折线设置与判定依据"></aside>
+  <button type="button" id="chan-state" hidden title="管理缠论折线"></button>
+  <button type="button" id="chan-back" hidden></button>
   <div id="draw-box-menu" hidden>
     <span id="draw-box-count" role="status"></span>
     <button id="draw-box-delete" type="button" title="删除所选画线 (Delete / Backspace)">删除所选</button>
@@ -1316,7 +1362,8 @@ body {
     <span style="font-size:11px;color:var(--text-secondary)">颜色</span>
     <span id="draw-menu-colors" style="display:flex;gap:4px"></span>
     <button id="dm-width" title="线宽 1px/2px">细</button>
-    <button id="dm-poly-continue" title="续画折线，Enter 或双击完成">继续画</button>
+    <button id="dm-poly-head" type="button" hidden>首点续画</button>
+    <button id="dm-poly-continue" title="续画折线，Enter 或双击完成">尾点续画</button>
     <button id="dm-poly-insert" type="button" hidden>加折点</button>
     <button id="dm-poly-drill" type="button" hidden></button>
     <button id="dm-value" title="输入精确价格">数值</button>
@@ -1561,6 +1608,7 @@ body {
 <script src="/vendor/pinia-2.2.6.iife.prod.js"></script>
 <script src="/js/api.js"></script>
 <script src="/js/chart-indicators.js"></script>
+<script src="/js/bar-readouts.js"></script>
 <script src="/js/dialog.js"></script>
 <script src="/js/live-market.js"></script>
 <script src="/js/market-clock.js"></script>
@@ -1568,6 +1616,18 @@ body {
 <script src="/js/gaps.js"></script>
 <script src="/js/chips.js"></script>
 <script src="/js/drawings.js"></script>
+<script src="/js/review-replay.js"></script>
+<script src="/js/chan-live.js"></script>
+<script src="/js/chan-analysis.js"></script>
+<script src="/js/drawing-store.js"></script>
+<script src="/js/macd-ellipses.js"></script>
+<script src="/js/macd-ellipse-ui.js"></script>
+<script src="/js/macd-draw.js"></script>
+<script src="/js/chan-lines.js"></script>
+<script src="/js/chan-overlay.js"></script>
+<script src="/js/chan-tooltip.js"></script>
+<script src="/js/chan-panel.js"></script>
+<script src="/js/chan-draw.js"></script>
 <script src="/js/draw-input.js"></script>
 <script src="/js/patterns.js"></script>
 <script src="/js/pos-calc.js"></script>
@@ -2893,6 +2953,8 @@ function renderFetchedKline(data) {
     // tooltip 持有建图时的 bars。等价回包复用该数组，后续实时补丁才能同步到提示框。
     data.klines = drawn.klines;
     applySidePanels(); // 标的分类可以变化，即使 K 线保持原样。
+    globalThis.ChanDraw?.quoteChanged();
+    globalThis.MacdDraw?.quoteChanged();
     return false;
   }
   if (!updateChart(false)) return false;
@@ -3196,23 +3258,28 @@ async function extendSegmentHistory(current, side, signal, isCurrent, all = fals
   const before = side === 'before';
   const anchor = before ? current.klines[0] : current.klines.at(-1);
   const aggregate = current.period === '1w' || current.period === '1M';
-  const previous = !before && aggregate ? current.klines.at(-2) : null;
+  const unfinished = !before && !!current.tail_incomplete;
+  const previous = !before && (aggregate || unfinished) ? current.klines.at(-2) : null;
   const requestedAt = Date.now();
   const query = new URLSearchParams({ symbol: current.symbol, period: current.period, adjust: current.meta.adjust,
     [before ? 'segment_before' : 'segment_after']: anchor.date, verify: 'client' });
   if (!before && aggregate && !previous) query.set('single','1');
+  if (unfinished) query.set('review_incomplete','1');
   if (all) query.set('history', 'full');
   const page = await historyRequest('/api/kline?' + query, { signal });
   if (!isCurrent() || signal.aborted) return 0;
   if (page.rows?.length || page.anchor_row) ChartIndicators.checkSeam(page, anchor, previous);
   const bars = unpackChartRows(page);
-  const replacement = page.anchor_row && unpackChartRows({ fields: page.fields, rows: [page.anchor_row] })?.[0];
+  const replacement = page.anchor_row && unpackChartRows({ ...page, rows: [page.anchor_row] })?.[0];
   const seam = replacement || anchor;
+  // 校准同标签未收盘柱要核对前一根；只有周、月允许在原周期内改标。
+  const validReplacement = !before && replacement && typeof replacement.date === 'string' &&
+    (replacement.date === anchor.date ? unfinished && previous :
+      aggregate && replacement.date > anchor.date &&
+      Drawings.periodBucket(replacement.date, current.period) === Drawings.periodBucket(anchor.date, current.period));
   if (chartWindowKey(page) !== chartWindowKey(current) || typeof page.has_more !== 'boolean'
       || !bars || (!replacement && !bars.length && page.has_more)
-      || (page.anchor_row && (!replacement || before || !aggregate
-        || typeof replacement.date !== 'string' || replacement.date <= anchor.date
-        || Drawings.periodBucket(replacement.date, current.period) !== Drawings.periodBucket(anchor.date, current.period)))
+      || (page.anchor_row && !validReplacement)
       || bars.some((bar, i) => typeof bar.date !== 'string' || (before ? bar.date >= seam.date : bar.date <= seam.date)
         || (i && bar.date <= bars[i - 1].date))) throw new Error('补页行情与当前图表无法对齐');
   current.segment_more[side] = page.has_more;
@@ -3229,6 +3296,11 @@ async function extendSegmentHistory(current, side, signal, isCurrent, all = fals
     current.klines = before ? bars.concat(current.klines) : current.klines.concat(bars);
   }
   if (before) current.warmup_closes = page.warmup_closes || [];
+  else {
+    // 只有右边界随行情变化时更新取样时钟，左翻或空页不得把原来的候选柱改成已收盘。
+    current.tail_incomplete = !!page.tail_incomplete;
+    current.meta = { ...current.meta, bars_asof: page.meta.bars_asof, period_close: page.meta.period_close };
+  }
   current.count = current.klines.length;
   return bars.length || 1;
 }
@@ -3424,7 +3496,7 @@ async function toggleFullKlineHistory() {
       if (isCurrent()) {
         if (segment) {
           for (const field of ['klines', 'count', 'warmup_closes', 'segment_window',
-            'segment_more', '_segmentAfterCheckAt']) current[field] = candidate[field];
+            'segment_more', '_segmentAfterCheckAt', 'tail_incomplete', 'meta']) current[field] = candidate[field];
           if (prepended) rebaseDrawingDraft(prepended);
         } else {
           if (candidate._historyNeedsIndicators && Array.isArray(candidate.history_warmup)) {
@@ -4870,6 +4942,8 @@ VisualMarketStore.watch(() => marketStore.last, (change) => {
  *  调用, 抛异常会打断行情回调; 首屏建图后 refreshPriceTagLayout 会补算签位。 */
 function updateLivePriceLine(q, symbol = STATE.symbol) {
   if (!q || symbol !== STATE.symbol || q.last_price == null || !chartModel()) return;
+  globalThis.ChanDraw?.quoteChanged();
+  globalThis.MacdDraw?.quoteChanged();
   const data = STATE.period === 'intraday' ? STATE.intradayData : STATE.klineData;
   if (data?.symbol !== symbol) return;
   const bars = STATE.period === 'intraday' ? data.bars : data.klines;
@@ -5150,6 +5224,14 @@ function applyServerBars(bars, frame) {
     // d < lastDate: 过期 bar, 忽略
   }
   // 指标尾帧可晚于同一收盘价的快照，不能继续用快照时缓存的均线和布林带。
+  if (STATE.klineData.meta && bars.at(-1)?.date === klines.at(-1)?.date) {
+    for (const field of ['period_close','server_time','bars_asof']) {
+      if (meta[field] != null) STATE.klineData.meta[field] = meta[field];
+    }
+    globalThis.ChanDraw?.dirty();
+    globalThis.ChanDraw?.quoteChanged();
+    globalThis.MacdDraw?.quoteChanged();
+  }
   if (changed) STATE._maCache = null;
   const p = STATE.premium, last = klines[klines.length - 1];
   if (changed && p && p.symbol === STATE.symbol && p.period === STATE.period
@@ -6197,56 +6279,68 @@ async function fetchIntraday(opts) {
 }
 
 // K 线和分时共用悬停柱的读数。字段内不换行，窄屏可在分隔符处折行。
-function barTooltip(bar) {
+// 让坐标轴提示留在绘图区内。常规提示不接管指针，内容确实放不下才滚动。
+function placeBarTooltip(point, _items, dom, _rect, size) {
+  const tip = dom.querySelector('.bar-tip');
+  if (!tip) return;
+  const [w, h] = size.viewSize;
+  tip.style.maxHeight = Math.max(1, h - 12) + 'px';
+  tip.classList.toggle('long', tip.scrollHeight > tip.clientHeight);
+  const [x, y] = point;
+  const left = x > w / 2 ? x - dom.offsetWidth - 14 : x + 14;
+  return [Math.max(4, Math.min(w - dom.offsetWidth - 4, left)),
+    Math.max(4, Math.min(h - dom.offsetHeight - 4, y - 36))];
+}
+
+function barTooltip(bar, forming = false) {
   const colors = C();
-  const line = (...fields) => '<div>' + fields.join(' ｜ ') + '</div>';
-  const group = s => s.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  const num = (v, digits, unit = '') => Number.isFinite(v) ? group(v.toFixed(digits)) + unit : '—';
-  const price = v => num(v, 3).replace(/0$/, '');  // 价格保留两至三位，ETF 千分位不丢
-  const volume = v => Number.isFinite(v) ? group(fmtVolume(v)) : '—';
-  const amount = num(bar.amount == null ? null : bar.amount / 1e8, 2, '亿');
-  const field = (name, text, color, sep = '＝') =>
-    `<span class="trade-tip-field">${name}${sep}<b${color ? ` style="color:${color}"` : ''}>${text}</b></span>`;
-  const colored = (name, color) => `<span style="color:${color}">${name}</span>`;
-  const ma = (n, v, color) => field(`MA(${n})`, price(v), color);
-  function ohlc(prev, change = '') {
-    const value = (label, v) => field(label, price(v),
-      v == null ? null : v > prev ? colors.up : v < prev ? colors.down : colors.tipText, ' ');
-    return line(value('开', bar.open), value('高', bar.high))
-      + line(value('低', bar.low), value('收', bar.close) + change);
+  const { label, price, compact, value, change, period } = BarReadouts;
+  const field = (name, text, color) => {
+    // 标签与数字作为一个整体换列。千分位、接近交叉的 MACD 等长值多占一列。
+    const width = name.replace(/[^\x00-\x7f]/g, 'xx').length + text.replace(/[^\x00-\x7f]/g, 'xx').length;
+    const size = width > 16 ? ' full' : width > 11 ? ' wide' : '';
+    const ink = text !== '—' && color ? ` style="color:${color}"` : '';
+    return `<span class="trade-tip-field${size}">${name} <b${ink}>${text}</b></span>`;
+  };
+  const line = (...fields) => `<div class="bar-tip-row">${fields.join('')}</div>`;
+  const reading = (key, color, peer) => field(label(key), value(key, bar[key], peer), color);
+  const ma = (n, v, color) => field('MA' + n, price(v), color);
+  function card(stamp, kind, status, rows, prev, extras = '') {
+    const prices = prev !== undefined;
+    const pct = prices ? change(bar.close, prev) : '';
+    const color = bar.close > prev ? 'var(--up-text)' : bar.close < prev ? 'var(--down-text)' : colors.tipText;
+    const progress = bar.partial || bar.incomplete || forming ? '<small>形成中</small>' : '';
+    const heading = `<div class="bar-tip-head"><time>${escHtml(stamp)}</time><small>${period(kind)}</small>${status}${progress}`
+      + (pct ? `<strong style="color:${color}">${pct}</strong>` : '') + '</div>';
+    return '<div class="bar-tip">' + heading + (prices ? ohlc(prev) : '')
+      + (rows ? `<div class="bar-tip-section">${rows}</div>` : '')
+      + (extras ? `<div class="bar-tip-extras">${extras}</div>` : '') + '</div>';
+  }
+  function ohlc(prev) {
+    const quote = (name, v) => field(name, price(v), !(prev > 0) ? null
+      : v > prev ? 'var(--up-text)' : v < prev ? 'var(--down-text)' : colors.tipText);
+    return '<div class="bar-tip-section bar-tip-prices">'
+      + line(quote('开', bar.open), quote('高', bar.high), field('量', compact(bar.volume)),
+        quote('收', bar.close), quote('低', bar.low), field('额', compact(bar.amount))) + '</div>';
   }
   function volumePanel() {
-    const avg = n => field(`VOL MA(${n})`, volume(bar['vol_ma' + n]), colors['ma' + n]);
-    return line(field('成交量', volume(bar.volume), null, ' '), field('成交额', amount, null, ' '))
-      + line(avg(5), avg(10), avg(20));
+    return line(reading('volume'), reading('amount'))
+      + line(...[5, 10, 20].map(n => reading('vol_ma' + n, colors['ma' + n])));
   }
-  function macd(main = false, hist = true) {
-    const fields = [field(main ? 'MACD DIF' : 'DIF', num(bar.macd_dif, 3), colors.macdDif),
-      field('DEA', num(bar.macd_dea, 3), colors.macdDea)];
-    if (hist) fields.push(field('柱', num(bar.macd_hist, 3), bar.macd_hist < 0 ? colors.down : colors.up));
-    return line(...fields);
-  }
-  function oscillator(rsi) {
-    const keys = rsi ? ['rsi6', 'rsi12', 'rsi24'] : ['kdj_k', 'kdj_d', 'kdj_j'];
-    return line(...keys.map((key, i) => {
-      const label = rsi ? 'RSI' + (i + 1) : 'KDJ'[i];
-      const color = colors[rsi ? key : 'kdj' + label];
-      const v = bar[key];
-      const ink = v > (rsi ? 70 : 80) ? colors.overbought : v < (rsi ? 30 : 20) ? colors.oversold : color;
-      return field(colored(label, color), num(v, rsi ? 1 : 2), Number.isFinite(v) ? ink : null);
-    }));
+  function macd() {
+    return line(reading('macd_dif', colors.macdDif, bar.macd_dea),
+      reading('macd_dea', colors.macdDea, bar.macd_dif),
+      reading('macd_hist', bar.macd_hist < 0 ? colors.down : colors.up));
   }
   function atr(main = false) {
-    const reading = n => field(colored(`ATR(${n})`, colors.atr), num(bar['atr' + n], 3));
-    return main ? line(reading(14), reading(20)) : line(reading(14));
+    // ATR 灰线本身在深浅背景上均不适合作为小字号前景色。
+    const ink = 'color-mix(in srgb, var(--chart-atr) 35%, var(--text))';
+    return line(...(main ? ['atr14', 'atr20'] : ['atr14']).map(key => reading(key, ink)));
   }
-  function premium() {
-    const v = bar.premium;
-    const text = Number.isFinite(v) ? (v >= 0 ? '+' : '') + num(normPct(v), 2, '%') : '—';
-    return line(field('溢价率', text, v >= 0 ? colors.up : colors.down));
-  }
-  return { field, line, num, price, volume, amount, ma, ohlc, volumePanel, macd, atr, premium,
-    rsi: () => oscillator(true), kdj: () => oscillator(false) };
+  const premium = () => line(reading('premium', bar.premium >= 0 ? colors.up : colors.down));
+  const rsi = () => line(...['rsi6', 'rsi12', 'rsi24'].map(key => reading(key, colors[key])));
+  const kdj = () => line(...['K', 'D', 'J'].map(k => reading('kdj_' + k.toLowerCase(), colors['kdj' + k])));
+  return { field, line, price, reading, ma, card, volumePanel, macd, atr, premium, rsi, kdj };
 }
 
 function renderIntraday(data, keepZoom = false) {
@@ -6391,8 +6485,8 @@ function renderIntraday(data, keepZoom = false) {
       trigger: 'axis',
       className: 'trade-axis-tooltip',
       enterable: true,
-      confine: isPhoneUi(),   // 手机: 提示框限制在容器内, 点边缘 bar 不会跑到屏幕外
-      extraCssText: isPhoneUi() ? 'max-width: calc(100vw - 22px); white-space: normal; word-break: break-word;' : '',
+      confine: true, position: placeBarTooltip, padding: 0, borderRadius: 8,
+      extraCssText: 'max-width: calc(100% - 12px); box-sizing: border-box;',
       axisPointer: { type: 'cross' },
       backgroundColor: C().tipBg,
       borderColor: C().tipBorder,
@@ -6403,27 +6497,30 @@ function renderIntraday(data, keepZoom = false) {
         const slot = ps[0] && ps[0].dataIndex;
         const b = intradayBarAt(slot);
         if (!b) return '';
-        const ihdr = `<div><b>${b.time}</b>${haltLabel(b)}</div>`;
-        const tip = barTooltip(b);
+        const data = STATE.intradayData;
+        const forming = b === data?.bars.at(-1) && data.date && globalThis.ChanLive?.merge({
+          symbol:data.symbol, period:'1m', timestamp_phase:data.timestamp_phase,
+          klines:[{...b, date:data.date + ' ' + b.time}],
+        }).forming;
+        const tip = barTooltip(b, forming);
+        const panelCard = rows => tip.card(b.time, 'intraday', haltLabel(b), rows);
         const pi = STATE.hoveredGrid - (showVolume ? 2 : 1);
         const panel = pi >= 0 && pi < subList.length ? subList[pi] : null;
-        if (showVolume && STATE.hoveredGrid === 1) return ihdr + tip.volumePanel();
-        if (panel === 'macd') return ihdr + tip.macd();
-        if (panel === 'kdj') return ihdr + tip.kdj();
-        if (panel === 'rsi') return ihdr + tip.rsi();
-        if (panel === 'atr') return ihdr + tip.atr();
+        if (showVolume && STATE.hoveredGrid === 1) return panelCard(tip.volumePanel());
+        if (panel === 'macd') return panelCard(tip.macd());
+        if (panel === 'kdj') return panelCard(tip.kdj());
+        if (panel === 'rsi') return panelCard(tip.rsi());
+        if (panel === 'atr') return panelCard(tip.atr());
 
         const prevBar = intradayBarAtOrBefore(slot - 1);
-        let h = ihdr + tip.ohlc(prevBar ? prevBar.close : b.open);
-        const stats = [];
-        if (b.avg_price != null) stats.push(tip.field(avgLabel, tip.price(b.avg_price), C().avgPrice, ' '));
-        stats.push(tip.field('量', tip.volume(b.volume), null, ' '));
-        h += tip.line(...stats);
-        if (showMacd) h += tip.macd(true, false);
+        let h = '';
+        if (b.avg_price != null) h += tip.line(tip.field(avgLabel, tip.price(b.avg_price), C().avgPrice));
+        if (showMacd) h += tip.macd();
         if (document.getElementById('tip-kdj').checked) h += tip.kdj();
         if (document.getElementById('tip-rsi').checked) h += tip.rsi();
         if (document.getElementById('tip-atr').checked) h += tip.atr(true);
-        return h + tradeTipsHtml(tradeGroups, slot);
+        const prev = prevBar ? prevBar.close : STATE.intradayData?.prev_close;
+        return tip.card(b.time, 'intraday', haltLabel(b), h, prev ?? null, tradeTipsHtml(tradeGroups, slot));
       }
     },
     grid: grids, xAxis: xAxes, yAxis: yAxes,
@@ -6796,6 +6893,8 @@ function initPeriodScroller() {
 
 /** 复权切换: 重新拉取 (分钟周期固定前复权, 由后端钳制) */
 function onAdjustChange(v) {
+  globalThis.ChanDraw?.beforeAdjust();
+  globalThis.MacdDraw?.suspend();
   if (STATE.draw.draft?.drawingId) cancelDraft();
   if (STATE.draw.boxDrag || STATE.draw.boxSelected) selectDrawing(null);
   STATE._prevAdjust = STATE.adjust;  // 切换失败时回退用
@@ -7295,7 +7394,8 @@ function calcGridLayout(panels, chipOn, chipBand) {
   panels.forEach((p, i) => {
     grids.push({ left: gLeft, right: rightPct, top: `${cursor}%`, height: `${indEach}%` });
     xAxes.push({ gridIndex: nextGi + i, type: 'category', data: [], show: false });
-    yAxes.push({ gridIndex: nextGi + i, type: 'value', scale: true, position: 'left', splitLine: { lineStyle: { color: C().gridLine } }, axisLabel: { color: C().axisText, fontSize: 10 } });
+    // 全红或全绿时也保留柱子的零轴基线，与圈选和复盘的坐标一致。
+    yAxes.push({ gridIndex: nextGi + i, type: 'value', scale: p !== 'macd', position: 'left', splitLine: { lineStyle: { color: C().gridLine } }, axisLabel: { color: C().axisText, fontSize: 10 } });
     cursor += indEach + mGap;
   });
 
@@ -7451,7 +7551,6 @@ function updateChart(reTheme) {
 
   const chart = STATE.chart;
   const klines = data.klines;
-  const pf = fmtPrice3;
   const dates = klines.map(k => k.date);
   const panels = getIndicatorPanels();
   // 筹码带几何先算: 手机在窄屏+侧栏展开时给不出最小带宽 → 本次不画带 (否则 K 线会归零)
@@ -7461,6 +7560,21 @@ function updateChart(reTheme) {
     && !!STATE.chips && !!STATE.chips.buckets
     && !!chipBand;
   const { grids, xAxes, yAxes, hasVolume, indicatorStartGi } = calcGridLayout(panels, chipOn, chipBand);
+  STATE.draw._chanMacd = panels.includes('macd') ? indicatorStartGi + panels.indexOf('macd') : null;
+  if (STATE.draw.enabled && window.Drawings) {
+    // 给真实最高、最低价留出选中光圈的空间。用价格轴扩展，画线、筹码和十字线共用投影。
+    const height = parseFloat(grids[0].height) * chart.getHeight() / 100;
+    const pad = Math.min(Drawings.HANDLE_R + 6, height / 5);
+    const ratio = pad / Math.max(1, height - 2 * pad);
+    if (STATE.logScale) {
+      // 对数轴在对数空间留白，以免大跨度时把最小价格挤到零以下。
+      const factor = (min, max) => max > min && min > 0 ? (max / min) ** ratio : 1;
+      yAxes[0].min = ({ min, max }) => min / factor(min, max);
+      yAxes[0].max = ({ min, max }) => max * factor(min, max);
+    } else {
+      yAxes[0].boundaryGap = [ratio, ratio];
+    }
+  }
   const futureBars = !data.segment_more?.after && drawNeedsFuture() ? (window.Drawings ? Drawings.FUTURE_BARS : 0) : 0;
   const windowKey = chartWindowKey(data);
   const drawn = STATE._drawnKlineWindow;
@@ -7750,8 +7864,8 @@ function updateChart(reTheme) {
     trigger: 'axis',
     className: 'trade-axis-tooltip',
     enterable: true,
-    confine: phoneTip,
-    extraCssText: phoneTip ? 'max-width: calc(100vw - 22px); white-space: normal; word-break: break-word;' : '',
+    confine: true, position: placeBarTooltip, padding: 0, borderRadius: 8,
+    extraCssText: 'max-width: calc(100% - 12px); box-sizing: border-box;',
     axisPointer: { type: 'cross',
       crossStyle: { color: C().crossLine },
       label: { backgroundColor: C().bg, color: C().axisText, borderColor: C().border }
@@ -7764,40 +7878,31 @@ function updateChart(reTheme) {
       const idx = ps[0].dataIndex;
       const k = klines[idx];
       if (!k) return '';
-      const prev = idx > 0 ? klines[idx - 1] : null;
-      const chgPct = prev && prev.close ? ((k.close - prev.close) / prev.close * 100) : null;
-      const g = STATE.hoveredGrid; // grid index: 0=K线, (1=成交量), indicatorStartGi+=指标
+      const g = STATE.hoveredGrid;
       const panel = g >= indicatorStartGi ? panels[g - indicatorStartGi] : null;
+      // 普通提示读取正式图表的末柱状态，不将独立的分钟合成预判写回价格或指标。
+      const current = STATE.klineData;
+      const forming = idx === klines.length - 1 && current?.klines === klines && globalThis.ChanLive?.merge(current).forming;
+      const tip = barTooltip(k, forming);
+      const panelCard = rows => tip.card(k.date, STATE.period, haltLabel(k), rows);
 
-      // ── Helper ──
-      const pc = prev ? prev.close : k.close; // 前一根收盘价
-      const hdr = `<div style="font-weight:700;margin-bottom:4px">📅 ${escHtml(k.date)}${haltLabel(k)}</div>`;
-      const patternTip = (typeof PatternScanner !== 'undefined' && document.getElementById('chk-patterns').checked)
-        ? (cachedPatterns(klines).find(p => p.idx === idx) || null) : null;
-      const tip = barTooltip(k);
-
-      // Grid 0: K-line — full detail
       if (g === 0) {
-        const change = chgPct == null ? '' :
-          ` <b style="color:${chgPct >= 0 ? C().up : C().down}">${chgPct >= 0 ? '+' : ''}${tip.num(chgPct, 2, '%')}</b>`;
-        let html = hdr + tip.ohlc(pc, change);
+        const pc = idx > 0 ? klines[idx - 1].close : STATE.klineData?.warmup_closes?.at(-1);
+        const patternTip = (typeof PatternScanner !== 'undefined' && document.getElementById('chk-patterns').checked)
+          ? (cachedPatterns(klines).find(p => p.idx === idx) || null) : null;
         const effTip = effectiveMaBoll(klines);
         const maLabels = [];
         STATE.maPeriods.forEach((n, i) => {
-          if (!isRepeatedAnnualMa(i)) {
-            maLabels.push(tip.ma(n, effTip.ma[i][idx], maColors[i] || C().ma5));
-          }
+          if (!isRepeatedAnnualMa(i)) maLabels.push(tip.ma(n, effTip.ma[i][idx], maColors[i] || C().ma5));
         });
         if (effTip.annualMa) maLabels.push(tip.ma(ANNUAL_MA_PERIOD, effTip.annualMa[idx], C().annualMa));
-        for (let i = 0; i < maLabels.length; i += 2) {
-          html += tip.line(...maLabels.slice(i, i + 2));
-        }
-        html += tip.line(tip.field('量', tip.volume(k.volume), null, ' '), tip.field('额', tip.amount, null, ' '));
-        if (document.getElementById('chk-macd').checked) html += tip.macd(true);
-        if (document.getElementById('tip-rsi').checked) html += tip.rsi();
-        if (document.getElementById('tip-kdj').checked) html += tip.kdj();
-        if (document.getElementById('tip-atr').checked) html += tip.atr(true);
-        if (k.premium != null) html += tip.premium();
+        let rows = maLabels.length ? tip.line(...maLabels) : '';
+        if (document.getElementById('chk-macd').checked) rows += tip.macd();
+        if (document.getElementById('tip-rsi').checked) rows += tip.rsi();
+        if (document.getElementById('tip-kdj').checked) rows += tip.kdj();
+        if (document.getElementById('tip-atr').checked) rows += tip.atr(true);
+        if (k.premium != null) rows += tip.premium();
+        let html = '';
         // 十字线落在未回补缺口灰区内时追加缺口信息（markArea 与 axis tooltip 冲突，走此注入）
         if (typeof GapScanner !== 'undefined' && STATE._gaps && STATE._gaps.length) {
           const hit = GapScanner.findGapAt(STATE._gaps, idx, STATE._pointerPrice);
@@ -7814,37 +7919,28 @@ function updateChart(reTheme) {
         html += tradeTipsHtml(tradeGroups, idx);
         // 线型画线与该 bar 相交时: 相交价 + 相对 close 的偏离百分比 (正负着色)
         html += drawingCrossTooltipHtml(idx, k.close);
-        return `<div style="font:${tipFontSize}px/${tipFontSize + 6}px monospace">${html}</div>`;
+        html += globalThis.ChanDraw?.tip(idx) || '';
+        html += globalThis.MacdDraw?.tip(idx) || '';
+        return tip.card(k.date, STATE.period, haltLabel(k), rows, pc ?? null, html);
       }
 
       // Volume (only if enabled)
-      if (hasVolume && g === 1) return hdr + tip.volumePanel();
-
-      // Grid 2+: Indicator panels
-      if (panel === 'macd') return hdr + tip.macd();
-      if (panel === 'kdj') return hdr + tip.kdj();
-      if (panel === 'rsi') return hdr + tip.rsi();
-      if (panel === 'atr') return hdr + tip.atr();
-      if (panel === 'wr') {
-        return hdr + tip.line(tip.field('WR(14)', tip.num(k.wr14, 2)) + ' <span class="dim">(越小越强势)</span>');
-      }
-      if (panel === 'cci') return hdr + tip.line(tip.field('CCI(14)', tip.num(k.cci14, 1)));
-      if (panel === 'bias') {
-        return hdr + tip.line(...[6, 12, 24].map(n =>
-          tip.field(`BIAS(${n})`, tip.num(k['bias' + n], 2, '%'))));
-      }
-      if (panel === 'dmi') {
-        return hdr + tip.line(tip.field('+DI', tip.num(k.dmi_pdi, 1)),
-          tip.field('-DI', tip.num(k.dmi_mdi, 1)), tip.field('ADX', tip.num(k.dmi_adx, 1)));
-      }
-      if (panel === 'obv') {
-        return hdr + tip.line(tip.field('OBV', tip.volume(k.obv), C().obv),
-          tip.field('MAOBV', tip.volume(k.maobv), C().maobv));
-      }
-      if (panel === 'premium') return hdr + tip.premium();
-
-      // fallback
-      return hdr + `<div>收 <b>${pf(k.close)}</b></div>`;
+      if (hasVolume && g === 1) return panelCard(tip.volumePanel());
+      if (panel === 'macd') return panelCard(tip.macd() + (globalThis.MacdDraw?.tip(idx) || ''));
+      if (panel === 'kdj') return panelCard(tip.kdj());
+      if (panel === 'rsi') return panelCard(tip.rsi());
+      if (panel === 'atr') return panelCard(tip.atr());
+      const colors = C();
+      const line = (...fields) => panelCard(tip.line(...fields));
+      if (panel === 'wr') return panelCard(tip.line(tip.reading('wr14', colors.rsi6)) + '<small>越小越强势</small>');
+      if (panel === 'cci') return line(tip.reading('cci14', colors.macdDif));
+      if (panel === 'bias') return line(...[6, 12, 24].map((n, i) =>
+        tip.reading('bias' + n, [colors.ma5, colors.ma10, colors.ma20][i])));
+      if (panel === 'dmi') return line(tip.reading('dmi_pdi', colors.up),
+        tip.reading('dmi_mdi', colors.down), tip.reading('dmi_adx', colors.macdDea));
+      if (panel === 'obv') return line(tip.reading('obv', colors.obv), tip.reading('maobv', colors.maobv));
+      if (panel === 'premium') return panelCard(tip.premium());
+      return line(tip.field('收', tip.price(k.close)));
     }
   };
 
@@ -8343,6 +8439,8 @@ const DRAW_TOOLS = [
   { id: 'hline',      icon: '─', title: '水平线 (单击, 轴上带价格标签)' },
   { id: 'vline',      icon: '│', title: '垂直线 (单击)' },
   { id: 'poly',       icon: '⋯', title: '折线 (Enter/双击结束, Esc撤回上一点)' },
+  { id: 'chan',       icon: '缠', title: '缠论折线 · 点选分析起点' },
+  { id: 'macdEllipse',icon: '⬭', title: 'MACD 椭圆 · 在 MACD 副图拖选柱子' },
   { id: 'rect',       icon: '▭', title: '矩形' },
   { id: 'channel',    icon: '∥', title: '平行通道 (3 点)' },
   { id: 'fib',        icon: 'ƒ', title: '斐波那契回撤' },
@@ -8411,7 +8509,7 @@ function drawMapper() {
 
 function drawNeedsFuture() {
   const dr = STATE.draw;
-  if (dr.enabled || dr.autoLines) return true;
+  if (dr.enabled || dr.autoLines || dr.chanFuture) return true;
   return dr.drawings.some(d => d.extendRight || (d.points || []).some(p => p.off > 0));
 }
 
@@ -8599,10 +8697,15 @@ function refreshZhongshuTooltip() {
     const color = /^#[\da-f]{6}$/i.test(line.color) ? line.color : 'inherit';
     return `<div><span style="color:${color}">折线 ${line.number}</span> · 第 ${line.segments.join('、')} 段</div>`;
   });
+  const chan = globalThis.ChanDraw?.pivotMembers(region.id) || [];
+  for (const line of chan) {
+    const color = /^#[\da-f]{6}$/i.test(line.color) ? line.color : 'inherit';
+    rows.push(`<div><span style="color:${color}">缠论 #${line.number}</span> · 第 ${line.pens.join('、')} 笔</div>`);
+  }
   const prices = document.getElementById('draw-zhongshu-prices');
   const list = document.getElementById('draw-zhongshu-list');
   const hint = document.getElementById('draw-zhongshu-scroll-hint');
-  const content = rows.length ? `<div>包含线段</div>${rows.join('')}` : '<div>包含线段：无</div>';
+  const content = rows.length ? `<div>${chan.length?'中枢内的笔与线段':'包含线段'}</div>${rows.join('')}` : '<div>包含线段：无</div>';
   const range = `高点 ${fmtPrice3(region.high)}　低点 ${fmtPrice3(region.low)}`;
   if (prices.textContent !== range) prices.textContent = range;
   if (list.innerHTML !== content) list.innerHTML = content;
@@ -10250,17 +10353,22 @@ function _renderDrawingsNow() {
   syncVerticalLines(chart, P, dctx);
   // 无画线上下文 (分时, 或 K 线数据未就绪): 画不了画线, 但面板名标签仍要画 ——
   // 分时的 VOL/MACD 标签就靠这一支, 与 K 线周期共用同一份 _labels 与同一条绘制路径。
-  if (!dctx) { paintLabels(c2, STATE.draw._labels); positionDrawMenu(); return true; }
+  if (!dctx) { paintLabels(c2, STATE.draw._labels); globalThis.MacdDraw?.suspend(); positionDrawMenu(); return true; }
   // 面板名/图例是图表固有元素, 不随 👁 画线显隐开关消失
   const hoverBoxes = STATE.draw._hoverBoxes = [];
   paintLabels(c2, STATE.draw._labels, hoverBoxes);
   paintLegend(c2, dctx, hoverBoxes);
   if (!STATE.draw.visible) {
+    globalThis.ChanDraw?.suspend();
+    globalThis.MacdDraw?.suspend();
     if (STATE.draw._zhongshuPointer) clearZhongshuTooltip();
     positionDrawMenu();
     return true;
   }
   if (STATE.draw.autoLines) refreshAutoLines(dctx);
+  dctx.pivots = Drawings.zhongshuRegions(STATE.draw.drawings, dctx);
+  globalThis.ChanDraw?.paint(c2, P, dctx);
+  globalThis.MacdDraw?.paint(c2, P);
   positionDrawMenu();
   const extreme = STATE.draw.enabled && activePolyExtreme(STATE.draw, dctx);
   if (extreme) dctx.extremeBlockers = [];
@@ -10274,7 +10382,7 @@ function _renderDrawingsNow() {
     const tags = [];  // 贴线框签: 先收集, 全部图形画完再按列错开落笔
     const rectTitles = [];
     const polyLabels = [];
-    const regions = Drawings.zhongshuRegions(STATE.draw.drawings, dctx);
+    const regions = dctx.pivots;
     STATE.draw.drawings.forEach(d => paintDrawing(
       c2, d, P, dctx, STATE.draw.selectedId === d.id, tags, polyLabels, regions, rectTitles, STATE.draw.polyNumbers
     ));
@@ -10298,12 +10406,15 @@ function _renderDrawingsNow() {
 
 // ── 指针交互 ──
 function initDrawEvents() {
+  globalThis.ChanDraw?.init();
+  globalThis.MacdDraw?.init();
   const zr = STATE.chart.getZr();
   if (window.PointerEvent && window.DrawInput) {
     STATE.draw._input = window.DrawInput.bind(STATE.chart.getDom(), {
       enabled: () => STATE.draw.enabled && drawSupported(),
       key: () => [STATE.symbol, STATE.period, STATE.adjust, STATE.draw.tool, STATE.draw.draft?.drawingId].join(':'),
-      creating: () => !['select', 'box'].includes(STATE.draw.tool) || !!STATE.draw.draft?.drawingId,
+      // 圈选在按下时确定方向和起点，触屏也不能延迟到松手时才落点。
+      creating: () => !['select', 'box', 'macdEllipse'].includes(STATE.draw.tool) || !!STATE.draw.draft?.drawingId,
       owns: drawOwnsPointer,
       down: onDrawMouseDown,
       move: onDrawMouseMove,
@@ -10340,17 +10451,22 @@ function drawHitRadius(e) {
 }
 
 function drawOwnsPointer(e) {
+  if (globalThis.MacdDraw?.owns(e)) return true;
+  if (STATE.draw.tool === 'macdEllipse') return false;
   const info = drawPointer(e);
   // 主图以外（成交量、副图、坐标轴）交给图表，平板才能捏合缩放和平移。
   if (!info) return false;
   if (STATE.draw.tool === 'box') return STATE.draw.visible;
   if (drawPanLocked()) return true;
   if (!STATE.draw.visible) return false;
+  if (globalThis.ChanDraw?.pick(info, drawHitRadius(e))) return true;
   return STATE.draw.drawings.some(d =>
     Drawings.hitTest(d, info.P, info.ctx, info.px, info.py, drawHitRadius(e)));
 }
 
 function cancelDrawGesture() {
+  globalThis.ChanDraw?.cancel();
+  globalThis.MacdDraw?.cancel();
   const dr = STATE.draw;
   if (dr.drag) {
     const d = dr.drawings.find(x => x.id === dr.drag.id);
@@ -10433,9 +10549,16 @@ function onDrawMouseDown(e) {
   if (!STATE.draw.enabled || !drawSupported()) return;
   if (e.event && (e.event.button === 2)) return; // 右键: cancelDraft 在 contextmenu 处理
   if (e.event && e.event.button != null && e.event.button !== 0) return;
+  if (globalThis.MacdDraw?.down(e) || STATE.draw.tool === 'macdEllipse') return;
+  if (globalThis.MacdDraw?.selected()) { globalThis.MacdDraw.clear(); redrawDrawings(); }
   const info = drawPointer(e);
   if (!info) return;
   const dr = STATE.draw;
+  if (dr.tool === 'chan') {
+    if (!dr.visible) { showToast('请先显示画线'); return; }
+    globalThis.ChanDraw?.place(Math.round(info.idxF));
+    return;
+  }
   if (dr.tool === 'box') {
     if (!dr.visible) return;
     if (dr.boxSelected) setDrawBoxSelection([]);
@@ -10480,9 +10603,11 @@ function onDrawMouseDown(e) {
           dr.selectedPoint = ptIdx;
           redrawDrawings();
         }
-        if (e.event && e.event.pointerType === 'touch') {
+        if (e.event?.pointerType === 'touch' || d.type === 'poly') {
           const h = Drawings.handlesOf(d, info.P, info.ctx)[ptIdx];
-          dr.drag.offset = {x: h.x - info.px, y: h.y - info.py};
+          if (e.event?.pointerType === 'touch' || h.y < info.P.grid.top || h.y > info.P.grid.bottom) {
+            dr.drag.offset = {x: h.x - info.px, y: h.y - info.py};
+          }
         }
         // 平移已在「选中画线」时就锁住了 (selectDrawing → applyDrawPanLock), 这里不必再关一次
         return;
@@ -10503,9 +10628,12 @@ function onDrawMouseDown(e) {
       const polyOverRect = pickedRect && drawing.type === 'poly'
         && (selected.hit.part === 'body' || hit.dist < selected.hit.dist);
       const closerSegment = hit.segmentIndex != null && hit.dist < selected?.hit.dist;
-      if (!selected || innerRect || polyOverRect || closerSegment) selected = { drawing, hit };
+      const polyHandle = selected?.hit.segmentIndex != null && drawing.type === 'poly'
+        && hit.part.startsWith('h') && hit.dist <= Drawings.HANDLE_R;
+      if (!selected || innerRect || polyOverRect || closerSegment || polyHandle) selected = { drawing, hit };
       if (selected.hit.segmentIndex == null && !selected.hit.rect) break;
     }
+    if (globalThis.ChanDraw?.down(info, selected, radius)) return;
     selectDrawing(selected?.drawing.id ?? null, selected?.hit);
     // Touching an endpoint can select and drag it in the same gesture.
     if (selected?.hit.part.startsWith('h')) onDrawMouseDown(e);
@@ -10568,6 +10696,7 @@ function cancelHiddenPolyDrag(d, info) {
 
 function onDrawMouseMove(e) {
   if (!STATE.draw.enabled) return;
+  if (globalThis.MacdDraw?.move(e) || STATE.draw.tool === 'macdEllipse') return;
   if (STATE.draw.tool === 'box') {
     if (!STATE.draw.boxDrag) return;
     const P = drawMapper();
@@ -10588,6 +10717,7 @@ function onDrawMouseMove(e) {
     }
     return;
   }
+  if (globalThis.ChanDraw?.move(info)) return;
   const drag = STATE.draw.drag;
   const offset = drag?.offset;
   if (offset) {
@@ -10632,6 +10762,8 @@ function onDrawMouseMove(e) {
 }
 
 function onDrawMouseUp(e) {
+  if (globalThis.MacdDraw?.up(e)) return;
+  if (globalThis.ChanDraw?.up(e)) return;
   const dr = STATE.draw;
   if (dr.draft?.tool === 'poly' && dr._hover) {
     dr._hover = null;
@@ -10822,8 +10954,9 @@ function runSuggest(d) {
 function drawPanLocked() {
   const dr = STATE.draw;
   if (!dr.enabled) return false;                     // 非画线模式一律放开
-  if (dr.tool === 'box') return false;               // 由 DrawInput 只接管从主图开始的拖拽
-  return !(dr.tool === 'select' && !dr.selectedId);   // 仅「选择工具 + 未选中」可拖拽平移
+  if (dr.tool === 'box' || dr.tool === 'macdEllipse') return false; // DrawInput 仅接管目标网格
+  if (dr.chanSelected) return true;
+  return !(dr.tool === 'select' && !dr.selectedId);
 }
 
 /** 运行时切换拖拽平移开关 (选区/工具/模式变化时调用; 重绘时由 option 里的 dzLocked 带上同一规则) */
@@ -10843,6 +10976,8 @@ function clearSelectedSegment() {
 }
 
 function selectDrawing(id, hit) {
+  globalThis.ChanDraw?.deselect();
+  globalThis.MacdDraw?.clear();
   const dr = STATE.draw;
   if (dr.boxDrag) {
     dr._input?.cancel();
@@ -10903,6 +11038,8 @@ function rememberDrawPoints(d) {
 function onDrawDelete(e) {
   const dr = STATE.draw;
   if (!dr.enabled) return false;
+  if (globalThis.MacdDraw?.selected()) return e.repeat || globalThis.MacdDraw.remove();
+  if (!e.repeat && dr.chanSelected) return globalThis.ChanDraw?.remove();
   if (dr.tool === 'box') {
     if (!dr.visible) return false;
     if (!e.repeat && !dr.boxDrag) deleteBoxSelection();
@@ -10932,14 +11069,26 @@ function onDrawDelete(e) {
 
 function drawUndo() {
   const dr = STATE.draw;
+  // 复权下拉框已切换、旧行情尚未替换时，两边的记录都不能被误撤销。
+  if (STATE._foregroundLoading && STATE.klineData?.meta?.adjust &&
+      STATE.klineData.meta.adjust !== STATE.adjust) return;
+  if (globalThis.MacdDraw?.dragging()) { dr._input?.cancel(); globalThis.MacdDraw.cancel(); return; }
   if (dr.draft?.drawingId) { onDrawEscape(); return; }
   if (dr.boxDrag) { selectDrawing(null); return; }
   if (dr.drag) {
     dr._input?.cancel();
     if (dr.drag) cancelDrawGesture(); // 无原生指针接管时，回退到 zrender 的拖动快照。
   }
-  const op = dr.undo.pop();
-  if (!op) return;
+  // 切换复权时保留其他口径的线和圈的撤销记录，切回后仍可使用。
+  const at = dr.undo.findLastIndex(item => {
+    if (item.op === 'macd') return globalThis.MacdDraw?.canUndo(item);
+    if (item.op === 'chan') return globalThis.ChanDraw?.canUndo(item);
+    return true;
+  });
+  if (at < 0) return;
+  const [op] = dr.undo.splice(at, 1);
+  if (op.op === 'chan') { globalThis.ChanDraw?.undo(op); return; }
+  if (op.op === 'macd') { globalThis.MacdDraw?.undo(op); return; }
   if (op.op === 'add') {
     const i = dr.drawings.findIndex(d => d.id === op.id);
     if (i >= 0) dr.drawings.splice(i, 1);
@@ -11023,6 +11172,14 @@ function buildPalette() {
     b.textContent = t.icon;
     b.title = t.title;
     if (t.id === 'box') b.setAttribute('aria-label', '框选');
+    if (t.id === 'chan') b.setAttribute('aria-label', '缠论折线');
+    if (t.id === 'macdEllipse') {
+      b.setAttribute('aria-label', 'MACD 椭圆');
+      b.innerHTML = '<svg width="23" height="20" viewBox="0 0 24 20" fill="none" aria-hidden="true">' +
+        '<ellipse cx="12" cy="10" rx="11" ry="8" stroke="currentColor" stroke-width="1.5"/>' +
+        '<path d="M6 10V7m4 3V5" stroke="#ee5656" stroke-width="2.5"/>' +
+        '<path d="M14 10v5m4-5v3" stroke="#14b37a" stroke-width="2.5"/></svg>';
+    }
     b.dataset.tool = t.id;
     b.addEventListener('click', () => setDrawTool(t.id));
     pal.appendChild(b);
@@ -11030,7 +11187,7 @@ function buildPalette() {
   const sep = document.createElement('div');
   sep.className = 'dp-sep';
   pal.appendChild(sep);
-  [['magnet', '🧲', '磁吸吸附 K 线开高低收'], ['auto', '⚡', '自动建议支撑/压力趋势线'], ['polyNumbers', '1·2', '显示折线段号'], ['hide', '👁', '显示/隐藏画线'], ['undo', '↩', '撤销 (Ctrl+Z)'], ['clear', '🗑', '清空全部画线']].forEach(([id, icon, tip]) => {
+  [['magnet', '🧲', '磁吸吸附 K 线开高低收'], ['auto', '⚡', '自动建议支撑/压力趋势线'], ['polyNumbers', '1·2', '显示折线段号'], ['hide', '👁', '显示/隐藏画线'], ['undo', '↩', '撤销 (Ctrl+Z)'], ['clear', '🗑', '清空普通画线（保留缠论折线和 MACD 椭圆）']].forEach(([id, icon, tip]) => {
     const b = document.createElement('button');
     const dr = STATE.draw;
     const active = (id === 'magnet' && dr.magnet) || (id === 'auto' && dr.autoLines)
@@ -11049,6 +11206,8 @@ function buildPalette() {
 }
 
 function setDrawTool(tool) {
+  if (tool === 'macdEllipse' && !globalThis.MacdDraw?.prepare()) return;
+  globalThis.ChanDraw?.cancel();
   if (STATE.draw._input) STATE.draw._input.cancel();
   STATE.draw.tool = tool;
   STATE.draw.draft = null;
@@ -11096,7 +11255,7 @@ async function onPaletteAction(id, btn) {
     const drawings = dr.drawings;
     const snapshot = drawings.slice();
     if (!await VisualDialog.ask({
-      title: '清空画线', message: `确定清空 ${symbol} 当前周期下的全部 ${snapshot.length} 条画线吗？`,
+      title: '清空画线', message: `确定清空 ${symbol} 当前周期下的全部 ${snapshot.length} 条普通画线吗？缠论折线和 MACD 椭圆将保留。`,
       action: '确认清空', tone: 'danger',
     })) return;
     if (STATE.symbol !== symbol || STATE.period !== period || STATE.adjust !== adjust
@@ -11151,11 +11310,23 @@ function drillRectangleDates(rectangle) {
   return [a.t, b.t].sort();
 }
 
-async function fetchSegmentKlines(symbol, period, adjust, source, dates, exact, signal, includeNext = false) {
+async function fetchSegmentKlines(symbol, period, adjust, source, dates, exact, signal, includeNext = false, chan = false) {
   const [start, end] = dates;
   const query = new URLSearchParams({ symbol, period, adjust, format: 'rows',
     source_period: source, segment_start: start, segment_end: end });
   if (exact) query.set('segment_exact', '1');
+  if (chan) {
+    query.set('chan', '1');
+    if (source.endsWith('m')) {
+      const data = STATE.klineData;
+      for (const [name, date] of [['first', start], ['last', end]]) {
+        const bar = data.klines.find(b => b.date === date);
+        const phase = bar?.observed_phase || data.timestamp_phases?.[date.slice(0,10)] ||
+          bar?.timestamp_phase || data.timestamp_phase;
+        if (phase === 'start') query.set('chan_' + name + '_phase', 'start');
+      }
+    }
+  }
   if (includeNext) query.set('segment_next', '1');
   const response = await fetch('/api/kline?' + query, { signal });
   const data = await response.json().catch(() => null);
@@ -11223,14 +11394,7 @@ async function drillIntoPolySegment() {
 
     let data = await fetchSegmentKlines(symbol, target.period, adjust, source, dates, !!rectangle, request.signal);
     if (!current()) return;
-    const { first, last } = data.segment_window;
-    const bars = data.klines;
-    const left = bars.findIndex(bar => bar.date === first), right = bars.findIndex(bar => bar.date === last);
-    let high = -Infinity, low = Infinity;
-    for (let i = left; i <= right; i++) {
-      high = Math.max(high, bars[i].high);
-      low = Math.min(low, bars[i].low);
-    }
+    const { first, last, high, low } = Drawings.drillBounds(data);
     const saved = await drawingDrillRequest(params, request.signal,
       { first, last, high, low, direction, segment_number: hit.segmentNumber, existing_id: rectangle?.id });
     if (!current()) return;
@@ -11384,19 +11548,21 @@ function buildDrawMenu() {
   document.getElementById('dm-poly-insert').addEventListener('click', insertPolyPoint);
   document.getElementById('dm-poly-drill').addEventListener('click', drillIntoPolySegment);
   document.getElementById('dm-rect-source').addEventListener('click', jumpToRectangleSource);
-  document.getElementById('dm-poly-continue').addEventListener('click', () => {
+  function continuePolyline(fromStart) {
     const d = getSelected();
     const dr = STATE.draw;
     if (!dr.enabled || d?.type !== 'poly') return;
     if (dr.draft?.drawingId === d.id) { finishPolyDraft(); return; }
-    const fromStart = dr.selectedPoint === 0;
     const ctx = drawCtx();
     if (!ctx || Drawings.polyAnchorIdx(polyContinuationEndpoint(d, fromStart), ctx) === undefined) return;
     setDrawTool('select');
     dr.draft = { tool: 'poly', drawingId: d.id, fromStart, pts: [] };
     positionDrawMenu();
     redrawDrawings();
-  });
+  }
+  document.getElementById('dm-poly-head').addEventListener('click', () => continuePolyline(true));
+  document.getElementById('dm-poly-continue').addEventListener('click', () =>
+    continuePolyline(STATE.draw.selectedPoint === 0));
 }
 
 function getSelected() {
@@ -11607,6 +11773,12 @@ function positionDrawMenu() {
   const draft = STATE.draw.draft;
   const continuing = d.type === 'poly' && draft?.drawingId === d.id;
   const segment = STATE.draw.selectedSegment;
+  const headButton = document.getElementById('dm-poly-head');
+  headButton.hidden = d.type !== 'poly' || !segment || !!draft;
+  if (!headButton.hidden) {
+    headButton.disabled = Drawings.polyAnchorIdx(polyContinuationEndpoint(d, true), ctx) === undefined;
+    headButton.title = headButton.disabled ? '请先加载首点对应的行情' : '从折线首点续画，Enter 或双击完成';
+  }
   const insertButton = document.getElementById('dm-poly-insert');
   const canInsert = d.type === 'poly' && segment && !draft && STATE.draw.tool === 'select';
   insertButton.hidden = !canInsert;
@@ -11631,10 +11803,11 @@ function positionDrawMenu() {
   if (d.type === 'poly') {
     const btn = document.getElementById('dm-poly-continue');
     const fromStart = STATE.draw.selectedPoint === 0;
-    btn.textContent = continuing ? '完成' : '继续画';
+    btn.textContent = continuing ? '完成' : fromStart ? '首点续画' : '尾点续画';
     btn.title = continuing ? '保存这次续画，Enter 或双击也可完成'
       : `从折线${fromStart ? '首点' : '尾点'}续画，Enter 或双击完成`;
     btn.disabled = !continuing && Drawings.polyAnchorIdx(polyContinuationEndpoint(d, fromStart), ctx) === undefined;
+    if (btn.disabled) btn.title = `请先加载${fromStart ? '首点' : '尾点'}对应的行情`;
   }
   const outline = continuing ? { ...d, points: polyContinuationPoints(d, draft) } : d;
   const avoid = drawAvoidRect(outline, P, ctx);
@@ -11964,6 +12137,13 @@ function openTextInput(info, pt) {
 }
 
 function onDrawEscape() {
+  if (globalThis.MacdDraw?.dragging()) {
+    STATE.draw._input?.cancel();
+    globalThis.MacdDraw.cancel();
+    return true;
+  }
+  if (globalThis.MacdDraw?.selected()) { selectDrawing(null); return true; }
+  if (STATE.draw.chanSelected) { selectDrawing(null); return true; }
   if (STATE.draw.boxDrag || STATE.draw.boxSelected) { selectDrawing(null); return true; }
   if (STATE.draw.drag) {
     cancelDrawGesture();
@@ -11997,6 +12177,8 @@ function pendingDrawingWrites(symbol) {
 }
 
 function leaveDrawingView() {
+  globalThis.ChanDraw?.leave();
+  globalThis.MacdDraw?.leave();
   const dr = STATE.draw;
   if (chartModel()) resetChartHover();
   dr._closeTextInput?.();
@@ -12058,6 +12240,8 @@ async function loadDrawings(retry = false) {
     STATE.draw._sourceRectangles = new Set(data.source_rectangles || []);
     STATE.draw._loadedUserId = data.user_id;
     STATE.draw._loadedKey = key;
+    globalThis.ChanDraw?.load();
+    globalThis.MacdDraw?.load();
     STATE.draw._drawingVersion = draft?.version ?? { revision: data.revision };
     document.getElementById('btn-draw-reload').hidden = true;
     STATE.draw.undo = [];

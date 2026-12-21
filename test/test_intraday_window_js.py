@@ -455,7 +455,7 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(intra.count("interval: 29"), 2)
 
     def test_switch_period_renders_cached_intraday_while_update_is_pending(self):
-        functions = ("switchPeriod", "cancelHistoryLoading", "klineRenderKey", "sameKlineBars", "renderFetchedKline", "renderIntraday",
+        functions = ("switchPeriod", "cancelHistoryLoading", "klineRenderKey", "sameKlineBars", "renderFetchedKline", "renderIntraday", "placeBarTooltip",
                      "finishKlineUpdateAnimations", "intradaySessionSlots", "intradayPad", "intradayAvgLabel",
                      "syncIntradayPrevClose", "chartQuoteDay",
                      "fetchIntraday", "unpackChartRows", "minuteViewSessionKey",
@@ -625,7 +625,7 @@ process.stdout.write(JSON.stringify(out));
 
     def test_intraday_dif_ignores_unfinished_kline_zoom(self):
         """切分时后，同名 DIF 曲线不能再被上一张图的缩放动画改写。"""
-        functions = ("finishKlineUpdateAnimations", "renderIntraday", "intradayAvgLabel", "syncIntradayPrevClose")
+        functions = ("finishKlineUpdateAnimations", "renderIntraday", "placeBarTooltip", "intradayAvgLabel", "syncIntradayPrevClose")
         script = self.fns + "\n" + "\n".join(_extract_fn(self.src, n) for n in functions) + """
 const assert = require('node:assert/strict');
 const echarts = require(process.argv[2]);

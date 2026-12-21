@@ -30,6 +30,7 @@
     await wait('图表加载失败', () => w.drawCtx?.()?.n === 15 && w.drawMapper()?.W > 50
       && w.getSelected && w.document.readyState === 'complete');
     await wait('等待原图画线', () => { w.selectDrawing('existing'); return w.getSelected(); });
+    await wait('等待原图统计圈', () => w.MacdDraw?.snapshot()?.length===4);
     w.selectDrawing(null);
     const {user_id} = await w.ReviewIO.request('reviews/preferences');
     for (const k of ['impulse','channel','cross','volume','macd']) el('chk-'+k).checked = true;
@@ -90,6 +91,8 @@
     assert(line('VOL_MA5').data[0]===1000,'未带入成交量均线');
     assert(line('K').markPoint.data.some(p=>p.name==='金叉'),'缺少 MA 金叉');
     assert(line('MACD_DIF').markPoint.data.some(p=>p.name==='金叉'),'缺少 MACD 金叉');
+    const tooltip=child.echarts.getInstanceByDom(page('chart')).getOption().tooltip[0].formatter;
+    assert(tooltip([{axisIndex:line('MACD').yAxisIndex,dataIndex:4}]).includes('● 背驰'),'复盘未带入统计圈背驰');
     const data = await saveAndRead();
     assert(data.bars.length === 7 && data.warmup.length === 4 && data.future.length === 4, '区间划分');
     assert(data.bars[6].close === oldClose, '报价改变了冻结行情');
@@ -97,6 +100,9 @@
     assert(data.objects[0]?.reference && data.objects[0].points[0].time === '2026-10-05',
       '跨边界画线未裁剪 ' + JSON.stringify(data.objects));
     assert(data.objects[0].id !== 'existing', '复用原画线 ID');
+    const complete=data.objects.filter(o=>o.type==='macdEllipse');
+    assert(complete.length===2 && complete[1].refs.red===complete[0].id &&
+      !JSON.stringify(complete).includes('live-'),'统计圈需排除跨界部分并重建引用');
     el('btn-review-capture').click();
     await wait('次周期截取失败', () => !el('rc-open').disabled);
     drag(mapper.x(10), mapper.grid.bottom, mapper.x(4), mapper.grid.top + 5);

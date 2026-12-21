@@ -16,9 +16,10 @@
     if (/^[A-Z]{1,6}$/.test(code)) return 'us';
     return /^\d{5}$/.test(code) ? 'hk' : 'cn';
   }
-  function tradingDay(doc, date, market, step) {
-    const spans = doc.trading_sessions?.[date] || sessions[market];
-    const start = (doc.timestamp_phases?.[date] || doc.timestamp_phase) === 'start';
+  function tradingDay(doc, date, market, step, bar) {
+    const spans = bar?.trading_sessions || doc.trading_sessions?.[date] || sessions[market];
+    const start = (bar?.observed_phase || doc.timestamp_phases?.[date] ||
+      bar?.timestamp_phase || doc.timestamp_phase) === 'start';
     const count = spans.reduce((n,[open,close])=>n+Math.ceil((close-open)/step),0);
     return {date, spans, start, count, auction:market==='cn' && !start};
   }
@@ -42,13 +43,48 @@
     }
     return null; // Exclude premarket, breaks and postmarket trades.
   }
+  // 相邻的实际行未必是相邻的交易槽。和合成 K 线共用交易时段及开收盘标签，
+  // 只检查圈内的边，不把缺口之后独立圈选的第一根也标为缺数。
+  function minuteGap(period, doc={}) {
+    const step = minutes(period);
+    if (!step) return null;
+    const market = marketOf(doc.symbol);
+    // 合成柱一律使用结束标签，原生柱则以行情页记录的标签为准。
+    const calendar = doc.period && period!==doc.period ? {trading_sessions:doc.trading_sessions} : doc;
+    function position(bar) {
+      const t = bar.date || bar.time, date = t.slice(0,10);
+      const day = tradingDay(calendar,date,market,step,bar);
+      const minute = Number(t.slice(11,13))*60 + Number(t.slice(14,16));
+      const bucket = group(minute,day,step,0);
+      // 独立竞价柱位于连续交易的第 0 槽前，不占用常规分钟。
+      return bucket && bucket.slot!==-1 ? {date,index:bucket.slot ?? -1,count:day.count} : null;
+    }
+    // 每个圈按日期顺序扫描。只缓存上根柱的位置，不额外保留整段分钟数据。
+    let previous, slot;
+    return (a,b) => {
+      const left = a===previous ? slot : position(a), right = position(b);
+      previous=b;
+      slot=right;
+      if (!left || !right) return true;
+      if (left.date===right.date) return right.index!==left.index+1;
+      // 周末、节假日不补空槽，只校验两个已出现的交易日的收尾和开头。
+      return left.index!==left.count-1 || right.index>0;
+    };
+  }
+  // 只在本帧保存每步原始进度对应的可见柱数。正式柱替换截取末柱后，
+  // through 可能回到开盘标签，不能再据此推算该步属于哪根合成柱。
+  const sourceProgress = new WeakMap();
+  function bucketIndex(bars, sourceIndex) {
+    return (sourceProgress.get(bars)?.[sourceIndex] || 0) - 1;
+  }
   function resample(rows, doc, target) {
     if (target === doc.period) return rows.slice();
     if (!periods(doc.period).includes(target)) throw Error('无法拆分到更小周期');
     const step = minutes(doc.period), size = minutes(target), market = marketOf(doc.symbol);
     let day, lastEnd, current, regular, incomplete;
-    const out = [];
-    for (const b of rows) {
+    const out = [], positions = new Uint32Array(rows.length);
+    for (let i=0; i<rows.length; i++) {
+      const b = rows[i];
       const date = b.time.slice(0,10);
       if (day?.date!==date) {
         day = tradingDay(doc,date,market,step);
@@ -56,7 +92,10 @@
       }
       const m = Number(b.time.slice(11,13))*60 + Number(b.time.slice(14,16));
       const bucket = group(m,day,step,size);
-      if (!bucket) continue;
+      if (!bucket) {
+        positions[i] = out.length;
+        continue;
+      }
       const {end,slot,required} = bucket;
       if (lastEnd!==end) {
         const time = size ? date + ' ' + String(Math.floor(end/60)).padStart(2,'0') +
@@ -67,22 +106,27 @@
         regular = 0;
         incomplete = false;
       }
+      positions[i] = out.length;
       current.high = Math.max(b.high,current.high);
       current.low = Math.min(b.low,current.low);
       current.close = b.close;
-      current.through = b.time;
+      current.through = b.through || b.time;
       current.count++;
       // Checking order as well as count prevents a duplicate masking a gap.
       if (slot!==null) {
+        // 区分缺失分钟和正常生成中的末柱，后者仍可预判 MACD 面积。
+        if (slot!==regular) current.incomplete=true;
         incomplete ||= slot!==regular;
         regular++;
       }
+      if (b.macd_pending) current.macd_pending=true;
       incomplete ||= !!b.partial;
       current.partial = incomplete || regular!==required;
       for (const k of ['volume','amount']) {
         current[k] = current[k] == null || b[k] == null ? null : current[k] + b[k];
       }
     }
+    sourceProgress.set(out,positions);
     return out;
   }
   const chart = typeof module !== 'undefined' ? require('./chart-indicators.js') : root.ChartIndicators;
@@ -241,7 +285,7 @@
     future.push(...bars);
     return true;
   }
-  const api = {periods,resample,visible,unpack,more,applyPage,studies,prepare,rawBar};
+  const api = {periods,resample,bucketIndex,visible,unpack,more,applyPage,studies,prepare,rawBar,marketOf,sessions,minuteGap};
   if (typeof module !== 'undefined') module.exports = api;
   else root.ReviewReplay = api;
 })(globalThis);

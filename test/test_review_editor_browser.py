@@ -28,11 +28,15 @@ class ReviewEditorBrowserTest(unittest.TestCase):
             page = folder / 'toolbox.html'
             static = ROOT / 'static'
             resources = ['vendor/echarts-5.5.0.min.js', 'js/draw-input.js',
-                         'js/drawings.js', 'js/review-chart.js', 'js/review-editor.js']
+                         'js/drawings.js', 'js/chart-indicators.js', 'js/review-replay.js',
+                         'js/drawing-store.js', 'js/macd-ellipses.js',
+                         'js/macd-ellipse-ui.js', 'js/bar-readouts.js', 'js/review-chart.js', 'js/review-editor.js',
+                         'js/review-pack.js']
             page.write_text(
                 '<!doctype html><meta charset="utf-8">'
                 f'<link rel="stylesheet" href="{(static / "css/review.css").as_uri()}">'
                 f'<link rel="stylesheet" href="{(static / "css/review-editor.css").as_uri()}">'
+                f'<link rel="stylesheet" href="{(static / "css/macd-ellipse.css").as_uri()}">'
                 '<div id="stage" style="width:600px;height:400px">'
                 '<div id="chart"></div><canvas id="ink"></canvas></div>'
                 '<div id="toolbar"></div><div id="properties"></div><div id="layers"></div>'

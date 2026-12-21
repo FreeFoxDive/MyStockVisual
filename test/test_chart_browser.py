@@ -139,6 +139,7 @@ class ChartBrowserTest(unittest.TestCase):
                                for day, price in [(3, 9.4), (6, 10.6), (9, 9.5)]]}
         trades.save_chart_drawings(first, "600002.SH", "1d", [polyline])
         drill_symbol = "510300.SH"
+        chan_symbol = "600004.SH"
         drill_ranges = {
             "1w": ("2026-10-02", "2026-10-22"),
             "1d": ("2026-09-28", "2026-10-16"),
@@ -224,7 +225,7 @@ class ChartBrowserTest(unittest.TestCase):
             responses.append((request.method, request.path, response.status_code))
             if request.path == "/api/drawings" and request.method == "PUT":
                 body = request.get_json()
-                if body["symbol"] not in ("600002.SH", drill_symbol):
+                if body["symbol"] not in ("600002.SH", drill_symbol, chan_symbol):
                     writes.append((body["symbol"], body.get("user_id"), g.user["id"], response.status_code))
             if response.mimetype == "text/html" and response.status_code == 200:
                 pages.append(request.path)
@@ -247,7 +248,10 @@ class ChartBrowserTest(unittest.TestCase):
             if not path.startswith("/api/") or path.startswith("/api/auth/"):
                 return None
             symbol = request.args.get("symbol", "")
-            if path in ("/api/drawings/drill", "/api/drawings/source"):
+            if path in ("/api/drawings/drill", "/api/drawings/source", "/api/chan-lines", "/api/chan-lines/drill",
+                        "/api/chan-lines/preferences"):
+                return None
+            if path == "/api/macd-ellipses":
                 return None
             if path == "/api/drawings":
                 if request.method == "GET" and symbol in fail_once:
@@ -259,6 +263,39 @@ class ChartBrowserTest(unittest.TestCase):
                 return None
             if path == "/api/kline":
                 period = request.args.get("period", "1d")
+                if symbol == chan_symbol and period == "1d":
+                    # 锯齿行情，转折相隔六根，足够在两种笔规则下生成已确认端点。
+                    rows = []
+                    day = datetime(2026, 5, 11)
+                    while len(rows) < 60:
+                        if day.weekday() < 5:
+                            p = 10 + abs(len(rows) % 12 - 6)
+                            rows.append([day.date().isoformat(), p, p + .1, p + .25, p - .25,
+                                         100, 100 * p, p / 10 - 1.3, p / 10 - 1.2])
+                        day += timedelta(days=1)
+                    return jsonify(symbol=symbol, period=period, name="缠论交互样本", has_more=False,
+                                   fields=["date", "open", "close", "high", "low", "volume",
+                                           "amount", "macd_hist", "macd_dif"], rows=rows, count=len(rows),
+                                   meta={"adjust": request.args.get("adjust", "forward"), "last_trade_date": rows[-1][0],
+                                         "session_phase": "closed"})
+                if symbol == chan_symbol and period == "30m":
+                    assert request.args["chan"] == "1" and request.args["source_period"] == "1d"
+                    start, end = request.args["segment_start"], request.args["segment_end"]
+                    if request.args.get("segment_exact") != "1":
+                        assert (start, end) == ("2026-05-19", "2026-05-27")
+                        start, end = start + " 10:00", end + " 15:00"
+                    # 区间两侧的预热柱振幅更大，区间内的最低、最高价恰好在首、末两根。
+                    stamps = [f"2026-05-{day} {t}" for day in (19, 20, 21, 22, 25, 26, 27)
+                              for t in ("10:00", "10:30", "11:00", "11:30", "13:30", "14:00", "14:30", "15:00")]
+                    rows = [[t, 12, 12.1, 14, 10, 100, 1200] for t in stamps]
+                    rows[0][4], rows[-1][3] = 8.5, 17.5
+                    rows.insert(0, ["2026-05-18 15:00", 12, 12.1, 18, 6, 100, 1200])
+                    rows.append(["2026-05-28 10:00", 12, 12.1, 20, 7, 100, 1200])
+                    return jsonify(symbol=symbol, period=period, name="缠论下钻样本", has_more=False,
+                                   fields=["date", "open", "close", "high", "low", "volume", "amount"],
+                                   rows=rows, count=len(rows), segment_window={"first": start, "last": end},
+                                   segment_more={"before": False, "after": False},
+                                   meta={"adjust": "forward", "session_phase": "closed"})
                 if symbol == drill_symbol and period in drill_dates:
                     payload = {
                         "symbol": symbol, "period": period, "name": symbol, "has_more": False, "is_etf": True,
@@ -410,6 +447,20 @@ class ChartBrowserTest(unittest.TestCase):
         self.assertEqual(trades.get_chart_drawings(first, "600000.SH", "1d")[0]["points"][0]["p"], 10)
         self.assertEqual(trades.get_chart_drawings(first, "600001.SH", "1d")[0]["points"][0]["p"], 12)
         self.assertEqual(trades.get_chart_drawings(second, "600000.SH", "1d"), second_drawings)
+        [chan], revision = trades.chan_line_snapshot(first, chan_symbol, "1d")
+        self.assertGreaterEqual(revision, 4)
+        self.assertEqual((chan["rule"], chan["start"]), ("old", "2026-05-13"))
+        self.assertEqual(trades.chan_line_snapshot(first, chan_symbol, "1w")[0], [])
+        [copied] = trades.get_chart_drawings(first, chan_symbol, "1d")
+        self.assertEqual(copied["type"], "poly")
+        self.assertNotEqual(copied["id"], chan["id"])
+        self.assertGreaterEqual(len(copied["points"]), 3)
+        [chan_rect] = trades.get_chart_drawings(first, chan_symbol, "30m")
+        self.assertTrue(chan_rect["coverBars"])
+        self.assertEqual(chan_rect["rectKind"], "normal")
+        self.assertEqual(chan_rect["style"]["color"], "#f56c6c")
+        self.assertEqual([pt["p"] for pt in chan_rect["points"]], [17.5, 8.5])
+        self.assertEqual(trades.get_chart_drawings(second, chan_symbol, "30m"), [])
         [edited_polyline] = trades.get_chart_drawings(first, "600002.SH", "1d")
         self.assertEqual(edited_polyline["id"], polyline["id"])
         self.assertEqual(edited_polyline["style"]["color"], polyline["style"]["color"])

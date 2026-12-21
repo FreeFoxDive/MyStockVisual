@@ -123,6 +123,10 @@
   }
   function render(reset=false,follow=false) {
     if (!doc) return;
+    const chan=$('chan-mode');
+    chan.querySelector('[value=source]').disabled=!doc.chanLines?.length || period!==doc.period;
+    chan.value=doc.chanMode ?? (doc.chanLines?.length?'source':'off');
+    if (chan.value==='source' && period!==doc.period) chan.value='off';
     if (follow) chart.follow();
     if (!image) {
       view=replay.visible(doc,cursor,period);
@@ -132,8 +136,11 @@
       $('prev').disabled=cursor<=1;
       $('next').disabled=cursor>=total() && exhausted;
     }
-    editor.setContext({period,progress:cursor,practice,blind,image:!!image});
-    chart.set(doc,view,period,blind||privacy,image,reset);
+    editor.setContext({period,progress:cursor,practice,blind,image:!!image,
+      adjust:['none','hfq'].includes(doc.adjust)?doc.adjust:'forward', macd:!!doc.indicators?.macd});
+    // 初次打开时，先渲染新行情再装入编辑器，避免用上一份复盘的坐标投影。
+    const pivots=editor.pivots(view?.bars.at(-1)?.time,reset?doc.objects:undefined);
+    chart.set(doc,view,period,blind||privacy,image,reset,pivots);
     editor.redraw();
   }
   function go(n) {
@@ -573,6 +580,7 @@
     });
     $('scrub').oninput=()=>{stop();go(+$('scrub').value);};
     $('period').onchange=()=>{stop();period=$('period').value;render(false,true);dirtyNow();};
+    $('chan-mode').onchange=()=>{doc.chanMode=$('chan-mode').value;render();dirtyNow();};
     let debounce;
     $('search').oninput=()=>{clearTimeout(debounce);debounce=setTimeout(action(()=>list()),260);};
     $('kind').onchange=action(()=>list());
@@ -620,10 +628,21 @@
     if (locked) return;
     state.user_id=prefs.user_id;
     VisualTheme.syncButton('theme',false);
-    chart=ReviewChart.create($('chart'),$('quote'),()=>editor?.redraw());
+    chart=ReviewChart.create($('chart'),$('quote'),()=>editor?.redraw(),i=>editor?.macdTip(i));
     editor=ReviewEditor.create({canvas:$('ink'),toolbar:$('toolbar'),properties:$('properties'),layers:$('layers'),
       project:chart.project,unproject:chart.unproject,background:chart.background,zoom:chart.scale,getBars:chart.getBars,
-      preferenceKey:account(),onChange:dirtyNow});
+      preferenceKey:account(),macdFrame:chart.macdFrame,
+      onChange() {
+        dirtyNow();
+        if (view && !locked) chart.updatePivots(editor.pivots(view.bars.at(-1)?.time));
+      },
+      prepareMacd() {
+        stop();
+        if (doc && !image && !doc.indicators.macd) {
+          doc.indicators.macd=true;
+          render();dirtyNow();
+        }
+      }});
     wire();
     const params=new URLSearchParams(location.hash.slice(1));
     if(params.has('capture')) return receive(params.get('capture'));

@@ -500,6 +500,23 @@ class TestDrawingsGeom(unittest.TestCase):
         self.assertIsNone(out["gapHit"])
         self.assertEqual(out["afterGapNumbers"], [3])
 
+    def test_partial_top_bottom_handles_are_reachable_only_inside_the_price_grid(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          const ctx = {n: bars.length, dateMap: D.buildDateIndexMap(bars), bars};
+          const P = {x: i => 20*i, y: p => 110 - Math.log(p) * 10,
+                     grid: {left: 0, right: 150, top: 10, bottom: 110}};
+          const line = ys => ({type:'poly', points:ys.map((y,i) =>
+            D.pointFromIdx(i+1, Math.exp((110-y)/10), ctx.dateMap, ctx.n))});
+          const partial = line([7, 113, 7]);
+          const hit = (d,x,y) => D.hitTest(d,P,ctx,x,y,24)?.part ?? null;
+          return [hit(partial,20,11), hit(partial,40,109), hit(partial,60,11),
+            hit(partial,20,9), hit(partial,40,111),
+            hit(line([2,60]),23,10), hit(line([4,4]),20,10),
+            hit(line([7,7]),20,10), hit(line([7,80,12,7]),60,12)];
+        })()""")
+        self.assertEqual(out, ["h0", "h1", "h2", None, None, "body", None, "h0", "h2"])
+
     def test_short_poly_segment_middle_and_endpoints_can_be_selected_on_touch(self):
         out = run_expr("""(() => {
           const bars = makeK();
@@ -518,6 +535,17 @@ class TestDrawingsGeom(unittest.TestCase):
         self.assertEqual(out["nearBody"]["segmentIndex"], 0)
         self.assertEqual([hit["part"] for hit in out["ends"]], ["h0", "h1"])
         self.assertEqual(out["nearEnd"]["part"], "h0")
+
+    def test_zoomed_poly_uses_middle_even_when_both_handle_disks_overlap(self):
+        out = run_expr("""(() => {
+          const bars = makeK();
+          const ctx = {n: bars.length, dateMap: D.buildDateIndexMap(bars), bars};
+          const P = {x:i=>12+8*i, y:p=>p, grid:{left:0,right:100,top:0,bottom:100}};
+          const line = y => ({type:'poly',points:[1,2].map(i=>D.pointFromIdx(i,y,ctx.dateMap,ctx.n))});
+          return [0,50,100].flatMap(y=>[8,24].map(radius=>[20,24,28].map(x=>
+            D.hitTest(line(y),P,ctx,x,y,radius).part)));
+        })()""")
+        self.assertEqual(out, [["h0", "body", "h1"]] * 6)
 
     def test_poly_segment_numbers_follow_time_when_path_doubles_back(self):
         out = run_expr("""(() => {

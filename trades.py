@@ -298,6 +298,23 @@ CREATE TABLE IF NOT EXISTS chart_drawings (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
+-- 单独版本化。旧版画线客户端会丢弃不认识的画线类型并整组写回。
+CREATE TABLE IF NOT EXISTS chan_lines (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    symbol     TEXT NOT NULL,
+    period     TEXT NOT NULL,
+    lines      TEXT NOT NULL,
+    revision   INTEGER NOT NULL,
+    PRIMARY KEY (user_id, symbol, period)
+);
+
+-- 只记录主动调整过的选项。缺少的字段让旧线继续沿用原值。
+CREATE TABLE IF NOT EXISTS chan_preferences (
+    user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    preferences TEXT NOT NULL,
+    revision   INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS chart_drawing_links (
     user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     symbol        TEXT NOT NULL,
@@ -400,11 +417,13 @@ def init_db(db_path=None):
         conn.execute("PRAGMA busy_timeout=5000")
         conn.executescript(SCHEMA)
         if __package__:
-            from . import review_store
+            from . import macd_store, review_store
             from .weekly_store import init_schema as init_weekly
         else:
+            import macd_store
             import review_store
             from weekly_store import init_schema as init_weekly
+        macd_store.init_schema(conn)
         review_store.init_schema(conn)
         review_store.cleanup_pending(conn)
         init_weekly(conn)
@@ -4142,11 +4161,70 @@ CHART_DRAWINGS_MAX = 500          # 单 (symbol, period) 画线数量上限
 _CHART_DRAWINGS_BYTES = 512 * 1024  # JSON 大小上限，自动框标题按一位段号计
 DRAWING_DRILL_PERIODS = {"1M": "1w", "1w": "1d", "1d": "30m", "30m": "5m", "5m": "1m"}
 DRAWING_PARENT_PERIODS = {child: parent for parent, child in DRAWING_DRILL_PERIODS.items()}
-_DRILL_LABELS = {"1M": "月K", "1w": "周K", "1d": "日K", "30m": "30 分钟", "5m": "5 分钟"}
+CHAN_EXTRA_STEPS = {"60m": "30m", "15m": "5m"}
+CHAN_DRILL_PERIODS = {**DRAWING_DRILL_PERIODS, **CHAN_EXTRA_STEPS}
+_DRILL_LABELS = {"1M": "月K", "1w": "周K", "1d": "日K", "60m": "60 分钟", "30m": "30 分钟",
+                 "15m": "15 分钟", "5m": "5 分钟"}
 
 
 class DrawingConflict(ValueError):
     """画线版本过期，或请求所指的父线段已消失。"""
+
+
+def chan_preferences(user_id, *, preferences=None, revision=None):
+    """账号全局外观独立版本化，改动不需要重写其他标的或周期的历史快照。"""
+    with closing(get_conn()) as conn:
+        if preferences is not None:
+            conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT preferences, revision FROM chan_preferences WHERE user_id=?", (user_id,)
+        ).fetchone()
+        current = row["revision"] if row else 0
+        values = json.loads(row["preferences"]) if row else {}
+        if preferences is None or preferences == values:
+            return {"preferences": values, "revision": current}
+        if revision != current:
+            raise DrawingConflict("缠论配置已在其他页面更新")
+        conn.execute(
+            """INSERT INTO chan_preferences(user_id, preferences, revision) VALUES (?, ?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET
+                   preferences=excluded.preferences, revision=excluded.revision""",
+            (user_id, json.dumps(preferences, separators=(",", ":"), sort_keys=True), current + 1),
+        )
+        conn.commit()
+        return {"preferences": preferences, "revision": current + 1}
+
+
+def chan_line_snapshot(user_id, symbol, period, *, lines=None, revision=None):
+    """返回 (整组缠论折线, 版本)。提交时同一事务切换跟踪线并冻结上一条。"""
+    key = (user_id, symbol, period)
+    payload = None
+    if lines is not None:
+        payload = json.dumps(lines, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if len(payload.encode("utf-8")) > 950_000:
+            raise ValueError("缠论折线超过存储容量")
+    with closing(get_conn()) as conn:
+        if payload is not None:
+            conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT lines, revision FROM chan_lines WHERE user_id=? AND symbol=? AND period=?", key
+        ).fetchone()
+        current = row["revision"] if row else 0
+        if payload is None:
+            return (json.loads(row["lines"]) if row else []), current
+        if row and payload == row["lines"]:
+            return lines, current  # 网络中断后重发相同版本的完整提交
+        if current != revision:
+            raise DrawingConflict("缠论折线已在其他页面更新")
+        conn.execute(
+            """INSERT INTO chan_lines(user_id, symbol, period, lines, revision)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(user_id, symbol, period) DO UPDATE SET
+                    lines=excluded.lines, revision=excluded.revision""",
+            (*key, payload, current + 1),
+        )
+        conn.commit()
+        return lines, current + 1
 
 
 def _read_drawings(conn, scope):
@@ -4567,6 +4645,61 @@ def _rect_window(drawing, period):
     return _drill_window([point.get("t") if isinstance(point, dict) else None for point in points[:2]], period)
 
 
+def _new_drill_rectangle(first, last, high, low, direction, title, **origin):
+    return {
+        "id": "d" + secrets.token_hex(12), "type": "rect", "rectKind": "normal", "coverBars": True,
+        "points": [{"t": first, "p": high}, {"t": last, "p": low}],
+        "text": title, **origin,
+        "style": {"color": "#f56c6c" if direction > 0 else "#67c23a", "width": 2},
+        "createdAt": int(datetime.now().timestamp() * 1000),
+    }
+
+
+def save_chan_drill(user_id, symbol, source, revision, line_id, kind, number, start, end,
+                    first, last, high, low, direction):
+    """原子校验缠论来源并向子周期普通画线追加框，不覆盖其他页面的新标注。"""
+    target = CHAN_DRILL_PERIODS[source]
+    child_scope = (user_id, symbol, target)
+    # 笔号会因起点调整而改变。按来源线与端点时段认回用户移动过的框。
+    anchors = _drill_window([start, end], source)
+    if source == "1M":
+        anchors = [start[:7], end[:7]]
+    key = json.dumps([source, line_id, kind, *anchors], separators=(",", ":"))
+    with closing(get_conn()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT lines, revision FROM chan_lines WHERE user_id=? AND symbol=? AND period=?",
+            (user_id, symbol, source),
+        ).fetchone()
+        if not row or row["revision"] != revision or not any(
+                line["id"] == line_id and not line.get("hidden") for line in json.loads(row["lines"])):
+            raise DrawingConflict("缠论来源已变化，请重新加载后再下钻")
+        children, _, _ = _read_drawings(conn, child_scope)
+        rectangles = [d for d in _drawing_ids(children).values() if d.get("type") == "rect"]
+        rect = next((d for d in rectangles if d.get("chanSourceKey") == key), None)
+        prefix = f"{_DRILL_LABELS[source]} 缠论第 "
+        unit = "笔" if kind == "pen" else "线段"
+        title = f"{prefix}{number} {unit}"
+        if rect is not None:
+            previous = rect.get("text")
+            if (isinstance(previous, str) and previous != title
+                    and re.fullmatch(re.escape(prefix) + r"[1-9][0-9]* " + unit, previous)):
+                rect["text"] = title
+                _write_drawings(conn, child_scope, children, True)
+                conn.commit()
+            return rect, False
+        # 同区间已有标注时沿用，不接管其样式、标题或普通折线的回跳关联。
+        window = _drill_window([first, last], target)
+        rect = next((d for d in rectangles if _rect_window(d, target) == window), None)
+        if rect is not None:
+            return rect, False
+        rect = _new_drill_rectangle(first, last, high, low, direction, title, chanSourceKey=key)
+        children.append(rect)
+        _write_drawings(conn, child_scope, children, True)
+        conn.commit()
+        return rect, True
+
+
 def save_drawing_drill(user_id, symbol, source_period, key, revision, first, last, high, low, direction, existing_id,
                        *, segment_number):
     scope = (user_id, symbol, source_period)
@@ -4589,14 +4722,10 @@ def save_drawing_drill(user_id, symbol, source_period, key, revision, first, las
             if rectangle is None and direction:
                 # 保留旧客户端的 segment_number 参数，最终段号以本事务中的父折线为准。
                 title = f"{_DRILL_LABELS[source_period]} 第 {numbers[key]} 段"
-                rectangle = {
-                    "id": "d" + secrets.token_hex(12), "type": "rect", "rectKind": "normal", "coverBars": True,
-                    "points": [{"t": first, "p": high}, {"t": last, "p": low}],
-                    "text": title, "sourceDrawingId": key[0],
-                    "sourceSegmentKey": json.dumps(_legacy_segment_key(segments[key]), separators=(",", ":")),
-                    "style": {"color": "#f56c6c" if direction > 0 else "#67c23a", "width": 2},
-                    "createdAt": int(datetime.now().timestamp() * 1000),
-                }
+                rectangle = _new_drill_rectangle(
+                    first, last, high, low, direction, title, sourceDrawingId=key[0],
+                    sourceSegmentKey=json.dumps(_legacy_segment_key(segments[key]), separators=(",", ":")),
+                )
                 children.append(rectangle)
                 keys[rectangle["id"]] = key
                 created = changed = True

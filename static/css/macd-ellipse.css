@@ -1,0 +1,47 @@
+.me-tools {
+  position:absolute; z-index:34; width:fit-content; max-width:calc(100% - 16px);
+  max-height:calc(100% - 16px); overflow:auto; overscroll-behavior:contain;
+  border:1px solid var(--border); border-radius:8px; padding:7px 9px;
+  color:var(--text); background:var(--bg-panel,var(--panel,Canvas));
+  box-shadow:0 3px 16px rgba(0,0,0,.16);
+  font:12px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;
+  font-variant-numeric:tabular-nums; box-sizing:border-box;
+}
+.me-tools [hidden],.me-tools[hidden] {display:none!important}
+.me-tools > div {display:flex; align-items:center; flex-wrap:wrap; gap:4px 7px}
+.me-tools > div + div {margin-top:5px}
+.me-tools > div[data-side] {border-top:1px solid var(--border); padding-top:5px}
+.me-tools :is(button,select) {
+  margin:0; padding:3px 6px; font:inherit; cursor:pointer; min-height:26px;
+  border:1px solid var(--border); border-radius:5px; color:inherit;
+  background:var(--bg-panel,var(--panel,Canvas)); max-width:100%;
+}
+.me-tools :is(button,select):hover {border-color:#409eff}
+.me-tools button:disabled {opacity:.42;cursor:default}
+.me-tools button[data-close] {margin-left:auto}
+.me-tools button[data-remove] {color:color-mix(in srgb,#f04642 78%,var(--text))}
+.me-tools .me-edge {display:flex; align-items:center; gap:4px; white-space:nowrap}
+.me-tools .me-edge button {min-width:25px;font-size:14px;padding:1px 5px}
+.me-tools [data-ref] {max-width:min(225px,100%)}
+.me-tools [data-result] {overflow-wrap:anywhere}
+.me-tools [data-summary] {font-weight:600}
+.me-tools.me-narrow {padding:4px 6px;line-height:1.4}
+.me-tools.me-narrow strong {display:none}
+.me-tools.me-narrow > div {gap:2px 4px}
+.me-tools.me-narrow > div + div {margin-top:3px}
+.me-tools.me-narrow > div[data-side] {padding-top:2px}
+.me-tools.me-narrow .me-range {justify-content:space-between}
+.me-tools.me-narrow .me-to {display:none}
+.me-tools.me-narrow .me-edge {flex:1;gap:2px;justify-content:space-between}
+.me-tools.me-narrow .me-edge:nth-child(3) {border-left:1px solid var(--border);padding-left:4px}
+.me-tools.me-narrow [data-ref] {flex:1;min-width:80px}
+.me-tools.me-narrow [data-result] {flex-basis:100%}
+.me-tools.me-narrow .me-edge button {min-width:33px}
+.me-tools.me-narrow :is(button,select) {padding-inline:4px}
+.me-tools.me-narrow button[data-close] {margin-left:0}
+.me-new {right:10px}
+.me-tip {font-size:12px;margin-top:3px;font-variant-numeric:tabular-nums}
+@media (pointer:coarse) {
+  .me-tools :is(button,select),.me-tools .me-edge button {min-width:36px;min-height:38px}
+  .me-tools.me-narrow :is(button,select) {min-height:36px}
+}
