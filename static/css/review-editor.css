@@ -1,0 +1,75 @@
+/* Review tools share the page palette; toolbar and menu can scroll on short displays. */
+.rv-ed-ink { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:3; }
+.rv-ed-drawing, .rv-ed-drawing canvas { cursor:crosshair !important; touch-action:none; user-select:none; }
+.rv-ed-tools, .rv-ed-attrs, .rv-ed-layers, .rv-ed-menu, .rv-ed-dialog {
+  color:var(--text); font:12px/1.4 system-ui, sans-serif; scrollbar-width:thin;
+  scrollbar-color:var(--line) transparent;
+}
+.rv-ed-tools, .rv-ed-attrs { display:flex; align-items:center; gap:3px; min-width:0; min-height:0; }
+.rv-ed-tools { overflow:auto; flex-direction:column; padding:6px 0; }
+.rv-ed-attrs { padding:3px 8px; overflow-x:auto; white-space:nowrap; }
+.rv-ed-attrs > * { flex:none; }
+.rv-ed-button, .rv-ed-attrs select, .rv-ed-attrs input {
+  display:inline-flex; align-items:center; justify-content:center; gap:3px;
+  box-sizing:border-box; height:30px; min-width:28px; padding:0 7px; margin:0; border-radius:6px;
+  background:transparent; border:1px solid transparent; color:var(--muted); font:inherit;
+  cursor:pointer; white-space:nowrap; line-height:1.2; touch-action:manipulation;
+}
+.rv-ed-button svg { width:17px; height:17px; stroke:currentColor; stroke-width:1.7; fill:none; stroke-linejoin:round; stroke-linecap:round; }
+.rv-ed-button:hover:not(:disabled), .rv-ed-button:focus-visible { color:var(--text); background:var(--panel2); }
+.rv-ed-button:disabled { opacity:.43; cursor:default; }
+.rv-ed-button.active:not(:disabled) {
+  color:var(--accent); background:color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color:color-mix(in srgb,var(--accent) 26%,transparent);
+}
+.rv-ed-tools .rv-ed-button {
+  width:46px; height:49px; flex:none; font-size:11px; flex-direction:column; gap:4px; position:relative;
+}
+.rv-ed-tools .rv-ed-button svg { width:19px; height:19px; }
+.rv-ed-tools .has-menu::after {
+  content:""; position:absolute; right:3px; bottom:4px;
+  border:3px solid transparent; border-bottom-color:currentColor; border-right-color:currentColor;
+}
+.rv-ed-menu, .rv-ed-dialog {
+  padding:6px; border:1px solid var(--line); border-radius:10px; background:var(--panel); box-shadow:0 10px 36px #0004;
+}
+.rv-ed-menu {
+  display:grid; position:fixed; z-index:500; grid-template-columns:repeat(2,minmax(95px,1fr));
+  max-height:calc(100dvh - 12px); overflow-y:auto; gap:2px;
+}
+.rv-ed-menu .rv-ed-button { justify-content:flex-start; height:37px; color:var(--text); }
+.rv-ed-attrs select, .rv-ed-attrs input { border-color:var(--line); color:var(--text); background:var(--panel); }
+.rv-ed-attrs select { padding:0 3px; }
+.rv-ed-attrs input[type=color] { width:32px; padding:0 3px; }
+.rv-ed-attrs .rv-ed-price { width:99px; cursor:text; }
+.rv-ed-attrs .rv-ed-name { color:var(--accent); font-weight:600; }
+.rv-ed-layers { min-height:0; overflow:auto; }
+.rv-ed-order { display:grid; grid-template-columns:repeat(4,1fr); gap:2px; margin-bottom:7px; }
+.rv-ed-order .rv-ed-button { padding:0 2px; background:var(--panel2); }
+.rv-ed-row { display:flex; gap:2px; align-items:center; margin:3px 0; }
+.rv-ed-row .rv-ed-button { padding:0 5px; }
+.rv-ed-row .rv-ed-button:first-child {
+  flex:1; display:block; overflow:hidden; text-overflow:ellipsis; text-align:left; color:var(--text);
+  border-left-width:3px; border-radius:3px 6px 6px 3px;
+}
+.rv-ed-empty { padding:12px 6px; text-align:center; color:var(--muted); }
+.rv-ed-hint, .rv-ed-notice, .rv-ed-cursor {
+  position:absolute; left:50%; transform:translateX(-50%); padding:5px 9px; border-radius:6px;
+  pointer-events:none; z-index:5; color:#fff; background:#152136db; font:12px/1.5 system-ui, sans-serif;
+  width:max-content; max-width:90%; text-align:center;
+}
+.rv-ed-hint { bottom:12px; }
+.rv-ed-notice { top:12px; background:#884206f2; }
+.rv-ed-hint:empty, .rv-ed-notice:empty, .rv-ed-cursor:empty { display:none; }
+.rv-ed-dialog { width:min(340px,88vw); padding:16px; }
+.rv-ed-dialog::backdrop { background:#0006; }
+.rv-ed-dialog textarea {
+  display:block; color:var(--text); background:var(--panel2); border:1px solid var(--line); border-radius:6px;
+  width:100%; padding:10px; box-sizing:border-box; height:116px; resize:vertical; font:14px/1.6 system-ui, sans-serif; margin:12px 0;
+}
+.rv-ed-dialog > div { display:flex; justify-content:flex-end; gap:8px; }
+@media (max-width:700px) {
+  .rv-ed-tools { flex-direction:row; padding:0 4px; gap:0; justify-content:safe center; }
+  .rv-ed-tools .rv-ed-button { width:43px; height:43px; gap:2px; }
+  .rv-ed-tools .rv-ed-button svg { width:17px; height:17px; }
+}

@@ -77,7 +77,8 @@ function resolveNext() {
   const next = new URLSearchParams(location.search).get('next');
   if (next === '/trades.html' && location.hash === '#weekly') return '/weekly.html';
   if (next === '/weekly.html' && /^#(broad|sector|stock)$/.test(location.hash)) return next + location.hash;
-  const pages = ['/index.html', '/trades.html', '/admin.html', '/quant.html', '/analysis.html',
+  if (next === '/review.html' && /^#id=L?[a-f0-9]{32}$/.test(location.hash)) return next + location.hash;
+  const pages = ['/index.html', '/trades.html', '/admin.html', '/quant.html', '/analysis.html', '/review.html',
     '/monitor.html', '/screener.html', '/weekly.html'];
   return pages.includes(next) ? next : '/index.html';
 }

@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>📈 股票K线图 — Visual</title>
 <link rel="stylesheet" href="/css/theme.css">
+<link rel="stylesheet" href="/css/review-capture.css">
+<script defer src="/js/review-pack.js"></script>
+<script defer src="/js/review-io.js"></script>
+<script defer src="/js/review-capture.js"></script>
 <script src="/js/theme.js"></script>
 <script>
 /* 主题预置: 首帧渲染前应用已存/系统主题, 消除暗色用户刷新闪白 (后续 loadConfig 再对齐自动模式) */
@@ -1177,6 +1181,7 @@ body {
     <button id="trades-entry" class="nav-btn" title="交易记录统计" aria-label="交易记录统计" onclick="location.href='/trades.html'"><span class="nav-ico" aria-hidden="true">📒</span><span class="nav-txt">交易</span></button>
     <button id="weekly-entry" class="nav-btn" title="周频策略账户" aria-label="周频策略账户" onclick="location.href='/weekly.html'"><span class="nav-ico" aria-hidden="true">📅</span><span class="nav-txt">周频</span></button>
     <button id="analysis-entry" class="nav-btn" onclick="location.href='/analysis.html'" aria-label="量化分析" title="量化分析: 账户模型净值曲线与绩效指标"><span class="nav-ico" aria-hidden="true">📈</span><span class="nav-txt">分析</span></button>
+    <button type="button" id="review-entry" class="nav-btn" onclick="window.open('/review.html','_blank','noopener')" aria-label="我的复盘" title="我的复盘 · 历史 K 线与回放练习"><svg class="ico-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5"/><path d="m10 8 6 4-6 4z"/></svg><span class="nav-txt">复盘</span></button>
     <span class="search-wrap">
       <input type="text" id="symbol-input" value="000001.SH" placeholder="代码/名称"
              autocomplete="off">
@@ -1208,6 +1213,7 @@ body {
     <button id="btn-alerts" class="icon-btn" onclick="openAlertsModal()" title="价格预警 (现价/涨跌幅条件)">🔔</button>
     <button id="btn-cndata" class="icon-btn" onclick="toggleCnDrawer()" title="市场数据: 资金流/龙虎榜/分红/公告/交易所公告/主力净流入/股东变化/十大股东/十大流通股东/解禁限售">📊</button>
     <button id="btn-shot" class="icon-btn" onclick="saveChartImage()" title="保存图表为图片"><svg class="ico-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg></button>
+    <button id="btn-review-capture" class="icon-btn" type="button" title="区域截取 · 截图标注与区间复盘" aria-label="区域截取" aria-haspopup="dialog"><svg class="ico-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14M10 14l4-4m-4 0h4v4"/></svg></button>
     <button id="btn-theme" class="icon-btn" onclick="toggleTheme()" title="切换暗色/亮色主题"></button>
   </div>
 </div>
@@ -1496,11 +1502,65 @@ body {
 <!-- Toast 通知 (非阻塞) -->
 <div id="toast-box"></div>
 
+<dialog id="review-capture" aria-labelledby="rc-title">
+  <header>
+    <strong id="rc-title">区域截取</strong>
+    <button type="button" id="rc-interval">区间复盘</button>
+    <button type="button" id="rc-image">截图标注</button>
+    <button type="button" id="rc-reset" title="恢复为全部可见区域">重选全图</button>
+    <span class="rc-grow"></span>
+    <a href="/review.html" target="_blank" rel="noopener" class="rc-desktop">我的复盘 ↗</a>
+    <button type="button" id="rc-cancel" title="取消截取 (Esc)">取消</button>
+  </header>
+  <div class="rc-tools">
+    <div class="rc-prefs" id="rc-settings">
+      <select id="rc-preset" aria-label="复盘图层预设">
+        <option value="follow">跟随当前图表</option>
+        <option value="indicators">只带指标</option>
+        <option value="bare">裸 K 线</option>
+      </select>
+      <label><input type="checkbox" id="rc-ma">均线</label>
+      <label><input type="checkbox" id="rc-volume">成交量</label>
+      <label><input type="checkbox" id="rc-macd">MACD</label>
+      <label><input type="checkbox" id="rc-draw">原图画线</label>
+      <label title="打开时只展示前半段，隐藏标的和旧画线"><input type="checkbox" id="rc-blind">直接盲练</label>
+      <span class="rc-note rc-desktop">图层设置将在复盘页生效</span>
+    </div>
+    <div class="rc-prefs" id="rc-privacy" hidden>
+      <label><input type="checkbox" id="rc-identity">附带标的和可见侧栏</label>
+      <span class="rc-note">隐藏成交和风控标记，框内手写内容会保留</span>
+    </div>
+  </div>
+  <div class="rc-workspace" id="rc-workspace">
+    <div class="rc-stage" id="rc-stage" tabindex="0" aria-label="拖动框选，拖动边缘可微调，方向键平移">
+      <div class="rc-box" id="rc-box" hidden></div>
+    </div>
+  </div>
+  <footer>
+    <div class="rc-grow">
+      <output id="rc-status" aria-live="polite"></output>
+      <div class="rc-note rc-desktop" id="rc-guide"></div>
+    </div>
+    <select id="rc-period" aria-label="复盘目标周期">
+      <option value="">原周期</option>
+      <option value="1m">1 分钟</option>
+      <option value="5m">5 分钟</option>
+      <option value="15m">15 分钟</option>
+      <option value="30m">30 分钟</option>
+      <option value="60m">60 分钟</option>
+    </select>
+    <button type="button" id="rc-download" hidden>下载 PNG</button>
+    <button type="button" id="rc-save" hidden>先保存到我的复盘</button>
+    <button type="button" class="rc-go" id="rc-open" disabled>打开复盘页 ↗</button>
+    <div class="rc-error" id="rc-error" role="alert" hidden></div>
+  </footer>
+</dialog>
 <script src="/vendor/echarts-5.5.0.min.js"></script>
 <script src="/vendor/vue-3.5.13.global.prod.js"></script>
 <script src="/vendor/vue-demi-0.14.10.iife.js"></script>
 <script src="/vendor/pinia-2.2.6.iife.prod.js"></script>
 <script src="/js/api.js"></script>
+<script src="/js/chart-indicators.js"></script>
 <script src="/js/dialog.js"></script>
 <script src="/js/live-market.js"></script>
 <script src="/js/market-clock.js"></script>
@@ -2852,6 +2912,8 @@ function unpackChartRows(data) {
       const observed = data.timestamp_phases?.[bar.date?.slice(0, 10) || data.date];
       if (observed) bar.observed_phase = observed;
     }
+    const sessions = data.trading_sessions?.[bar.date?.slice(0, 10)];
+    if (sessions) bar.trading_sessions = sessions;
     return bar;
   });
 }
@@ -2926,13 +2988,15 @@ async function readOlderKlinePage(current, full, signal) {
     before: anchor.date, limit: local ? 1500 : 300, warmup: 249 });
   if (current.history_cursor) {
     query.set('history', local ? 'local' : current.history_remote ? 'remote' : '1');
-    query.set('anchor_close', anchor.close);
+    query.set('verify', 'client');
     if (full === 'all' && current.minute_history) {
       query.set('history', 'full');
       query.delete('limit');
     }
   }
-  return historyRequest('/api/kline?' + query, { signal });
+  const page = await historyRequest('/api/kline?' + query, { signal });
+  if (current.history_cursor && (page.rows?.length || page.anchor_row)) ChartIndicators.checkSeam(page, anchor);
+  return page;
 }
 
 function prependOlderKlinePage(current, data, full) {
@@ -2972,34 +3036,8 @@ function prependOlderKlinePage(current, data, full) {
 
 async function rebuildHistoryIndicators(data, signal, startIndex = 0) {
   if (!Array.isArray(data.history_warmup)) return;
-  const inputFields = ['open', 'high', 'low', 'close', 'volume'];
-  const corrected = [];
-  const chunkSize = 7000, warmupSize = 249; // 五列数值与预热合计不得超过 1 MB 请求体上限。
-  const inputStart = Math.max(0, startIndex - warmupSize);
-  const inputs = data.klines.slice(inputStart).map(bar => inputFields.map(field => bar[field]));
-  for (let start = startIndex; start < data.klines.length; start += chunkSize) {
-    const offset = start - inputStart;
-    const earlier = inputs.slice(Math.max(0, offset - warmupSize), offset);
-    const seed = earlier.length === warmupSize ? earlier : data.history_warmup.concat(earlier).slice(-warmupSize);
-    const rows = inputs.slice(offset, offset + chunkSize);
-    const overlap = start ? 1 : 0;
-    const page = await historyRequest('/api/kline', {
-      method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ period: data.period, warmup: seed.length - overlap, rows: seed.concat(rows) }),
-    });
-    const bars = unpackChartRows(page);
-    if (bars?.length !== rows.length + overlap) throw new Error('历史指标格式无效');
-    if (overlap) {
-      const seam = bars.shift();
-      const prior = corrected.length ? corrected.at(-1) : data.klines[start - 1];
-      shiftSegmentObv(bars, prior.obv, seam.obv);
-    }
-    corrected.push(...bars);
-  }
-  const updated = data.klines.slice(startIndex).map((bar, i) =>
-    inputFields.every((field, j) => bar[field] === inputs[startIndex - inputStart + i][j])
-      ? { ...bar, ...corrected[i] } : { ...bar });
-  data.klines = data.klines.slice(0, startIndex).concat(updated);
+  signal?.throwIfAborted();
+  ChartIndicators.rebuild(data, startIndex);
 }
 
 async function restoreHistoryWindow(data, earliest, signal, isCurrent) {
@@ -3161,14 +3199,12 @@ async function extendSegmentHistory(current, side, signal, isCurrent, all = fals
   const previous = !before && aggregate ? current.klines.at(-2) : null;
   const requestedAt = Date.now();
   const query = new URLSearchParams({ symbol: current.symbol, period: current.period, adjust: current.meta.adjust,
-    [before ? 'segment_before' : 'segment_after']: anchor.date, anchor_close: anchor.close });
+    [before ? 'segment_before' : 'segment_after']: anchor.date, verify: 'client' });
+  if (!before && aggregate && !previous) query.set('single','1');
   if (all) query.set('history', 'full');
-  if (previous) {
-    query.set('anchor_prev_date', previous.date);
-    query.set('anchor_prev_close', previous.close);
-  }
   const page = await historyRequest('/api/kline?' + query, { signal });
   if (!isCurrent() || signal.aborted) return 0;
+  if (page.rows?.length || page.anchor_row) ChartIndicators.checkSeam(page, anchor, previous);
   const bars = unpackChartRows(page);
   const replacement = page.anchor_row && unpackChartRows({ fields: page.fields, rows: [page.anchor_row] })?.[0];
   const seam = replacement || anchor;
@@ -3198,12 +3234,7 @@ async function extendSegmentHistory(current, side, signal, isCurrent, all = fals
 }
 
 function shiftSegmentObv(bars, oldObv, newObv) {
-  if (!Number.isFinite(oldObv) || !Number.isFinite(newObv)) return;
-  const shift = oldObv - newObv;
-  for (const bar of bars) {
-    if (Number.isFinite(bar.obv)) bar.obv += shift;
-    if (Number.isFinite(bar.maobv)) bar.maobv += shift;
-  }
+  ChartIndicators.shiftObv(bars, oldObv, newObv);
 }
 
 async function loadOlderKlines(full = false, overviewRevision = null) {
@@ -7285,35 +7316,6 @@ function fmtVolume(v) {
   return v.toFixed(0);
 }
 
-/** 客户端 SMA (自定义均线参数时使用); 返回数组与 klines 等长 (前 n-1 为 null) */
-function clientSma(values, n) {
-  const out = new Array(values.length).fill(null);
-  let sum = 0;
-  for (let i = 0; i < values.length; i++) {
-    sum += values[i];
-    if (i >= n) sum -= values[i - n];
-    if (i >= n - 1) out[i] = sum / n;
-  }
-  return out;
-}
-
-/** 客户端 BOLL(N,K); 返回 {mid, up, low} 数组 */
-function clientBoll(values, n, k) {
-  const mid = clientSma(values, n);
-  const up = new Array(values.length).fill(null);
-  const low = new Array(values.length).fill(null);
-  for (let i = n - 1; i < values.length; i++) {
-    let acc = 0;
-    for (let j = i - n + 1; j <= i; j++) {
-      const d = values[j] - mid[i];
-      acc += d * d;
-    }
-    const std = Math.sqrt(acc / (n - 1)); // 样本标准差 (与后端口径一致)
-    up[i] = mid[i] + k * std;
-    low[i] = mid[i] - k * std;
-  }
-  return { mid, up, low };
-}
 
 /** K线形态扫描缓存 (数据未变化时不重扫; tooltip 与 markPoint 共用) */
 function cachedPatterns(klines) {
@@ -7329,22 +7331,18 @@ function cachedPatterns(klines) {
 /** 生效的 MA/BOLL 序列 (带缓存)。年线和自定义参数用含预热收盘价的窗口计算。 */
 function effectiveMaBoll(klines) {
   const seed = STATE.klineData?.warmup_closes;
-  const skip = seed?.length || 0;
   const showAnnualMa = annualMaEnabled() && !STATE.maPeriods.includes(ANNUAL_MA_PERIOD);
   const key = STATE.symbol + ':' + STATE.period + ':' + klines.length + ':'
     + (klines.length ? String(klines[klines.length - 1].close) : '') + ':'
     + STATE.maPeriods.join(',') + ':' + STATE.bollParams.n + ',' + STATE.bollParams.k + ':' + showAnnualMa;
   if (STATE._maCache?.key === key && STATE._maCache.klines === klines && STATE._maCache.seed === seed) return STATE._maCache.val;
-  const customMa = JSON.stringify(STATE.maPeriods) !== JSON.stringify([5, 10, 20]);
-  const customBoll = STATE.bollParams.n !== 20 || STATE.bollParams.k !== 2;
-  const closes = customMa || customBoll || showAnnualMa ? (seed || []).concat(klines.map(k => k.close)) : null;
-  const boll = customBoll ? clientBoll(closes, STATE.bollParams.n, STATE.bollParams.k) : null;
+  const prices = ChartIndicators.priceWindow(klines, seed);
   const val = {
-    ma: customMa
-      ? STATE.maPeriods.map(n => clientSma(closes, n).slice(skip))
+    ma: ChartIndicators.isCustomMa(STATE.maPeriods)
+      ? STATE.maPeriods.map(prices.ma)
       : [klines.map(k => k.ma5), klines.map(k => k.ma10), klines.map(k => k.ma20)],
-    annualMa: showAnnualMa ? clientSma(closes, ANNUAL_MA_PERIOD).slice(skip) : null,
-    boll: customBoll ? { mid: boll.mid.slice(skip), up: boll.up.slice(skip), low: boll.low.slice(skip) }
+    annualMa: showAnnualMa ? prices.ma(ANNUAL_MA_PERIOD) : null,
+    boll: ChartIndicators.isCustomBoll(STATE.bollParams) ? prices.boll(STATE.bollParams)
       : { mid: klines.map(k => k.boll_mid), up: klines.map(k => k.boll_up), low: klines.map(k => k.boll_low) },
   };
   STATE._maCache = { key, val, klines, seed };

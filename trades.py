@@ -400,9 +400,13 @@ def init_db(db_path=None):
         conn.execute("PRAGMA busy_timeout=5000")
         conn.executescript(SCHEMA)
         if __package__:
+            from . import review_store
             from .weekly_store import init_schema as init_weekly
         else:
+            import review_store
             from weekly_store import init_schema as init_weekly
+        review_store.init_schema(conn)
+        review_store.cleanup_pending(conn)
         init_weekly(conn)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS weekly_service_keys (
@@ -1239,7 +1243,13 @@ def delete_user(user_id):
         if row["is_admin"]:
             raise ValueError("不能删除管理员")
         conn.execute("DELETE FROM users WHERE id=?", (user_id,))
+        conn.execute("INSERT OR IGNORE INTO review_cleanup(user_id) VALUES (?)", (user_id,))
         conn.commit()
+        if __package__:
+            from . import review_store
+        else:
+            import review_store
+        review_store.cleanup_pending(conn)
         return True
     finally:
         conn.close()

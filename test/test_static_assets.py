@@ -118,6 +118,12 @@ class StaticAssetsTest(unittest.TestCase):
             self.assertIn(f'src="{VENDOR_URL}"', text, page)
             self.assertNotIn("cdn.jsdelivr.net", text, page)
 
+    def test_shared_indicators_load_before_watch_and_replay(self):
+        for page, consumer in (("index.html", "function rebuildHistoryIndicators("),
+                               ("review.html", 'src="/js/review-replay.js"')):
+            html = (STATIC_DIR / page).read_text(encoding="utf-8")
+            self.assertLess(html.index('<script src="/js/chart-indicators.js">'), html.index(consumer), page)
+
     def test_index_paints_theme_before_blocking_vendors(self):
         """首页白屏回归: theme.css 与 body 必须先于同步 vendor, 否则首帧被 ECharts/Vue 堵住。"""
         text = (STATIC_DIR / "index.html").read_text(encoding="utf-8")

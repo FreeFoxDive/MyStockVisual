@@ -22,6 +22,7 @@ from pathlib import Path
 
 _VISUAL_DIR = Path(__file__).resolve().parents[1]
 INDEX_HTML = _VISUAL_DIR / "static" / "index.html"
+INDICATORS = "const ChartIndicators = require(" + json.dumps(str(INDEX_HTML.parent / "js/chart-indicators.js")) + ");\n"
 THEME_CSS = _VISUAL_DIR / "static" / "css" / "theme.css"
 ECHARTS_JS = _VISUAL_DIR / "static" / "vendor" / "echarts-5.5.0.min.js"
 
@@ -215,14 +216,15 @@ class RiskLinesBehaviorTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
     def test_compact_history_keeps_indicators_trade_dates_and_symbol_identity(self):
-        script = "\n".join(_extract_fn(self.src, name) for name in (
-            "chartWarmup", "clientSma", "clientBoll", "effectiveMaBoll", "annualMaEnabled", "matchBarIndex",
+        script = INDICATORS + "\n".join(_extract_fn(self.src, name) for name in (
+            "chartWarmup", "effectiveMaBoll", "annualMaEnabled", "matchBarIndex",
             "normalizeChartSymbol", "chartWindowKey", "loadOlderKlines",
             "readOlderKlinePage", "prependOlderKlinePage", "rebuildHistoryIndicators",
             *self.history_helpers,
         )) + """
 const assert = require('node:assert/strict');
 const ANNUAL_MA_PERIOD = 250;
+const {sma: clientSma, boll: clientBoll} = ChartIndicators;
 const document = {getElementById: id => id === 'chk-annual-ma' ? { checked: true } : null};
 const all = Array.from({length: 1006}, (_, i) => i + 1);
 const bars = all.slice(-300).map(close => ({close}));
@@ -266,7 +268,7 @@ loadOlderKlines().then(() => {
 
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
     def test_history_merge_only_retains_contiguous_windows(self):
-        script = "\n".join(_extract_fn(self.src, name) for name in (
+        script = INDICATORS + "\n".join(_extract_fn(self.src, name) for name in (
             "chartWindowKey", "chartWarmup", "mergeKlineWindows", "loadOlderKlines",
             "readOlderKlinePage", "prependOlderKlinePage", "rebuildHistoryIndicators",
             *self.history_helpers,
@@ -301,7 +303,7 @@ loadOlderKlines().then(() => assert.deepEqual(recent.klines, bars(301, 600)));
 
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
     def test_long_history_retries_replaces_partial_bar_and_survives_refresh(self):
-        script = "\n".join(_extract_fn(self.src, name) for name in (
+        script = INDICATORS + "\n".join(_extract_fn(self.src, name) for name in (
             "chartWindowKey", "unpackChartRows", "mergeKlineWindows", "loadOlderKlines",
             "readOlderKlinePage", "prependOlderKlinePage", "rebuildHistoryIndicators",
             *self.history_helpers,
@@ -316,7 +318,7 @@ const current = {...identity, history_cursor: true, history_remote: true,
 STATE.klineData = current;
 const fields = ['date', 'close', 'volume'];
 const page = {...identity, fields, rows: [['2022-08-31', 9, 31]],
-  anchor_row: ['2022-09-30', 10, 36], history_remote: true, history_extended: true,
+  anchor_time:partial.date, anchor_close:10, anchor_row: ['2022-09-30', 10, 36], history_remote: true, history_extended: true,
   history_end: '2022-08-31', has_more: false};
 let time = 5000, calls = 0, deliver;
 Date.now = () => time;
@@ -324,7 +326,8 @@ const fetch = async url => {
   const query = new URL(url, 'http://localhost').searchParams;
   assert.equal(query.get('history'), 'remote');
   assert.equal(query.get('before'), partial.date);
-  assert.equal(query.get('anchor_close'), '10');
+  assert.equal(query.has('anchor_close'), false);
+  assert.equal(query.get('verify'), 'client');
   calls++;
   if (calls === 1) return {ok: false, status: 429};
   if (calls === 2) await new Promise(resolve => { deliver = resolve; });
@@ -366,7 +369,7 @@ function fetchPremium() {}
 
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
     def test_history_refresh_reloads_on_adjustment_change_and_keeps_view(self):
-        script = "\n".join(_extract_fn(self.src, name) for name in (
+        script = INDICATORS + "\n".join(_extract_fn(self.src, name) for name in (
             "chartWindowKey", "chartWarmup", "unpackChartRows", "mergeKlineWindows", "fetchData",
             "readOlderKlinePage", "prependOlderKlinePage", "rebuildHistoryIndicators",
             "restoreHistoryWindow", "klineZoomWindow",
@@ -395,19 +398,16 @@ const fetchKlineWithRetry = async () => ({...identity, has_more: true, history_r
   klines: [bar(third, 30), bar(fourth, 40)]});
 const result = json => ({ok: true, json: async () => json});
 async function fetch(url, options) {
-  if (options.method === 'POST') {
-    const body = JSON.parse(options.body);
-    assert.deepEqual(body.rows.map(row => row[3]), [10, 20, 30, 40]);
-    return result({fields: ['obv', 'ma20'], rows: [[0, null], [100, null], [200, null], [300, null]]});
-  }
+  assert.notEqual(options.method, 'POST');
   const query = new URL(url, 'http://localhost').searchParams;
   assert.equal(query.get('before'), third);
-  assert.equal(query.get('anchor_close'), '30');
+  assert.equal(query.has('anchor_close'), false);
+  assert.equal(query.get('verify'), 'client');
   assert.equal(query.get('history'), 'remote');
   if (fail) return {ok: false, status: 503};
   await new Promise(resolve => { release = resolve; requestStarted(); });
   const bars = [bar(first, 10), bar(second, 20)], fields = Object.keys(bars[0]);
-  return result({...identity, history_warmup: [], history_extended: true,
+  return result({...identity, anchor_time:third, anchor_close:30, history_warmup: [], history_extended: true,
     history_end: first, has_more: false, fields, rows: bars.map(row => fields.map(field => row[field]))});
 }
 (async () => {

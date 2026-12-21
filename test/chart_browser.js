@@ -362,11 +362,14 @@ window.addEventListener('load', async () => {
       if (symbol === stock && holdStock) await new Promise(r => { releaseStock = r; });
       if (symbol === stock && failStock) return Response.json({ error: 'offline fixture' }, { status: 503 });
       const before = searchParams.has('before');
+      if (before) assert(searchParams.get('verify')==='client' && !searchParams.has('anchor_close'),
+        'full history checks the page boundary without sending a price');
       const start = symbol === etf && !before ? 1200 : 0;
       const count = symbol === stock ? 100 : before ? 1200 : 300;
       const p = symbol === etf ? 1 : 35;
       const atr = symbol === etf ? 0.05 : 2;
       return Response.json({ symbol, period: '1d', meta: { adjust: 'forward' }, is_etf: symbol === etf,
+        anchor_time: searchParams.get('before'), anchor_close: p,
         history_cursor: true, has_more: start > 0, history_end: start ? null : date(0), fields,
         warmup_closes: Array(start ? 249 : 0).fill(p),
         rows: Array.from({ length: count }, (_, i) =>

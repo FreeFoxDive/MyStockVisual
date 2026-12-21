@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>我的复盘 · Visual</title>
+<link rel="stylesheet" href="/css/review.css">
+<link rel="stylesheet" href="/css/review-editor.css">
+<link rel="stylesheet" href="/css/review-history.css">
+<script src="/js/theme.js"></script>
+<script>VisualTheme.init()</script>
+</head>
+<body>
+<header class="top">
+ <button id="home" title="我的复盘" aria-label="我的复盘"><svg viewBox="0 0 32 32" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2"><rect x="1" y="1" width="30" height="30" rx="8"/><path d="M9 11v12m7-16v17m7-15v12"/><path stroke-width="4" d="M9 14v6m7-9v6m7-4v6"/></svg><b>我的复盘</b></button>
+ <span id="status" role="status"></span>
+ <div class="actions"><a href="/" target="_blank" rel="noopener">看盘 ↗</a>
+ <button id="history">历史行情</button>
+ <button id="theme" title="切换主题"></button>
+ <button id="save" class="primary" hidden>保存到本机</button>
+ <button id="menuBtn" hidden aria-label="更多操作">•••</button></div>
+</header>
+<main id="library" hidden>
+ <div class="listing"><div><span class="eyebrow">VISUAL / REVIEW</span><h1>复盘记录</h1></div>
+ <div class="actions filters"><input id="search" type="search" placeholder="搜索标题、标的、标签" aria-label="搜索稿件" maxlength="100">
+ <select id="kind" aria-label="稿件类型"><option value="">全部类型</option><option value="interval">区间复盘</option><option value="image">截图标注</option></select>
+ <button id="stars" aria-pressed="false">☆ 收藏</button>
+ <button id="importPackBtn">打开复盘包</button>
+ <input type="file" accept=".vreview" hidden id="importPack"></div></div>
+ <p class="storage-note">新稿保存在当前浏览器，按账号分开。更换设备或清理浏览器数据前，请在编辑页导出复盘包。</p>
+ <section id="cards"></section>
+ <section id="empty" hidden>
+ <svg viewBox="0 0 300 108" width="272" height="104" fill="none" aria-hidden="true">
+ <path stroke="var(--line)" d="M0 24H300M0 54H300M0 84H300M60 0V108M120 0V108M180 0V108M240 0V108"/>
+ <rect x="90" y="5" width="120" height="96" rx="5" fill="var(--tint)" stroke="var(--accent)" stroke-dasharray="4 3"/>
+ <g stroke="var(--up)"><path d="M41 57v38m47-54v38m24-52v47m48-57v42m48-48v47"/><path stroke-width="11" d="M41 67v19m47-32v13m24-31v25m48-33v18m48-25v22"/></g>
+ <g stroke="var(--down)"><path d="M64 57v30m72-56v38m48-47v37m48-43v51"/><path stroke-width="11" d="M64 64v11m72-36v17m48-26v21m48-22v26"/></g>
+ <path stroke="var(--accent)" stroke-width="2" d="M33 94L180 47l45 12 43-41m-14 0h14v14"/>
+ </svg>
+ <h2>开始第一次复盘</h2>
+ <p>从行情图截取一段走势，或按标的和日期打开历史 K 线。</p>
+ <div class="actions"><a class="button" href="/" target="_blank" rel="noopener">去看盘截取 ↗</a><button class="primary" id="import">打开历史行情</button></div>
+ </section>
+ <div id="noMatch" hidden>没有找到匹配的稿件</div>
+ <button id="more" hidden>加载更多</button>
+</main>
+<main id="desk" hidden>
+ <div class="bar" id="view">
+  <strong id="symbol"></strong><span id="source"></span>
+  <select class="interval" id="period" aria-label="图表周期"></select>
+  <button class="interval" id="studies">指标</button>
+  <button class="interval" id="drill">按日期切换</button>
+  <button id="minus" aria-label="缩小">−</button><button id="fit">适配</button><button id="plus" aria-label="放大">＋</button>
+  <button id="blind" class="interval" aria-pressed="false">盲练</button>
+  <button id="sideBtn" aria-label="图层与笔记">图层与笔记</button>
+ </div>
+ <div id="properties"></div>
+ <aside id="toolbar"></aside>
+ <div id="work">
+  <div id="quote" class="interval"></div>
+  <div id="stage"><div id="chart"></div><canvas id="ink"></canvas></div>
+  <div id="replay" class="bar interval">
+   <input type="range" id="scrub" min="1" max="1" value="1" aria-label="回放进度">
+   <div class="transport">
+    <button id="startAt">设起点</button><button id="reset">回起点</button>
+    <button id="prev" title="上一根 ←" aria-label="上一根">◀</button>
+    <button id="play" class="primary" title="播放 / 暂停 · 空格">播放</button>
+    <button id="next" title="下一根 →" aria-label="下一根">▶</button>
+    <select id="speed" aria-label="回放速度"><option>0.5×</option><option selected>1×</option><option>2×</option><option>5×</option><option>10×</option><option>20×</option></select>
+    <output id="counter"></output>
+    <button id="all">看全部</button><button id="original">回到原稿</button>
+   </div>
+  </div>
+ </div>
+ <aside id="side">
+  <div id="details">
+   <div class="actions"><input id="title" placeholder="复盘标题" aria-label="复盘标题" maxlength="100"><button id="fav" title="收藏">☆</button></div>
+   <input id="tags" placeholder="标签，以空格分隔" aria-label="标签" maxlength="200">
+   <textarea id="notes" rows="4" maxlength="20000" placeholder="记录判断、依据和待验证的走势…" aria-label="笔记"></textarea>
+  </div>
+  <div class="interval" id="attempts" hidden>
+   <label for="attempt">练习对照</label>
+   <select id="attempt"></select>
+   <button id="resume">继续盲练</button>
+  </div>
+  <div class="subhead">图层</div><div id="layers"></div>
+ </aside>
+</main>
+<div id="options" hidden>
+ <button id="saveAs">另存副本</button><button id="copy">复制图片</button>
+ <button id="download">下载 PNG</button><button id="privacy" aria-pressed="false">隐藏身份</button>
+ <button id="exportPack" title="包含完整行情、截图、笔记和练习进度">导出复盘包</button>
+ <button id="help">操作说明</button>
+</div>
+<dialog id="settings"><form method="dialog"><h2>指标与视图</h2>
+ <div id="checks"></div>
+ <label>均线周期 <input id="ma" placeholder="5,10,20"></label>
+ <label>右侧留白 <input id="padding" type="range" min="0" max="45" step="5" value="15"></label>
+ <label><input type="checkbox" id="log"> 对数价格轴</label>
+ <p>预热行情不足时，部分指标会留空。跨周期指标按已揭示行情计算。</p>
+ <button class="primary">完成</button></form></dialog>
+<dialog id="point"><form method="dialog"><h2>回放起点</h2>
+ <label>已揭示根数 <input type="number" id="position" min="1" required></label>
+ <label id="dateLabel">截止时间 <input id="cutoff" type="datetime-local"></label>
+ <p id="hint"></p>
+ <div class="actions"><button value="cancel" formnovalidate>取消</button><button class="primary" value="ok">从这里开始</button></div></form></dialog>
+<dialog id="guide"><form method="dialog"><h2>复盘操作</h2>
+ <p>滚轮或双指缩放，拖动平移。选中工具后拖动落笔，折线可连续点选。Esc 取消，Ctrl / ⌘ + Z 撤销。</p>
+ <p>按左右方向键逐根回放，空格播放或暂停。切换周期会按当前已揭示的原始 K 线合成，末根可能还未收完。</p>
+ <p>进入盲练会隐藏原稿。结束后可对照练习图层，另存副本可保留多次独立练习。</p>
+ <p>复制或下载会把遮挡合入图片。个人稿件保留可编辑的底图和笔迹，请勿分享含敏感信息的原图。</p>
+ <button class="primary">知道了</button></form></dialog>
+<div id="message" role="alert" hidden></div>
+<script src="/vendor/echarts-5.5.0.min.js"></script>
+<script src="/js/api.js"></script>
+<script src="/js/drawings.js"></script>
+<script src="/js/draw-input.js"></script>
+<script src="/js/gaps.js"></script>
+<script src="/js/patterns.js"></script>
+<script src="/js/review-pack.js"></script>
+<script src="/js/review-io.js"></script>
+<script src="/js/chart-indicators.js"></script>
+<script src="/js/review-replay.js"></script>
+<script src="/js/review-chart.js"></script>
+<script src="/js/review-editor.js"></script>
+<script src="/js/review-history-store.js"></script>
+<script src="/js/review-history.js"></script>
+<script src="/js/review.js"></script>
+</body>
+</html>

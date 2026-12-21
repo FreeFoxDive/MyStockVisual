@@ -331,6 +331,20 @@ class ChartTransportTest(unittest.TestCase):
             self.assertFalse(response.get_json()["has_more"])
             self.assertEqual(upstream.call_count, 3)
 
+    def test_client_verification_can_roll_over_a_single_week_without_uploading_prices(self):
+        dates = pd.to_datetime(["2026-11-27", "2026-12-04", "2026-12-11"])
+        frame = pd.DataFrame(dict(open=10., high=14., low=9., close=[11., 13., 14.],
+                                  volume=100, amount=1100.), index=dates)
+        old = pd.DataFrame({"close": [12.]}, index=pd.to_datetime(["2026-12-01"]))
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 11, 16)), \
+             patch.object(kline, "fetch_kline_ex", return_value=(frame, "ETF", "daily_chart")), \
+             patch.object(kline, "fetch_af_history", return_value=old) as upstream, \
+             self.app.test_request_context("/api/kline?segment_after=2026-12-01&verify=client&single=1"):
+            page = kline._segment_page_response("588200.SH", "1w", "forward").get_json()
+        self.assertEqual((page["anchor_time"], page["anchor_close"]), ("2026-12-01", 12.))
+        self.assertEqual(page["anchor_row"][0], "2026-12-04")
+        upstream.assert_called_once()
+
     def test_segment_month_refetches_a_week_truncated_by_the_daily_store(self):
         dates = pd.bdate_range("2026-05-25", "2026-09-11")
         daily = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
@@ -896,19 +910,13 @@ class ChartTransportTest(unittest.TestCase):
             self.assertEqual(get(31).status_code, 503)
             self.assertEqual(source.call_count, 2)
 
-    def test_history_indicator_post_recalculates_obv_and_ma_across_pages(self):
-        rows = [[price, price, price, price, 100] for price in range(1, 1001)]
-        with self.app.test_request_context(
-                "/api/kline", method="POST", json={"period": "1d", "rows": rows, "warmup": 249}):
-            response = kline.kline_history_indicators()
-        self.assertEqual(response.status_code, 200)
-        data = response.get_json()
-        bars = [dict(zip(data["fields"], row)) for row in data["rows"]]
-        self.assertEqual(len(bars), 751)
-        self.assertEqual(bars[51]["ma20"], 291.5)
-        self.assertEqual(bars[301]["obv"] - bars[300]["obv"], 100)
-        self.assertEqual(bars[301]["maobv"] - bars[300]["maobv"], 100)
-        self.assertNotIn("open", data["fields"])
+            with self.app.test_request_context(
+                    f"/?symbol=300413.SZ&period=1w&format=rows&history=1&verify=client"
+                    f"&before={frame.index[7].date()}&limit=4&warmup=3"):
+                page = kline.kline().get_json()
+            self.assertEqual(page["anchor_time"], str(frame.index[7].date()))
+            self.assertEqual(page["anchor_close"], 9)
+            self.assertEqual(len(page["rows"]), 4)
 
     def test_chart_transport_shortens_values_and_preserves_crossings(self):
         bar = {"date": "2026-11-25", "open": 12.300000190734863, "close": 12.3000001,

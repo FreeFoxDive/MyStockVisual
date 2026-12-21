@@ -43,6 +43,10 @@ def _load_dotenv():
 
 _load_dotenv()
 
+# The web service has a 400 MiB budget. Allocate one BLAS scratch pool before
+# loading numpy/pandas. Keep explicitly configured deployments unchanged.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 from flask import Flask, Response, g, redirect, request, send_from_directory  # noqa: E402
 from werkzeug.exceptions import HTTPException  # noqa: E402
 
@@ -77,7 +81,7 @@ _COMPRESSIBLE_JSON_ROUTES = frozenset({
 def _compress_api_json(response):
     size = response.content_length
     if (request.path not in _COMPRESSIBLE_JSON_ROUTES
-            or (request.method != "GET" and (request.method, request.path) != ("POST", "/api/kline"))
+            or request.method != "GET"
             or response.status_code != 200 or response.mimetype != "application/json"
             or response.is_streamed or response.direct_passthrough
             or response.headers.get("Content-Encoding") or response.cache_control.no_transform

@@ -54,7 +54,8 @@ ALLOWED_GLOBALS = {
     "navigator", "performance", "prompt", "queueMicrotask", "requestAnimationFrame",
     "screen", "sessionStorage", "setInterval", "setTimeout", "window",
     # 本页加载的全局模块 (vendor + static/js 的 UMD 导出, 见各自 root.X / global.X)
-    "ChipChart", "Drawings", "GapScanner", "PatternScanner", "TradeBars", "VisualApi", "VisualDialog", "VisualGaps",
+    "ChartIndicators", "ChipChart", "Drawings", "GapScanner", "PatternScanner", "TradeBars",
+    "VisualApi", "VisualDialog", "VisualGaps",
     "VisualLive", "VisualMarketClock", "VisualMarketStore", "VisualPosCalc", "VisualTheme",
     "Vue", "Pinia",
     "echarts",

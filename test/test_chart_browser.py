@@ -312,10 +312,14 @@ class ChartBrowserTest(unittest.TestCase):
                     for side in ("before", "after"):
                         if cursor := request.args.get("segment_" + side):
                             segment_pages.append((period, side, cursor))
+                            assert request.args.get("verify") == "client"
+                            assert not {"anchor_close", "anchor_prev_close", "anchor_prev_date"}.intersection(request.args)
+                            payload.update(anchor_time=cursor, anchor_close=10.1)
                             if period == "1w" and side == "after" and cursor == "2026-10-22":
-                                assert request.args["anchor_prev_date"] == "2026-10-16"
                                 drill_dates["1w"][-1] = "2026-10-23"
-                                payload.update(anchor_row=["2026-10-23", 10, 10.5, 11, 8, 150, 1510],
+                                payload.update(previous_time="2026-10-16", previous_close=10.1,
+                                               anchor_time="2026-10-23", anchor_close=10.5,
+                                               anchor_row=["2026-10-23", 10, 10.5, 11, 8, 150, 1510],
                                                rows=[["2026-10-30", 10.5, 10.6, 11, 9, 100, 1010]])
                                 break
                             stamp = datetime.fromisoformat(cursor)
