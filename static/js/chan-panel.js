@@ -150,6 +150,22 @@
     }
     const pen=kind==='pen'?m:kind==='signal' && m.unit==='pen'?m.current:null;
     const reading=pen && r.comparisons?.[pen.number-1];
+    if (reading && v.line.show.signals) {
+      const signal=kind==='signal'?m:r.signals.find(s=>s.unit==='pen' && s.current===pen);
+      const detail=root.ChanTooltip?.penRows(v,signal||reading,time,true);
+      if (detail) {
+        const ref=reading.reference;
+        const title=(ref?'参照笔 '+ref.number+' → ':'无参照 · ')+'当前笔 '+pen.number;
+        const badge=signal?' · '+ChanOverlay.signalName(signal,v):'';
+        if (signal?.confirmed && (signal.confirmedTime || signal.confirmedAt!==pen.confirmedAt))
+          lines.push(kind==='pen'?'信号确认 '+(signal.confirmedTime||time(signal.confirmedAt)):'笔确认 '+time(pen.confirmedAt));
+        extra+='<details class="ch-macd"><summary>MACD 力度对照</summary><div class="ch-tip">'+
+          '<b>'+esc(title+badge)+'</b>'+
+          (detail.suffix?note('每个 ⁺ 代表一项峰值走弱'):'')+
+          detail.rows.map(({title,value,kind})=>'<div class="ch-line '+kind+'"><span>'+esc(title)+'</span><b>'+
+            esc(value)+'</b></div>').join('')+'</div></details>';
+      }
+    }
     if (reading?.pivotNote) lines.push(reading.pivotNote+' · '+
       (reading.reference?'参照笔 '+reading.reference.number:'无可用同向参照'));
     if (m.reason) lines.push(m.reason);

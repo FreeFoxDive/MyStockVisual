@@ -534,7 +534,7 @@ function renderTrendlineMonitors(list) {
   const cnt = document.getElementById("tl-count");
   if (cnt) cnt.textContent = list.length ? `共 ${list.length} 条` : "";
   if (!list.length) {
-    tbody.innerHTML = '<tr><td colspan="8" class="empty">暂无趋势线监控 — 图表画线后选中趋势线, 点「🔔监控」开启</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" class="empty">在 K 线图选中水平线，点「🔔监控」开启。日、周、月线还支持趋势线和射线。</td></tr>';
     return;
   }
   tbody.innerHTML = list.map(m => `<tr>

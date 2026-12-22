@@ -302,9 +302,35 @@ class LineMonitorEvalTest(unittest.TestCase):
         self.assertEqual(m["line_type"], "trend")
         self.assertEqual(m["pct"], 2)
 
-    def test_load_skips_non_monitorable_period(self):
-        self._save([_drawing("d1")], period="15m")
+    def test_minute_periods_only_accept_horizontal_lines(self):
+        minute = ("1m", "5m", "15m", "30m", "60m")
+        longer = ("1d", "1w", "1M")
+        types = ("trend", "ray", "hline")
+        for period in (*minute, *longer, "2m"):
+            self._save([_drawing(f"{period}-{kind}", dtype=kind) for kind in types],
+                       period=period)
+        expected = {(period, "hline") for period in minute}
+        expected.update((period, kind) for period in longer for kind in types)
+        for monitors in (self.mon._load_line_monitors(), trades.list_trendline_monitors(self.uid)):
+            self.assertCountEqual([(m["period"], m["line_type"]) for m in monitors], expected)
+
+    def test_minute_monitor_switch_only_reenables_horizontal_lines(self):
+        types = ("trend", "ray", "hline")
+        self._save([_drawing(kind, dtype=kind) for kind in types], period="15m")
+        self.assertEqual([m["drawing_id"] for m in self.mon._load_line_monitors()], ["hline"])
+        for kind in types:
+            # 不支持的历史配置可以关掉，不能重新开启。
+            self.assertEqual(trades.set_trendline_monitor_enabled(self.uid, kind, False),
+                             (True, self.SYM, "15m"))
         self.assertEqual(self.mon._load_line_monitors(), [])
+        for kind in ("trend", "ray"):
+            self.assertEqual(trades.set_trendline_monitor_enabled(self.uid, kind, True),
+                             (False, None, None))
+        self.assertEqual(trades.set_trendline_monitor_enabled(self.uid, "hline", True),
+                         (True, self.SYM, "15m"))
+        saved = trades.get_chart_drawings(self.uid, self.SYM, "15m")
+        self.assertEqual([d["id"] for d in saved if d["monitor"]["enabled"]], ["hline"])
+        self.assertEqual([m["drawing_id"] for m in self.mon._load_line_monitors()], ["hline"])
 
     def test_load_cache_hits_until_updated(self):
         self._save([_drawing("d1")])
@@ -589,6 +615,60 @@ class PollOnceIntegrationTest(unittest.TestCase):
             conn.commit()
         finally:
             conn.close()
+
+    def test_non_string_line_name_does_not_interrupt_mixed_poll(self):
+        # 历史画线允许非字符串名称。名称异常时仍按原价位监控，不影响同轮其他告警。
+        for period, name in (("5m", 123), ("1d", "  日线支撑  ")):
+            trades.save_chart_drawings(self.uid, self.SYM, period, [
+                _drawing(period, name=name, dtype="hline", points=[{"p": 100}]),
+            ])
+        aid = trades.create_price_alert(self.uid, self.SYM, "", [
+            {"metric": "price", "op": "<=", "value": 98},
+        ])
+        self.addCleanup(trades.delete_price_alert, self.uid, aid)
+        now = datetime(2026, 9, 14, 10, 1)
+        feed_obj = mock.MagicMock()
+        feed_obj.instruments.return_value = {self.SYM: {"name": "上证指数"}}
+        feed_obj.quotes.return_value = {self.SYM: _quote(now, 97.0)}
+        self.mon._poll_once(feed_obj, now_dt=now, notify=False)
+
+        for rows in (self.mon._load_line_monitors(), trades.list_trendline_monitors(self.uid)):
+            self.assertEqual({m["period"]: m["name"] for m in rows}, {"5m": "", "1d": "日线支撑"})
+        alerts = trades.list_monitor_alerts(self.uid)
+        self.assertCountEqual([a["alert_type"] for a in alerts],
+                              ["price_alert", "trendline_break", "trendline_break"])
+        self.assertTrue(any(a["detail"].startswith("水平线 ｜ 5分钟") for a in alerts))
+        self.assertTrue(any(a["detail"].startswith("日线支撑 ｜ 日线") for a in alerts))
+
+    def test_minute_horizontal_lines_use_snapshots_once_per_line_per_day(self):
+        card = _mock_card(self)
+        # 分钟行情固定前复权，旧画线误带的后复权设置不能导致额外取日 K 或改变阈值。
+        for period, direction, adjust in (("5m", "up", "hfq"), ("1m", "down", "forward")):
+            trades.save_chart_drawings(
+                self.uid, self.SYM, period,
+                [_drawing(direction, dtype="hline", pct=2, direction=direction, adjust=adjust,
+                          points=[{"t": "2026-09-14 09:40", "p": 100, "off": 0}])])
+        for monitors in (self.mon._load_line_monitors(), trades.list_trendline_monitors(self.uid)):
+            self.assertCountEqual([(m["period"], m["adjust"]) for m in monitors],
+                                  [("5m", "forward"), ("1m", "forward")])
+        feed_obj = mock.MagicMock()
+        feed_obj.instruments.return_value = {self.SYM: {"name": "上证指数"}}
+        with mock.patch.object(self.mon, "_load_bar_dates") as dates:
+            # 在 5 分钟 K 线收盘前已触及阈值，重复触及不重复推送。
+            for i, price in enumerate((101.9, 102.0, 103.0, 98.0, 97.0)):
+                now = datetime(2026, 9, 14, 10, 1, i)
+                feed_obj.quotes.return_value = {self.SYM: _quote(now, price)}
+                self.mon._poll_once(feed_obj, now_dt=now)
+            notify.flush(5.0)
+        dates.assert_not_called()
+        feed_obj.seed_intraday.assert_not_called()
+        alerts = trades.list_monitor_alerts(self.uid)
+        self.assertCountEqual([(a["alert_type"], a["price"]) for a in alerts],
+                              [("trendline_break_up", 102.0), ("trendline_break", 98.0)])
+        self.assertEqual(card.call_count, 2)
+        for label in ("5分钟 · 前复权 ｜ 往上突破 2%", "1分钟 · 前复权 ｜ 向下跌破 2%"):
+            self.assertTrue(any(label in a["detail"] for a in alerts))
+            self.assertTrue(any(label in c.args[1] for c in card.call_args_list))
 
     def test_poll_once_evaluates_line_monitors(self):
         card = _mock_card(self)

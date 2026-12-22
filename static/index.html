@@ -1384,7 +1384,7 @@ body {
     </div>
   </div>
   <div id="draw-monitor-input">
-    <div style="font-size:11px;color:var(--text-secondary);margin-bottom:4px">🔔 趋势线监控（每条线每日最多提醒一次，推送至钉钉） <span id="dmi-adjust" style="color:#e6a23c"></span></div>
+    <div style="font-size:11px;color:var(--text-secondary);margin-bottom:4px">🔔 <span id="dmi-type">趋势线</span>监控（每条线每日最多提醒一次，推送至钉钉） <span id="dmi-adjust" style="color:#e6a23c"></span></div>
     <div style="display:flex;gap:4px;align-items:center">
       <input type="text" id="dmi-name" maxlength="50" placeholder="监控名称 (必填)" style="flex:1;min-width:0">
       <select id="dmi-dir" style="font-size:11px">
@@ -1622,6 +1622,7 @@ body {
 <script src="/js/chan-analysis.js"></script>
 <script src="/js/drawing-store.js"></script>
 <script src="/js/macd-ellipses.js"></script>
+<script src="/js/chan-macd-evidence.js"></script>
 <script src="/js/macd-ellipse-ui.js"></script>
 <script src="/js/macd-draw.js"></script>
 <script src="/js/chan-lines.js"></script>
@@ -8629,7 +8630,7 @@ function drawingCrossTooltipHtml(idx, close) {
     }
     const label = DRAW_SHORT_LABELS[d.type];
     if (!label) return;
-    const mon = (d.monitor && d.monitor.enabled && d.name) ? '🔔' + d.name + '·' : '';
+    const mon = (d.monitor && d.monitor.enabled && d.name && lineMonitorAdjust(d)) ? '🔔' + d.name + '·' : '';
     pushRow(mon + label, d.style.color, Drawings.valueAt(d, idx, ctx));
   });
   if (hasAuto) {
@@ -9326,7 +9327,7 @@ async function refreshTrendlineMonitors() {
     if (!Array.isArray(data?.monitors)) throw new Error("无效的趋势线监控列表");
     const monitors = data.monitors.filter(m => m.symbol === symbol);
     if (!monitors.length) {
-      box.innerHTML = '<div class="dim" style="text-align:center;color:var(--text-secondary);padding:8px 0">暂无 — 图表画线后选中趋势线, 点 🔔监控 开启</div>';
+      box.innerHTML = '<div class="dim" style="text-align:center;color:var(--text-secondary);padding:8px 0">在 K 线图选中水平线，点「🔔监控」开启。日、周、月线还支持趋势线和射线。</div>';
       return;
     }
     box.innerHTML = monitors.map(m => `
@@ -10025,8 +10026,7 @@ function paintDrawing(c2, d, P, ctx, selected, tags, polyLabels, regions, rectTi
     }
   }
   // 监控趋势线名称标签 (🔔名称, 随线色)
-  if (d.monitor && d.monitor.enabled && d.name &&
-      (d.type === 'trend' || d.type === 'ray' || d.type === 'hline')) {
+  if (d.monitor && d.monitor.enabled && d.name && lineMonitorAdjust(d)) {
     let lx, ly;
     if (d.type === 'hline') { lx = P.grid.left + 4; ly = g.y; }
     else if (g.c) { lx = g.c[2]; ly = g.c[3]; }
@@ -11631,8 +11631,7 @@ function showDrawMenu() {
   const canExtend = ['trend', 'fib', 'regression', 'position', 'rect'].includes(d.type);
   ext.style.display = canExtend ? '' : 'none';
   const monBtn = document.getElementById('dm-monitor');
-  const monOK = ['trend', 'ray', 'hline'].includes(d.type) && ['1d', '1w', '1M'].includes(STATE.period);
-  monBtn.style.display = monOK ? '' : 'none';
+  monBtn.style.display = lineMonitorAdjust(d) ? '' : 'none';
   const isMon = !!(d.monitor && d.monitor.enabled);
   monBtn.textContent = isMon ? '🔔监控中' : '🔔监控';
   monBtn.style.color = isMon ? '#e6a23c' : '';
@@ -11860,8 +11859,13 @@ function hideDrawMenu() {
 }
 
 // ── 趋势线监控输入 (名称必填 = 强制命名) ──
-const MON_LINE_TYPES = ['trend', 'ray', 'hline'];
-const MON_PERIODS = ['1d', '1w', '1M'];
+// 和后台 line_monitor_adjust 保持一致。分钟 K 固定前复权，水平线无需解析时间锚点。
+function lineMonitorAdjust(d) {
+  if (['1d', '1w', '1M'].includes(STATE.period)) {
+    return ['trend', 'ray', 'hline'].includes(d.type) ? STATE.adjust : null;
+  }
+  return d.type === 'hline' && MINUTE_PERIODS.includes(STATE.period) ? 'forward' : null;
+}
 const ADJUST_LABELS = { forward: '前复权', hfq: '后复权', none: '不复权' };
 
 function defaultMonitorPct() {
@@ -11870,6 +11874,8 @@ function defaultMonitorPct() {
 }
 
 function openMonitorInput(d) {
+  const adjust = lineMonitorAdjust(d);
+  if (!adjust) return;
   const box = document.getElementById('draw-monitor-input');
   const menu = document.getElementById('draw-menu');
   const wrap = document.getElementById('chart-wrap');
@@ -11877,6 +11883,8 @@ function openMonitorInput(d) {
   const pctF = document.getElementById('dmi-pct');
   const dirF = document.getElementById('dmi-dir');
   const stopBtn = document.getElementById('dmi-stop');
+  document.getElementById('dmi-type').textContent = TL_TYPE_NAMES[d.type];
+  document.getElementById('dmi-adjust').textContent = '· ' + (ADJUST_LABELS[adjust] || adjust);
   box.style.display = 'block';
   const bounds = drawChromeBounds(wrap);
   const size = { w: box.offsetWidth, h: box.offsetHeight };
@@ -11892,8 +11900,6 @@ function openMonitorInput(d) {
   nameF.value = d.name || '';
   pctF.value = (d.monitor && d.monitor.pct) || defaultMonitorPct();
   dirF.value = (d.monitor && d.monitor.dir === 'up') ? 'up' : 'down';
-  const adjEl = document.getElementById('dmi-adjust');
-  if (adjEl) adjEl.textContent = '· ' + (ADJUST_LABELS[STATE.adjust] || STATE.adjust);
   stopBtn.style.display = (d.monitor && d.monitor.enabled) ? '' : 'none';
   setTimeout(() => nameF.focus(), 0);
 }
@@ -11904,6 +11910,8 @@ function hideMonitorInput() {
 }
 
 function saveMonitorInput(d) {
+  const adjust = lineMonitorAdjust(d);
+  if (!adjust) return;
   const nameF = document.getElementById('dmi-name');
   const pctF = document.getElementById('dmi-pct');
   const dirF = document.getElementById('dmi-dir');
@@ -11917,7 +11925,7 @@ function saveMonitorInput(d) {
     showToast(verb + '幅度须为 0.1-20 之间的数值', { type: 'warn' }); return;
   }
   d.name = name.slice(0, 50);
-  d.monitor = { enabled: true, pct, dir, adjust: STATE.adjust };
+  d.monitor = { enabled: true, pct, dir, adjust };
   hideMonitorInput();
   scheduleSave();
   redrawDrawings();
@@ -13177,7 +13185,7 @@ document.addEventListener('DOMContentLoaded', () => {
   wireHistoryBarFocus();
 
   // 支持从交易记录/监控中心跳转 ?symbol=000001.SZ 自动加载 (URL 参数优先于历史恢复);
-  // 趋势线监控还带 ?period=1w|1M, 定位到被监控的那个周期 (画线按 代码+周期 分库)
+  // 画线监控还带 period 参数，定位到监控线所属周期（画线按代码和周期分库）。
   const bootParams = new URLSearchParams(location.search);
   const jumpSymbol = normalizeChartSymbol(bootParams.get('symbol'));
   if (jumpSymbol) {

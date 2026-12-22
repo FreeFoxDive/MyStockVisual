@@ -4,7 +4,7 @@
   const sides=['red','green'], name={red:'红',green:'绿'};
   const stamp=b=>b.date||b.time;
   const clamp=(v,min,max)=>Math.max(min,Math.min(v,max));
-  const fmt=v=>v==null?'—':Number(v.toPrecision(6)).toString();
+  const fmt=root.MacdEllipses.formatArea;
   const pct=v=>v==null?'':v!==0&&Math.abs(v)<.01?(v<0?'缩小不足 0.01%':'增大不足 0.01%'):
     (v>0?'+':'')+Number(v.toFixed(2))+'%';
   const alertText=s=>s.status==='confirmed'?'● 背驰':s.status==='candidate'?'○ 背驰':'';

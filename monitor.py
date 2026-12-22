@@ -1344,8 +1344,6 @@ def _evaluate_price_alerts(alerts, quotes, now_dt, persist=True, notify=True):
 
 # ── 趋势线跌破监控 ──
 
-LINE_MONITOR_TYPES = frozenset({"trend", "ray", "hline"})
-LINE_MONITOR_PERIODS = frozenset({"1d", "1w", "1M"})
 LINE_MONITOR_PCT_MIN, LINE_MONITOR_PCT_MAX = 0.1, 20.0
 
 _line_mon_cache = {}          # (user_id, symbol, period) -> (updated_at, [monitor])
@@ -1370,14 +1368,15 @@ def invalidate_line_monitors(user_id=None, symbol=None, period=None):
             _line_mon_cache.clear()
 
 
-def _clean_monitored_drawing(d):
+def _clean_monitored_drawing(d, period):
     """画线 dict → 监控条目; 未启用/类型/参数无效返回 None。"""
     if not isinstance(d, dict):
         return None
     mon = d.get("monitor")
     if not isinstance(mon, dict) or not mon.get("enabled"):
         return None
-    if d.get("type") not in LINE_MONITOR_TYPES:
+    adjust = trades.line_monitor_adjust(period, d.get("type"), mon.get("adjust"))
+    if adjust is None:
         return None
     try:
         pct = float(mon.get("pct"))
@@ -1393,11 +1392,11 @@ def _clean_monitored_drawing(d):
         return None
     return {
         "drawing_id": did,
-        "name": (d.get("name") or "").strip(),
+        "name": trades.line_monitor_name(d.get("name")),
         "line_type": d["type"],
         "pct": pct,
         "dir": "up" if mon.get("dir") == "up" else "down",
-        "adjust": mon.get("adjust") if mon.get("adjust") in ("forward", "hfq", "none") else "forward",
+        "adjust": adjust,
         "points": pts,
     }
 
@@ -1411,8 +1410,6 @@ def _load_line_monitors():
         gen = _line_mon_snap.get("gen", 0)
     out = []
     for row in trades.list_chart_drawing_rows():
-        if row["period"] not in LINE_MONITOR_PERIODS:
-            continue
         key = (row["user_id"], row["symbol"], row["period"])
         with _line_mon_lock:
             ent = _line_mon_cache.get(key)
@@ -1425,7 +1422,7 @@ def _load_line_monitors():
             data = []
         mons = []
         for d in data if isinstance(data, list) else []:
-            m = _clean_monitored_drawing(d)
+            m = _clean_monitored_drawing(d, row["period"])
             if m:
                 m.update(user_id=row["user_id"], symbol=row["symbol"],
                          period=row["period"])
@@ -1641,7 +1638,7 @@ def _evaluate_trendline_monitors(monitors, quotes, now_dt, persist=True, notify=
         verb = "往上突破" if up else "向下跌破"
         alert_type = "trendline_break_up" if up else "trendline_break"
         line_type = LINE_TYPE_NAMES.get(m["line_type"], "趋势线")
-        period = {"1d": "日线", "1w": "周线", "1M": "月线"}.get(m["period"], "趋势线")
+        period = {"1d": "日线", "1w": "周线", "1M": "月线"}.get(m["period"], f"{m['period'][:-1]}分钟")
         adjust = {"hfq": "后复权", "none": "不复权"}.get(key[2], "前复权")
         fields = [f"{period} · {adjust} ｜ {verb} {m['pct']:g}%",
                   f"现价 **{_display_price(price)}**"]

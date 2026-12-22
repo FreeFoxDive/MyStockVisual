@@ -315,6 +315,32 @@ class MonitorApiTest(unittest.TestCase):
                     rows = c.get(endpoint).get_json()["alerts"]
                     self.assertEqual([r["name"] for r in rows], [self.TL_SYM, "测试标的", ""])
 
+    def test_minute_horizontal_line_roundtrip_and_disable(self):
+        c = self._client("alice")
+        period = "15m"
+        did = "minute_level"
+        line = dict(self._trendline_drawing(did), type="hline", name="分钟支撑",
+                    points=[{"t": "2026-01-05 10:15", "p": 12.0, "off": 0}])
+        scope = {"symbol": self.TL_SYM, "period": period}
+        try:
+            saved = c.put("/api/drawings", headers=_csrf(c), json={**scope, "drawings": [line]})
+            self.assertEqual(saved.status_code, 200, saved.data)
+            for path, key in (("/api/monitor/overview", "trendline_monitors"),
+                              ("/api/trendline-monitors", "monitors")):
+                rows = c.get(path).get_json()[key]
+                self.assertEqual([(m["drawing_id"], m["line_type"], m["period"]) for m in rows],
+                                 [(did, "hline", period)])
+            response = c.put(f"/api/trendline-monitors/{did}", headers=_csrf(c),
+                             json={"enabled": False}).get_json()
+            self.assertTrue(response["ok"])
+            self.assertEqual(response["period"], period)
+            self.assertEqual(c.get("/api/monitor/overview").get_json()["trendline_monitors"], [])
+            saved = c.get("/api/drawings", query_string=scope).get_json()["drawings"]
+            self.assertFalse(saved[0]["monitor"]["enabled"])
+            self.assertEqual(saved[0]["points"], line["points"])
+        finally:
+            trades.delete_chart_drawings(self.alice_id, self.TL_SYM, period)
+
     def test_trendline_disable_endpoint(self):
         c = self._client("alice")
         trades.save_chart_drawings(self.alice_id, self.TL_SYM, "1d",

@@ -10,8 +10,60 @@
   const typeName={double:'双指标',area:'面积',dif:'DIF'};
   const macd=(n,peer)=>root.BarReadouts?.macd(n,peer)??fmt(n);
   const pair=(a,b)=>macd(a,b)+' → '+macd(b,a);
+  const evidence=typeof module!=='undefined'?require('./chan-macd-evidence.js'):root.ChanMacdEvidence;
+  const {formatArea}=typeof module!=='undefined'?require('./macd-ellipses.js'):root.MacdEllipses;
+  const pct=(v,digits)=>Number.isFinite(v)?(v<0?'−':v>0?'+':'')+(Math.abs(v)*100).toFixed(digits)+'%':'';
 
-  function describe(v,idx,blind) {
+  // 面板和两种悬停共用最终参照。只传下标给当前视图的时间投影，盲练不拼原日期。
+  function penRows(v,m,stamp,detailed=false) {
+    const e=evidence.compare(v,m);
+    if (!e) return null;
+    const {reference:a,current:b,weaker}=e, up=m.current.dir>0, color=up?'红柱':'绿柱';
+    const rows=[], add=(title,value,kind='')=>rows.push({title,value,kind,pen:m.current});
+    const both=fn=>a?fn(a)+' → '+fn(b):fn(b);
+    const share=x=>Number.isFinite(x.tailShare)?(x.tailShare*100).toFixed(2)+'%':'—';
+    // 笔内指标沿用行情读数，完整面积和分片与手画椭圆共用显示精度。
+    const number=(n,other)=>!detailed || (n!==other && fmt(n)===fmt(other))?macd(n,other):fmt(n);
+    const values=(x,y,format=number)=>a?format(x,y)+' → '+format(y,x):format(y);
+    const change=(x,y,relative)=>!Number.isFinite(x)||!Number.isFinite(y)?'':
+      relative?(x>0?pct(y/x-1,detailed?2:1):''):'Δ '+sign(y-x);
+    function metric(key,label,relative=false) {
+      const x=a?.[key],y=b[key],delta=change(x,y,relative),hit=weaker[key];
+      add(label+(hit===true?' ✓':hit===false?' ×':''),values(x,y)+(delta?'  '+delta:''),hit?'ch-hit':'');
+    }
+    metric('area',color+'面积',true);
+    metric('dif','终点 DIF');
+    metric('difPeak',up?'DIF 峰值':'DIF 谷值');
+    metric('histPeak',color+'峰值',true);
+    add('跨度 / '+color+'数',both(x=>x.span+' / '+(x.count??'—'))+' 根','ch-aux');
+    if (e.comparable) {
+      add('完整柱群',values(a.fullArea,b.fullArea,formatArea)+'  '+change(a.fullArea,b.fullArea,true));
+      add('终点后占比',both(share));
+      add('柱群收完',stamp(e.closedAt));
+    } else {
+      for (const x of [a,b]) if (x) {
+        const label='笔'+x.pen.number+' 柱群';
+        if (x.state==='ready') {
+          add(label,formatArea(x.fullArea)+(detailed?' · 终点后占比 '+share(x):''));
+        } else {
+          const shared=x.sharedWith.length?' · 与笔'+x.sharedWith.join('、')+'共用':'';
+          const observed=Number.isFinite(x.observedArea)?' · 已计 '+formatArea(x.observedArea):'';
+          add(label,x.status+shared+observed);
+        }
+      }
+    }
+    if (detailed) for (const x of [a,b]) {
+      if (!x?.waves.length) continue;
+      for (const [i,w] of x.waves.entries()) {
+        add('笔'+x.pen.number+' · 第'+(i+1)+'片',stamp(w.first)+' → '+stamp(w.last),'ch-aux');
+        const full=w.state==='ready' && w.owners.length===1;
+        add(full?'笔内 / 整片':'笔内贡献',formatArea(w.insideArea)+(full?' / '+formatArea(w.area):''));
+      }
+    }
+    return {rows,suffix:e.suffix,peakWeaker:weaker.difPeak || weaker.histPeak};
+  }
+
+  function describe(v,idx,blind,selected) {
     const {line,result:r,bars}=v,show=line.show,map=v.map || (i=>i);
     const spans=(i,j)=>map(i)<=idx && idx<=map(j);
     const covers=u=>spans(u.start.i,u.end.i);
@@ -23,13 +75,24 @@
     const row=(title,value='',kind='',color)=>rows.push({title,value,kind,color});
     const pens=r.pens.filter(covers);
     const signals=show.signals?r.signals.filter(s=>covers(s.current)):[];
+    // 同一端点可能同时落在前后两笔上，复盘时让选中的笔先显示。
+    if (selected) {
+      pens.sort((a,b)=>Number(b===selected)-Number(a===selected));
+      signals.sort((a,b)=>Number(b.current===selected)-Number(a.current===selected));
+    }
     const confirmed=signals.filter(s=>s.confirmed && Number.isInteger(s.confirmedAt));
     const confirmation=s=>!blind && s.confirmedTime ? s.confirmedTime : stamp(s.confirmedAt);
     const sameTime=confirmed.length>1 && confirmed.every(s=>confirmation(s)===confirmation(confirmed[0]));
     const compare=(m,s)=>{
       const u=m.current, ref=m.reference;
       const area=u.dir>0?'红柱面积':'绿柱面积';
+      const details=(!s || s.unit==='pen') && penRows(v,m,stamp);
       if (!ref) {
+        if (details) {
+          row('无参照',bars[u.end.i]?.macd_pending?'MACD 待更新':'');
+          rows.push(...details.rows);
+          return;
+        }
         row('无参照 · '+area+' '+macd(m.area),'终点 DIF '+macd(m.dif));
         return;
       }
@@ -41,14 +104,20 @@
       } else if (bars[u.end.i]?.macd_pending) verdict='MACD 待更新';
       else if (!u.confirmed) verdict='待确认';
       else if ((u.end.p-ref.end.p)*u.dir<=0) verdict=u.dir>0?'未创新高':'未创新低';
-      else verdict=m.area==null || !(m.referenceArea>0) || m.dif==null || m.referenceDif==null?'指标不全':'无背离';
+      else if (m.area==null || !(m.referenceArea>0) || m.dif==null || m.referenceDif==null) verdict='指标不全';
+      else verdict=details?.peakWeaker?'仅峰值走弱':'无背离';
       const unit=s?unitName(s):'笔';
-      row((s && s.unit!=='pen'?unit+u.number+' ':'')+'对比'+unit+ref.number,verdict,s?'signal':'');
-      const pct=s && Number.isFinite(s.shrink)?'  '+(s.shrink>0?'−':s.shrink<0?'+':'')+(Math.abs(s.shrink)*100).toFixed(1)+'%':'';
-      row(area+(s?.kind==='estimate'?'预估':''),pair(m.referenceArea,m.estimatedArea??m.area)+pct);
-      const delta=Number.isFinite(m.dif) && Number.isFinite(m.referenceDif)?m.dif-m.referenceDif:null;
-      const change=delta==null?'':'  Δ '+(delta>0?'+':'')+macd(delta);
-      row('终点 DIF',pair(m.referenceDif,m.dif)+change);
+      row((s && s.unit!=='pen'?unit+u.number+' ':'')+'对比'+unit+ref.number,verdict+(details?.suffix||''),s?'signal':'');
+      if (!details || s?.kind==='estimate') {
+        const percent=s && Number.isFinite(s.shrink)?'  '+pct(-s.shrink,1):'';
+        row(area+(s?.kind==='estimate'?'预估':''),pair(m.referenceArea,m.estimatedArea??m.area)+percent);
+      }
+      if (details) rows.push(...details.rows);
+      else {
+        const delta=Number.isFinite(m.dif) && Number.isFinite(m.referenceDif)?m.dif-m.referenceDif:null;
+        const change=delta==null?'':'  Δ '+(delta>0?'+':'')+macd(delta);
+        row('终点 DIF',pair(m.referenceDif,m.dif)+change);
+      }
       if (!sameTime && s?.confirmed && Number.isInteger(s.confirmedAt)) row('信号确认于',confirmation(s));
     };
     const penTitle=p=>{
@@ -97,18 +166,21 @@
     return rows;
   }
 
-  function format(views,idx,{plain=false,blind=false}={}) {
+  function format(views,idx,{plain=false,blind=false,focus,maxLines=Infinity}={}) {
     const blocks=[];
     let count=0;
     for (const v of views) {
       count++;
       if (v.line.hidden) continue;
-      const rows=describe(v,idx,blind);
+      const selected=plain && focus?.view===v ? focus.item.current || focus.item : null;
+      const rows=describe(v,idx,blind,selected);
       if (!rows.length) continue;
       const heading='缠论 #'+(v.ordinal||count)+' · '+(v.line.rule==='old'?'老笔':'新笔')+
         (v.missing?' · 历史不足':v.frozen?' · 冻结':'');
       if (plain) {
-        blocks.push([heading,...rows.map(r=>[r.title,r.value].filter(Boolean).join('  '))].join('\n'));
+        const block=[{title:heading},...rows];
+        if (selected && rows.some(r=>r.pen===selected)) blocks.unshift(block);
+        else blocks.push(block);
         continue;
       }
       const color=/^#[0-9a-f]{6}$/i.test(v.line.color)?v.line.color:'currentColor';
@@ -117,7 +189,16 @@
           (/^#[0-9a-f]{6}$/i.test(r.color)?'<i style="--ch-box:'+r.color+'"></i>':'')+esc(r.title)+'</span>'+
           (r.value?'<b>'+esc(r.value)+'</b>':'')+'</div>').join('')+'</div>');
     }
-    return blocks.join(plain?'\n':'');
+    if (!plain) return blocks.join('');
+    // 复盘画布提示不能滚动。高度不足时先收起其它笔的四项明细，保留对比结论。
+    let lines=blocks.flat();
+    const first=lines.length>maxLines && lines.find(r=>r.pen)?.pen;
+    if (first) {
+      const concise=lines.filter(r=>!r.pen || r.pen===first);
+      lines=concise.slice(0,Math.max(0,maxLines-1));
+      lines.push({title:concise.length>lines.length?'… 更多内容已折叠':'… 其他笔明细已折叠'});
+    }
+    return lines.map(r=>[r.title,r.value].filter(Boolean).join('  ')).join('\n');
   }
-  root.ChanTooltip={format};
+  root.ChanTooltip={format,penRows};
 })(globalThis);

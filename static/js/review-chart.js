@@ -18,7 +18,8 @@
   function create(el, readout, onView, macdTip) {
     const stage = el.parentElement;
     const chanCanvas=document.getElementById('review-chan');
-    let chanViews=[], regions=[], macdBars, macdGrid;
+    let chanViews=[], regions=[], macdBars, macdGrid, redrawChan;
+    const selection={hits:[],focus:null};
     let ec, image, imageCanvas, frame, doc, secret, period, bars=[], values={}, offset=0, span=155, first=0;
     let zoom=1, dx=0, dy=0, slots, step, hiddenLeft=0, axes=[];
     function background() {
@@ -63,6 +64,7 @@
       // 批注、样式等修改不重算行情。增删、拖动、显隐或撤销中枢时仅重判笔参照。
       if (JSON.stringify(next)===JSON.stringify(regions)) return;
       regions=next;
+      selection.focus=null;
       for (const v of chanViews) ChanLines.applyPivots(v,regions);
       render();
     }
@@ -125,6 +127,8 @@
     }
     function render() {
       const w=el.clientWidth, h=el.clientHeight;
+      redrawChan=null;
+      selection.hits=[];
       macdGrid=null;
       if (!doc || !w || !h) return;
       if (chanCanvas) chanCanvas.hidden=true;
@@ -284,22 +288,27 @@
               for (const p of items) if (/^[+-]\d+ATR$/.test(p.seriesName))
                 lines.push(p.seriesName+'   '+price(p.value));
             }
+            const circles=enabled.macd && (!axis || subs[axis-1]==='macd') && macdTip?.(index);
             if (!axis && chanViews.length) {
-              const detail=globalThis.ChanTooltip?.format(chanViews,index,{plain:true,blind:secret});
+              const reserved=lines.length+(circles?circles.split('\n').length:0);
+              const maxLines=Math.max(1,Math.floor((h-24)/16)-reserved);
+              const detail=globalThis.ChanTooltip?.format(chanViews,index,
+                {plain:true,blind:secret,focus:selection.focus,maxLines});
               if (detail) lines.push(detail);
             }
-            if (enabled.macd && (!axis || subs[axis-1]==='macd')) {
-              const detail=macdTip?.(index);
-              if (detail) lines.push(detail);
-            }
+            if (circles) lines.push(circles);
             return lines.join('\n');
           }},axisPointer:{link:[{xAxisIndex:'all'}]}},{notMerge:true,silent:true});
-      if (chanCanvas) ChanReview.draw(chanCanvas,chanViews,ec,grid,subs,first,step,w,h,
-        {bg:panel,text:color('text'),up:color('up-text')||up,down:color('down-text')||down});
+      if (chanCanvas) {
+        const colors={bg:panel,text:color('text'),up:color('up-text')||up,down:color('down-text')||down};
+        redrawChan=()=>ChanReview.draw(chanCanvas,chanViews,ec,grid,subs,first,step,w,h,colors,selection);
+        redrawChan();
+      }
       quote(bars.length-1);
       onView();
     }
     function set(data, view, target, hide, img, reset, pivots=[]) {
+      selection.focus=null;
       doc=data; secret=hide; period=target; image=img;
       bars=view?.bars || []; values=view?.values || {};
       macdBars=null;
@@ -334,7 +343,8 @@
       if (!image && !bars.length) return;
       fingers.set(e.pointerId,{x:e.clientX,y:e.clientY});
       if(fingers.size===2){distance=gap();drag=null;}
-      else drag={x:e.clientX,y:e.clientY,start:offset,dx,dy};
+      else drag={x:e.clientX,y:e.clientY,start:offset,dx,dy,
+        tap:e.button===0 && !image && selection.hits.length ? e.pointerId : null};
     });
     stage.addEventListener('pointermove',e=>{
       if(!fingers.has(e.pointerId)) return;
@@ -342,18 +352,34 @@
       if(fingers.size===2){
         const d=gap();if(Math.abs(d-distance)>5){scale(d/(distance||1));distance=d;}
       } else if(drag && e.buttons) {
+        if (Math.hypot(e.clientX-drag.x,e.clientY-drag.y)>4) drag.tap=null;
         if(image){dx=drag.dx+e.clientX-drag.x;dy=drag.dy+e.clientY-drag.y;}
         else offset=drag.start+Math.round((e.clientX-drag.x)/step);
         render();
       }
     });
     for(const ev of ['pointerup','pointercancel','lostpointercapture']) window.addEventListener(ev,e=>{
+      // 编辑器在捕获阶段已接管画线手势。这里只处理留给图表的轻点，不拦截拖动和缩放。
+      const tap=ev==='pointerup' && drag && drag.tap===e.pointerId && drag.start===offset &&
+        Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<=4;
       fingers.delete(e.pointerId);drag=null;
+      if (!tap || !redrawChan || !selection.hits.length) return;
+      const rect=el.getBoundingClientRect();
+      // 端点允许在视窗外，命中范围必须和主图的画布裁剪范围一致。
+      const x=(e.clientX-rect.left)*el.clientWidth/rect.width;
+      const y=(e.clientY-rect.top)*el.clientHeight/rect.height;
+      const g=selection.grid;
+      const hit=g && x>=g.left && x<=g.right && y>=g.top && y<=g.bottom &&
+        ChanOverlay.hit(selection.hits,x,y,e.pointerType==='touch'?12:5);
+      if (!hit && !selection.focus) return;
+      selection.focus=hit && hit.item!==selection.focus?.item?hit:null;
+      redrawChan();
     },true);
     new ResizeObserver(()=>render()).observe(el);
     function clear() {
       chanViews=[]; regions=[];
-      macdGrid=macdBars=null;
+      selection.focus=null;selection.hits=[];
+      redrawChan=macdGrid=macdBars=null;
       if (chanCanvas) {chanCanvas.hidden=true;chanCanvas.width=0;}
       ec?.dispose();
       if (imageCanvas) { imageCanvas.width=imageCanvas.height=0; imageCanvas.remove(); }

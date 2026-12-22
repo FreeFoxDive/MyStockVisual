@@ -28,8 +28,9 @@
     return -1;
   }
 
-  function measure(bars,first,last,color,problem) {
-    const sign=color==='red'?1:-1;
+  // 椭圆和笔的完整柱群都显示六位有效数字。区间与完整性由各自的调用方决定。
+  const formatArea=v=>v==null?'—':Number(v.toPrecision(6)).toString();
+  function sumSide(bars,first,last,sign) {
     let count=0, sum=0, drift=0, micros=0;
     for (let i=first;i<=last;i++) {
       const h=bars[i].macd_hist;
@@ -47,6 +48,11 @@
       count++;
     }
     if (Number.isSafeInteger(micros)) sum=micros/1e6;
+    return {sum,count};
+  }
+
+  function measure(bars,first,last,color,problem) {
+    const {sum,count}=sumSide(bars,first,last,color==='red'?1:-1);
     const reason=problem || (!count ? empty[color] : !Number.isFinite(sum) ? '数据不足' : '');
     return {area:reason?null:sum, count, refId:null, refArea:null, change:null,
       status:'none', reason, options:[]};
@@ -155,7 +161,7 @@
       for (const color of colors) if (entry.view[color]) compare(entry,color,ordered);
     return entries.map(e=>e.view);
   }
-  const api={slot,indexOf,analyze,historyTarget,Store};
+  const api={slot,indexOf,analyze,historyTarget,sumSide,formatArea,Store};
   if (node) module.exports=api;
   else root.MacdEllipses=api;
 })(globalThis);

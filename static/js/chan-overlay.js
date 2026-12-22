@@ -2,9 +2,12 @@
 (function(root) {
   'use strict';
   const lines=typeof module!=='undefined' ? require('./chan-lines.js') : root.ChanLines;
+  const evidence=typeof module!=='undefined' ? require('./chan-macd-evidence.js') : root.ChanMacdEvidence;
   const clamp=(x,lo,hi)=>Math.max(lo,Math.min(x,hi));
   const levelName=n=>n===0?'笔重叠':n===1?'基础中枢':'上'+(n-1)+'级中枢';
-  const signalName=s=>({estimate:'预',double:'双',area:'积',dif:'DIF'})[s.kind];
+  const signalTypes={estimate:'预',double:'双',area:'积',dif:'DIF'};
+  const suffix=(s,v)=>v && s.unit==='pen' && s.confirmed ? evidence.suffix(v,s) : '';
+  const signalName=(s,v)=>signalTypes[s.kind]+suffix(s,v);
   const fixedColors=['#8798a9','#328ad7','#a76bd5','#cb8032'];
   function levelColor(n) {
     if (fixedColors[n]) return fixedColors[n];
@@ -66,7 +69,12 @@
     const step=Math.abs(P.x(1)-P.x(0)) || 1;
     const shapes=opts.hits, occupied=opts.occupied || [], labels=[];
     const focus=opts.focus;
-    const comparison=show.signals && focus?.kind==='signal' && r.signals.includes(focus.item) ? focus.item : null;
+    const selectedSignal=show.signals && focus?.kind==='signal' && r.signals.includes(focus.item) ? focus.item : null;
+    // 点笔也联动副图。只读取当前视图最终参照，主图仍按原来的笔选中样式绘制。
+    const reading=opts.macd && show.pens && show.signals && focus?.kind==='pen' &&
+      r.comparisons?.[focus.item.number-1];
+    const comparison=selectedSignal || (reading?.reference && reading.current===focus.item ?
+      r.signals.find(s=>s.unit==='pen' && s.current===reading.current) || reading : null);
     const referenceColor=color==='#9870dd'?'#109bba':'#9870dd';
     const spans=comparison ? [[comparison.reference,referenceColor],[comparison.current,color]] : [];
     const add=(kind,item,X,Y,X2=X,Y2=Y,bias=0,box=false,arc=null)=>{
@@ -164,12 +172,13 @@
             Math.max(X,marker.X)+12,Math.max(apex,Y)+3]);
         }
         const marker=at.get(key), group=groups.get(s);
-        const chosen=s===comparison, pending=s.kind==='estimate';
+        const chosen=s===selectedSignal, pending=s.kind==='estimate';
         const old=!pending && group && group.findLast(m=>m.confirmed)!==s;
         const u=s.unit==='segment' ? (s.level>1?'上'+(s.level-1):'')+'段' : '笔';
         const n=show.numbers && opts.numbers!==false ? number : '';
-        const name=signalName(s);
-        marker.badges.push({s,chosen,pending,old,full:u+n+'·'+name,short:u+name});
+        const name=signalTypes[s.kind], plus=suffix(s,v);
+        const extra=plus ? Math.ceil(c.measureText(plus).width)+1 : 0;
+        marker.badges.push({s,chosen,pending,old,full:u+n+'·'+name,short:u+name,plus,extra});
         marker.priority=Math.max(marker.priority,chosen?3:old?0:pending?1:2);
       }
       markers.sort((a,b)=>b.priority-a.priority);
@@ -177,7 +186,7 @@
         badges.sort((a,b)=>a.s.level-b.s.level);
         // 贴边先侧移保留全签。窄屏再缩短或换行，连短签也放不下时保留弧线和命中。
         for (const format of ['full','short']) {
-          const widths=badges.map(b=>Math.ceil(c.measureText(b[format]).width)+10);
+          const widths=badges.map(b=>Math.ceil(c.measureText(b[format]).width)+10+b.extra);
           const w=widths.reduce((a,b)=>a+b+4,-4);
           if (w>right-left-4) continue;
           const l=clamp(X-w/2,left+2,right-w-2), t=apex-dir*13-9;
@@ -276,7 +285,7 @@
       const X=x(turn.i),Y=y(isTop?bar.high:bar.low)+(isTop?-1:1)*(turn.kind==='dif'?33:20);
       tag((turn.kind==='dif'?'DIF':'柱')+(isTop?'峰':'谷'),X,Y,opts.text,'turn',turn);
     }
-    if (comparison) {
+    if (selectedSignal) {
       for (const [u,tint] of spans) {
         const prior=u===comparison.reference, X=x(u.end.i), Y=y(u.end.p);
         unit(u,'focus',tint,3.5,prior || !u.confirmed ? [5,3] : [],false);
@@ -318,7 +327,7 @@
     // 几何图元先画完，防止高级别边框或后续线段穿过已排好的文字。
     for (const {text,ink,l,t,w,opacity,badge} of labels) {
       if (badge) {
-        const {s,chosen,old,pending}=badge;
+        const {s,chosen,old,pending,plus,extra}=badge;
         const muted=old && !chosen;
         const solid=!pending && !old && (chosen || s.unit!=='segment');
         c.save();c.globalAlpha=alpha;
@@ -332,7 +341,8 @@
         }
         if (!muted) c.font='bold 11px "Microsoft YaHei", sans-serif';
         c.globalAlpha=alpha*(muted ? .8 : 1);
-        c.fillStyle=solid?opts.bg:ink;c.textAlign='center';c.fillText(text,l+w/2,t+9);
+        c.fillStyle=solid?opts.bg:ink;c.textAlign='center';c.fillText(text,l+(w-extra)/2,t+9);
+        if (plus) c.fillText(plus,l+w-5-extra/2,t+8);
         c.restore();
         continue;
       }
@@ -367,6 +377,22 @@
         }
       }
       c.globalAlpha=alpha;
+      // 完整同向柱群以峰外横括线标出。仅随选择临时绘制，不生成椭圆或命中区。
+      if (comparison && (comparison.unit==='pen' || comparison===reading)) {
+        const pair=evidence.compare(v,comparison);
+        if (pair?.comparable) for (const [u,tint] of spans) {
+          const prior=u===comparison.reference, side=prior?pair.reference:pair.current;
+          for (const {first,last,peak} of side.waves) {
+            const a=x(first)-step*.4, b=x(last)+step*.4;
+            if (!inX(a,b)) continue;
+            const yPeak=pane.y(u.dir*peak);
+            if (!Number.isFinite(yPeak)) continue;
+            const h=clamp(yPeak-u.dir*5,pane.top+2,pane.bottom-5);
+            stroke(a,h,b,h,tint,1.6,prior?[4,3]:[]);
+            for (const edge of [a,b]) stroke(edge,h,edge,h+u.dir*4,tint,1.6);
+          }
+        }
+      }
       if (show.turns) for (const t of r.turns) {
         if (t.i<r.start||!inX(x(t.i))||(t.kind==='dif'&&!opts.selected)) continue;
         const Y=pane.y(t.value);

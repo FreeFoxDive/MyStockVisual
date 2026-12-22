@@ -106,7 +106,8 @@
     }
     return views;
   }
-  function draw(canvas,views,ec,grid,subs,first,step,w,h,colors) {
+  function draw(canvas,views,ec,grid,subs,first,step,w,h,colors,selection) {
+    if (selection) selection.hits=[];
     canvas.hidden=!views.length;
     if (canvas.hidden) return;
     const scale=Math.min(3,devicePixelRatio||1);
@@ -117,8 +118,22 @@
     const P={grid:{left:main.left,right:w-main.right,top:main.top,bottom:main.top+main.height},
       x:i=>main.left+(i-first+.5)*step,y:p=>ec.convertToPixel({yAxisIndex:0},p)};
     const macd=ma?{top:grid[ma].top,bottom:grid[ma].top+grid[ma].height,y:v=>ec.convertToPixel({yAxisIndex:ma},v)}:null;
+    if (selection) selection.grid=P.grid;
     const occupied=[];
-    for (const v of views) ChanOverlay.paint(c,P,v,{...colors,macd,occupied});
+    for (const v of views) {
+      const hits=selection && macd && v.line.show.signals ? [] : null;
+      const focus=selection?.focus?.view===v ? selection.focus : null;
+      ChanOverlay.paint(c,P,v,{...colors,macd,occupied,hits,focus});
+      if (!hits) continue;
+      // 多条来源线可能没有 id 或复用相同笔号，临时命中只关联本帧的视图。
+      for (const hit of hits) {
+        if ((hit.kind==='signal' && hit.item.unit==='pen') ||
+            (hit.kind==='pen' && v.result.comparisons[hit.item.number-1]?.reference)) {
+          hit.view=v;
+          selection.hits.push(hit);
+        }
+      }
+    }
   }
   root.ChanReview={build,draw};
 })(globalThis);

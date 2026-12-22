@@ -4741,8 +4741,21 @@ def save_drawing_drill(user_id, symbol, source_period, key, revision, first, las
 
 # ── 趋势线监控 (配置存 chart_drawings JSON 的 monitor 字段, 这里只管状态) ──
 
-_MONITORABLE_LINE_TYPES = ("trend", "ray", "hline")
-_MONITORABLE_PERIODS = ("1d", "1w", "1M")
+def line_monitor_name(value):
+    """兼容历史画线的非字符串名称，按未命名展示，保留原监控条件。"""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def line_monitor_adjust(period, line_type, adjust):
+    """监控列表、开关和告警共用的复权口径。返回 None 表示不支持该周期与线型。"""
+    if period in ("1d", "1w", "1M") and line_type in ("trend", "ray", "hline"):
+        return adjust if adjust in ("forward", "hfq", "none") else "forward"
+    if line_type == "hline":
+        # market 引用 trades，按需读取看盘页支持的分钟周期。分钟 K 固定前复权。
+        from market import MINUTE_PERIODS
+        if period in MINUTE_PERIODS:
+            return "forward"
+    return None
 
 
 def list_chart_drawing_rows():
@@ -4789,7 +4802,8 @@ def list_trendline_monitors(user_id):
             mon = d.get("monitor")
             if not isinstance(mon, dict) or not mon.get("enabled"):
                 continue
-            if d.get("type") not in _MONITORABLE_LINE_TYPES:
+            adjust = line_monitor_adjust(r["period"], d.get("type"), mon.get("adjust"))
+            if adjust is None:
                 continue
             try:
                 pct = float(mon.get("pct"))
@@ -4800,11 +4814,11 @@ def list_trendline_monitors(user_id):
                 "drawing_id": did,
                 "symbol": r["symbol"],
                 "period": r["period"],
-                "name": (d.get("name") or "").strip(),
+                "name": line_monitor_name(d.get("name")),
                 "line_type": d["type"],
                 "pct": pct,
                 "dir": "up" if mon.get("dir") == "up" else "down",
-                "adjust": mon.get("adjust") if mon.get("adjust") in ("forward", "hfq", "none") else "forward",
+                "adjust": adjust,
                 "last_fired_at": state.get(did),
             })
     return out
@@ -4841,6 +4855,10 @@ def set_trendline_monitor_enabled(user_id, drawing_id, enabled):
                     break
             if target is None:
                 continue
+            # 旧数据里不支持的线仍允许停用，不能重新开启无效监控。
+            if enabled and line_monitor_adjust(
+                    row["period"], target.get("type"), target["monitor"].get("adjust")) is None:
+                return False, None, None
             target["monitor"]["enabled"] = bool(enabled)
             # monitor._load_line_monitors 以 (user, symbol, period)+updated_at 做缓存,
             # _now_iso() 精度只到秒, 同秒写入不会失效; 这里保证 updated_at 严格递增。

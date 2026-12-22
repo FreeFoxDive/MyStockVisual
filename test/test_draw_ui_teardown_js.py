@@ -42,16 +42,18 @@ def _extract_fn(src: str, name: str) -> str:
     raise AssertionError(f"function {name} 大括号不配对")
 
 
-_EXTRACT = [
+_MENU_FUNCTIONS = [
     "getSelected", "hideMonitorInput", "hideSuggestBox", "hideDrawMenu",
     "clampDrawChrome", "drawChromeHits", "placeDrawChrome", "drawChromeBounds",
     "_chromePts", "drawAvoidRect", "polyContinuationEndpoint", "polyContinuationPoints",
-    "rectangleSourcePeriod", "positionDrawMenu", "positionSuggestBox", "showDrawMenu",
+    "rectangleSourcePeriod", "positionDrawMenu", "positionSuggestBox", "showDrawMenu", "lineMonitorAdjust",
     "selectDrawing", "clearSelectedSegment",
-    "runSuggest", "deleteSelectedDrawing", "drawUndo", "onPaletteAction",
-    "adoptSuggest", "pendingDrawingWrites", "readDrawingSnapshot", "loadDrawings",
     # selectDrawing 会顺带重算拖拽平移锁 (真身, 别用桩: 见 test_draw_pan_lock_js.py)
     "drawPanLocked", "applyDrawPanLock",
+]
+_EXTRACT = _MENU_FUNCTIONS + [
+    "runSuggest", "deleteSelectedDrawing", "drawUndo", "onPaletteAction",
+    "adoptSuggest", "pendingDrawingWrites", "readDrawingSnapshot", "loadDrawings",
     "cancelDrawGesture", "cancelHiddenPolyDrag", "onDrawMouseUp",
 ]
 
@@ -189,6 +191,46 @@ class UiTeardownBehaviorTest(unittest.TestCase):
         self.assertEqual(step["monitor"], "none", f"{msg}: 监控输入框残留")
         self.assertEqual(step["suggest"], "none", f"{msg}: 修正建议浮框残留")
         self.assertEqual(step["price"], "none", f"{msg}: 数值框残留")
+
+    def test_line_monitor_periods_and_adjust(self):
+        constants = ("MINUTE_PERIODS", "TL_TYPE_NAMES", "TL_DIR_LABELS", "ADJUST_LABELS")
+        functions = _MENU_FUNCTIONS + ["openMonitorInput", "saveMonitorInput", "defaultMonitorPct"]
+        script = "\n".join(re.search(rf"^const {name} = .+;$", self.src, re.M)[0] for name in constants)
+        script += "\n" + "\n".join(_extract_fn(self.src, name) for name in functions) + "\n" + _HARNESS
+        run_node(script + r"""
+const assert = require('node:assert/strict');
+el('dmi-name').focus = () => {};
+STATE.adjust = 'hfq';  // 切换周期时日线复权选项可能暂未同步
+const minutes = ['1m','5m','15m','30m','60m'];
+for (const period of [...minutes,'1d','1w','1M','intraday','2m']) {
+  STATE.period = period;
+  const daily = ['1d','1w','1M'].includes(period);
+  for (const type of ['hline','trend','ray']) {
+    const id = period + type;
+    const d = type === 'hline' ? hline(id) : {...trend(id), type};
+    STATE.draw.drawings = [d];
+    selectDrawing(id);
+    const allowed = daily || (type === 'hline' && minutes.includes(period));
+    assert.equal(el('dm-monitor').style.display !== 'none', allowed, id);
+    openMonitorInput(d);
+    assert.equal(el('draw-monitor-input').style.display === 'block', allowed, id);
+    el('dmi-name').value = '阻力';
+    el('dmi-dir').value = 'up';
+    el('dmi-pct').value = '0.5';
+    saveMonitorInput(d);
+    if (!allowed) { assert.equal(d.monitor, undefined, id); continue; }
+    assert.equal(el('dmi-type').textContent, TL_TYPE_NAMES[type]);
+    assert.equal(el('dmi-adjust').textContent, daily ? '· 后复权' : '· 前复权');
+    assert.deepEqual(d.monitor, {enabled:true, pct:0.5, dir:'up', adjust:daily ? 'hfq' : 'forward'});
+    assert.equal(el('dm-monitor').textContent, '🔔监控中');
+    openMonitorInput(d);
+    assert.equal(el('dmi-stop').style.display, '');
+    assert.equal(el('dmi-dir').value, 'up');
+    assert.equal(el('dmi-pct').value, 0.5);
+    hideMonitorInput();
+  }
+}
+""", "[]")
 
     def test_delete_takes_down_dependent_controls(self):
         out = self._run([["add", "d1"], ["select", "d1"], ["delete"]])
