@@ -487,6 +487,7 @@ const document = {
 const label = document.getElementById('alert-symbol');
 const prices = document.getElementById('alerts-list');
 const trendlines = document.getElementById('tl-list');
+const emptyMonitorHint = /选中水平线.*监控/;
 const modal = document.getElementById('alerts-modal');
 const VisualDialog = {
   open: () => { modal.open = true; },
@@ -553,10 +554,13 @@ STATE.symbol = '600000.SH';
 refreshSymbolPanels();
 finishLists(pending.splice(0), alerts, monitors);
 await flushRequests();
+assert.match(prices.innerHTML, /暂无预警/);
+assert.match(trendlines.innerHTML, emptyMonitorHint);
+const emptyPrices = prices.innerHTML, emptyTrendlines = trendlines.innerHTML;
 finishLists(lateSwitch, alerts, monitors);
 await flushRequests();
-assert.match(prices.innerHTML, /暂无预警/);
-assert.match(trendlines.innerHTML, /暂无/);
+assert.equal(prices.innerHTML, emptyPrices);
+assert.equal(trendlines.innerHTML, emptyTrendlines);
 
 STATE.symbol = sh;
 const closed = openAlertsModal();
@@ -634,7 +638,7 @@ failedTrend.reject(new Error('offline'));
 await reopened;
 assert.match(prices.innerHTML, /新标的预警/);
 assert.match(trendlines.innerHTML, /加载失败/);
-assert.doesNotMatch(trendlines.innerHTML, /暂无/);
+assert.doesNotMatch(trendlines.innerHTML, emptyMonitorHint);
 """)
 
     def test_price_alert_mutations_reload_filtered_list(self):
