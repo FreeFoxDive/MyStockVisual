@@ -8,6 +8,8 @@ from api import api_bp
 from api.common import _error, _json, _require_user
 import review_history as history
 
+_QUERY_MESSAGES = {reason: reason.value for reason in history.QueryReason}
+
 
 def route(path):
     def decorate(fn):
@@ -23,7 +25,7 @@ def route(path):
             try:
                 result = fn(user["id"], **kwargs)
             except history.Problem as exc:
-                return _error(str(exc), exc.status)
+                return _error(_QUERY_MESSAGES.get(exc.reason, "历史数据查询失败"), exc.status)
             except (OSError, sqlite3.OperationalError):
                 return _error("历史库繁忙或空间不足，稍后可重试", 503)
             response = _json(result, compact=True)

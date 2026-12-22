@@ -156,7 +156,7 @@ class TestReviewHistory(unittest.TestCase):
             self.assertEqual(client.get(path).get_json(),
                              dict(source="weekday", start=None, end=None, days=[]))
 
-    def test_private_api(self):
+    def _private_client(self):
         from flask import Flask, g
         from api import api_bp
         app = Flask(__name__)
@@ -166,7 +166,33 @@ class TestReviewHistory(unittest.TestCase):
         def fake_session():
             g.user = {"id": 1}
 
-        client = app.test_client()
+        return app.test_client()
+
+    def test_query_errors_only_expose_known_messages(self):
+        client = self._private_client()
+        base = "/api/review-history"
+
+        def check(path, status, message):
+            response = client.get(base + path)
+            self.assertEqual(response.status_code, status)
+            self.assertEqual(response.get_json(), {"error": message})
+
+        check("/calendar?start=bad&end=" + DAY, 400, "日期格式应为 YYYY-MM-DD")
+        check("/calendar?start=2007-06-15&end=" + DAY, 400, "起止日期有误，每次最多查询五年")
+        check("/datasets/missing/bars", 404, "没有找到此数据集")
+        key = h.create(1, META)["id"]
+        path = f"/datasets/{key}/bars"
+        check(path, 409, "尚未发布")
+        h.put(1, key, 0, candle(T))
+        h.preview(1, key, 1)
+        h.publish(1, key)
+        check(path + "?after=bad", 400, "分页时间有误")
+        check(path + "?coverage=1&start=2007-06-15", 422, "所选日期没有可读取的记录")
+        with patch.object(h, "datasets", side_effect=h.Problem("internal-db-path", 503)):
+            check("/datasets", 503, "历史数据查询失败")
+
+    def test_private_api(self):
+        client = self._private_client()
         base = "/api/review-history"
         self.assertEqual(client.get(base + "/datasets").get_json(), {"items":[]})
         self.assertFalse((Path(self.temp) / "review_history.sqlite3").exists())

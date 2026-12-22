@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, closing, ExitStack
 from datetime import date, timedelta, datetime, timezone
+from enum import StrEnum
 import hashlib
 import itertools
 import json
@@ -61,9 +62,20 @@ CREATE TABLE IF NOT EXISTS bars(
 """
 
 
+class QueryReason(StrEnum):
+    """Only these query errors are safe to show outside the local importer."""
+    NOT_FOUND = "没有找到此数据集"
+    INVALID_DATE = "日期格式应为 YYYY-MM-DD"
+    INVALID_RANGE = "起止日期有误，每次最多查询五年"
+    NO_RECORDS = "所选日期没有可读取的记录"
+    UNPUBLISHED = "尚未发布"
+    INVALID_CURSOR = "分页时间有误"
+
+
 class Problem(Exception):
     def __init__(self, message, status=400):
         self.status = status
+        self.reason = message if isinstance(message, QueryReason) else None
         super().__init__(message)
 
 
@@ -79,7 +91,7 @@ def _read_only(path):
 def db(*, writable=False):
     path = _history_path()
     if not writable and not path.exists():
-        raise Problem("没有找到此数据集", 404)
+        raise Problem(QueryReason.NOT_FOUND, 404)
     with closing(sqlite3.connect(path, timeout=2) if writable else _read_only(path)) as con:
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA foreign_keys=ON")
@@ -147,13 +159,13 @@ def _day(value):
             return d
     except (TypeError, ValueError):
         pass
-    raise Problem("日期格式应为 YYYY-MM-DD")
+    raise Problem(QueryReason.INVALID_DATE)
 
 
 def _bounds(start, end):
     first, last = _day(start), _day(end)
     if not 0 <= (last - first).days <= 366 * 5:
-        raise Problem("起止日期有误，每次最多查询五年")
+        raise Problem(QueryReason.INVALID_RANGE)
     return first, last
 
 
@@ -180,7 +192,7 @@ def calendar(start, end):
 def _get(con, owner, key):
     row = con.execute("SELECT * FROM datasets WHERE id=? AND owner=?", (key, owner)).fetchone()
     if not row:
-        raise Problem("没有找到此数据集", 404)
+        raise Problem(QueryReason.NOT_FOUND, 404)
     return row
 
 
@@ -316,7 +328,7 @@ def _coverage(con, item, start, end):
                          FROM bars WHERE dataset=? AND t>=? AND t<? GROUP BY day ORDER BY day""",
                          (item["id"], _stamp(first), _stamp(last) + DAY)).fetchall()
     if not counts:
-        raise Problem("所选日期没有可读取的记录", 422)
+        raise Problem(QueryReason.NO_RECORDS, 422)
     observed = {_time(r[0])[:10]: r[1] - r[2] for r in counts}
     expected = 240 // int(item["period"][:-1])
     return dict(first=_time(counts[0][3]), last=_time(counts[-1][4]),
@@ -375,7 +387,7 @@ def read(owner, key, params):
         con.execute("BEGIN")
         item = _get(con, owner, key)
         if item["state"] != "published":
-            raise Problem("尚未发布", 409)
+            raise Problem(QueryReason.UNPUBLISHED, 409)
         start, end = params.get("start", item["start"]), params.get("end", item["end"])
         first, last = _bounds(start, end)
         if params.get("coverage") == "1":
@@ -386,7 +398,7 @@ def read(owner, key, params):
             try:
                 ts = datetime.strptime(after, "%Y-%m-%d %H:%M")
             except ValueError:
-                raise Problem("分页时间有误") from None
+                raise Problem(QueryReason.INVALID_CURSOR) from None
             lo = max(lo, _stamp(ts.date()) + ts.hour * 3600 + ts.minute * 60 + 1)
         if params.get("warmup") == "1":
             rows = con.execute("""SELECT * FROM bars WHERE dataset=? AND t<? ORDER BY t DESC LIMIT 250""",

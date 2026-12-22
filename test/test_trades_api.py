@@ -104,6 +104,20 @@ class TradesApiTest(unittest.TestCase):
         self.assertEqual(r.get_json()["error"], "缺少股票代码")
         self._assert_no_exception_leak(r)
 
+    def test_financing_rate_errors_use_only_validation_messages(self):
+        leg = dict(side="buy", date="2026-01-09", price=10, quantity=100, financing_rate=-1)
+        single = self._create(financing_rate="bad")
+        batch = self._create(type="batch", legs=[leg])
+        self.assertEqual(single.status_code, 400)
+        self.assertEqual(single.get_json(), {"error": "融资年利率无效"})
+        self.assertEqual(batch.status_code, 400)
+        self.assertEqual(batch.get_json(), {"error": "第1笔融资年利率须为非负有限数"})
+
+        with mock.patch("trades._financing_rate", side_effect=ValueError("internal-db-path")):
+            for response in (self._create(financing_rate=0), self._create(type="batch", legs=[leg])):
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.get_json(), {"error": "交易数据无效"})
+
     def test_financing_rate_snapshot_and_conversion(self):
         headers = self._csrf(self.client)
         initial = self.client.get("/api/fees").get_json()["fees"]

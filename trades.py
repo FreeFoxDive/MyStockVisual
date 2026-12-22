@@ -694,14 +694,14 @@ def _calc_side_fees(symbol, side, price, quantity, fees):
 
 
 def _financing_rate(value):
-    """交易表用 NULL 区分自有资金，0% 仍算融资买入。账户默认值必须为数值。"""
+    """返回 (利率, 校验文案)。交易表用 NULL 区分自有资金，0% 仍算融资买入。"""
     try:
         rate = float(value)
     except (TypeError, ValueError, OverflowError):
-        raise ValueError("融资年利率无效") from None
+        return None, "融资年利率无效"
     if isinstance(value, bool) or not math.isfinite(rate) or rate < 0:
-        raise ValueError("融资年利率须为非负有限数")
-    return rate
+        return None, "融资年利率须为非负有限数"
+    return rate, None
 
 
 def _clean_fees(config):
@@ -726,7 +726,10 @@ def _clean_fees(config):
 
     clean = {}
     if "financing_rate" in config:
-        clean["financing_rate"] = _financing_rate(config["financing_rate"])
+        rate, err = _financing_rate(config["financing_rate"])
+        if err:
+            raise ValueError(err)
+        clean["financing_rate"] = rate
     for key in ("commission_rate_stock", "commission_rate_etf", "commission_rate_hk",
                 "stamp_duty_rate", "transfer_fee_rate"):
         v = _num(key)
@@ -2184,10 +2187,9 @@ def _clean_batch(data, existing=None, *, weekly=False):
         if rate is not None:
             if side != "buy":
                 return None, f"第{leg_no}笔卖出不能设置融资年利率"
-            try:
-                rate = _financing_rate(rate)
-            except ValueError as exc:
-                return None, f"第{leg_no}笔{exc}"
+            rate, err = _financing_rate(rate)
+            if err:
+                return None, f"第{leg_no}笔{err}"
         if side == "buy":
             has_buy = True
         legs.append({
@@ -2324,10 +2326,9 @@ def _clean(data, existing=None, *, user_id=None):
 
     rate = merged.get("financing_rate")
     if rate is not None:
-        try:
-            rate = _financing_rate(rate)
-        except ValueError as exc:
-            return None, str(exc)
+        rate, err = _financing_rate(rate)
+        if err:
+            return None, err
 
     try:
         quantity = int(merged.get("quantity"))
