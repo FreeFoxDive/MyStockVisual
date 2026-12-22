@@ -92,6 +92,23 @@
     }
   }
 
+  function checkChanBoxes(boxes,period) {
+    const invalid='缠论逐框设置无效';
+    const valid=t=>{
+      if (period==='1M') return t.length===7 && time(t+'-01');
+      if (!time(t) || t.length!==(period?.endsWith('m')?16:10)) return false;
+      return period!=='1w' || new Date(t+'T00:00Z').getUTCDay()===1;
+    };
+    check(record(boxes),invalid);
+    for (const [key,style] of Object.entries(boxes)) {
+      const [rule,level,...slots]=key.split('|',6);
+      check(['new','old'].includes(rule) && /^(0|[1-9]\d?)$/.test(level) &&
+        slots.length===3 && slots.every(valid) && slots[0]<slots[1] && slots[1]<slots[2] &&
+        record(style) && Object.keys(style).length && Object.entries(style).every(([k,v])=>
+          k==='hidden'?v===true:k==='color' && text(v,7) && /^#[\da-f]{6}$/i.test(v)),invalid);
+    }
+  }
+
   function checkMacd(o, image) {
     check(!image && o.id!=='@missing' && periods.has(o.period) &&
       ['range','wave','both'].includes(o.mode) && ['red','green'].includes(o.color) &&
@@ -157,7 +174,8 @@
           (line.partialFrom===undefined || (time(line.partialFrom) && time(line.until) && line.partialFrom<=line.until)) &&
           (line.macdPending===undefined || (line.macdPending===true && !!line.partialFrom)) &&
           ['old','new'].includes(line.rule) && Object.keys(line).every(k=>
-            ['start','until','partialFrom','macdPending','missingRanges','frozenGaps','frozenMinutes','frozenBars','rule','color','width','levels','show'].includes(k)), '缠论折线设置无效');
+            ['start','until','partialFrom','macdPending','missingRanges','frozenGaps','frozenMinutes','frozenBars','rule','color','width','levels','show','boxes'].includes(k)), '缠论折线设置无效');
+        if ('boxes' in line) checkChanBoxes(line.boxes,doc.period);
         if ('frozenGaps' in line) checkFrozenGaps(line,doc.period);
         if ('frozenBars' in line || 'frozenMinutes' in line) checkFrozenBars(line,doc.period);
         if ('missingRanges' in line) {

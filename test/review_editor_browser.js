@@ -198,6 +198,64 @@ ed.setContext({macd:false});
 assert(!ed.macdTip(22) && panel.hidden,'hiding panel clears its overlay and tip');
 ed.destroy();
 
+// 密集柱、裁到图边的区间仍有两个可操作的拉点。以实际画出的坐标模拟拖动。
+{
+  const rows=bars.slice(0,30).map(b=>({...b,macd_hist:-1}));
+  const items=[{id:'pair',mode:'both',color:'green',start:rows[8].time,end:rows[9].time,adjust:'forward',refs:{}}];
+  const grid={left:0,right:180,top:200,bottom:300};
+  let origin=60,step=2,edits=0;
+  const frame={period:'1m',items,adjust:'forward',bars:rows,grid,
+    x:i=>origin+step*i,idx:x=>(x-origin)/step,y:h=>282-h*16};
+  const ctx=document.createElement('canvas').getContext('2d'),points=[],labels=[];
+  ctx.arc=(x,y,r)=>{if(r===4) points.push({x,y});};
+  ctx.fillRect=(x,y,w,h)=>labels.push({x,y,w,h});
+  function refresh(){
+    points.length=labels.length=0;
+    ui.paint(ctx,frame);
+  }
+  const ui=MacdEllipseUI.create({host:stage,commit(next){items[0]=next;edits++;},refresh});
+  ui.select('pair');refresh();
+  function checkPair(){
+    assert(points.length===2 && points[1].x-points[0].x>=24,'distinct handles on dense or clipped bars');
+    for(const {x,y} of points){
+      assert(x>=grid.left+5 && x<=grid.right-5 && y>=grid.top+5 && y<=grid.bottom-5 &&
+        ui.owns(x,y,false,true),'both handles visible and interactive');
+      assert(!labels.some(b=>x+5>b.x && x-5<b.x+b.w && y+5>b.y && y-5<b.y+b.h),'labels avoid handles');
+    }
+  }
+  checkPair();
+  const {x,y}=points[1];
+  ui.down(x,y,false,true);ui.up(x);
+  assert(!edits,'a tap on a displaced handle keeps the actual anchor');
+  ui.down(x,y,false,true);ui.move(x+step);ui.cancel();
+  assert(!edits && items[0].end===rows[9].time,'cancel restores the dense range');
+  ui.down(x,y,false,true);ui.up(x-step);
+  assert(items[0].start===rows[8].time && items[0].end===rows[8].time,'shrink to one bar');
+  checkPair();
+  ui.down(frame.x(8),y,false,true);ui.up(frame.x(10));
+  assert(items[0].start===rows[10].time && items[0].end===rows[10].time,'center still moves the whole ellipse');
+  step=20;origin=-220;
+  items[0].end=rows[13].time;
+  refresh();checkPair();
+  const left=points[0];
+  ui.down(left.x,left.y,false,false);ui.up(left.x+2*step);
+  assert(items[0].start===rows[12].time && items[0].end===rows[13].time,'resize from a clipped start');
+  origin=-70;refresh();checkPair();
+  step=2;origin=-25;
+  frame.palette={left:0,right:44,top:200,bottom:300};
+  refresh();checkPair();
+  assert(points[0].x>frame.palette.right+5,'left handle clears the drawing toolbar');
+  const mid=(points[0].x+points[1].x)/2;
+  assert(ui.down(mid,points[0].y,false,false),'middle gap can move a clipped ellipse');
+  ui.up(mid+step);
+  assert(items[0].start===rows[13].time && items[0].end===rows[14].time,'clipped ellipse keeps its width');
+  items[0].locked=true;refresh();
+  assert(!points.length,'locked annotation has no handles');
+  items[0].locked=false;items[0].mode='wave';refresh();
+  assert(!points.length,'automatic wave has no manual handles');
+  ui.destroy();
+}
+
 // 已保存参照的端点暂缺。看不到 B 圈时仍须暂停比较，不能越过 B 对 A 显示背驰。
 {
   const rows=[5,5,-1,1,1,2,2].map((macd_hist,i)=>({time:'2026-03-09 09:'+(31+i),macd_hist}));

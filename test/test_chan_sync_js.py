@@ -34,6 +34,18 @@ class ChanSyncTest(unittest.TestCase):
     def test_relocate_or_drag_start_after_preview_before_next_paint(self):
         self.check("moveBetweenFrames")
 
+    def test_selected_start_wins_collisions_and_locates_without_edit(self):
+        self.check("startHandle")
+
+    def test_older_start_recovers_from_no_progress_without_reload(self):
+        self.check("startHistory")
+
+    def test_locating_frozen_start_loads_bars_without_changing_snapshot(self):
+        self.check("frozenStart")
+
+    def test_same_price_close_and_waiting_for_next_pen_match_full_replay(self):
+        self.check("nativeCorrections")
+
     def test_freeze_after_edit_remove_or_hide_before_next_paint(self):
         self.check("freezeBetweenFrames")
 

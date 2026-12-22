@@ -6,6 +6,7 @@
 .ch-tip .ch-line:is(.pen,.segment,.center) {color:var(--text);font-weight:600;margin-top:2px}
 .ch-tip .signal b {font-weight:700;color:color-mix(in srgb,#168cba 65%,var(--text))}
 .ch-tip .points {font-size:11.5px}
+.ch-tip .center i {display:inline-block;width:9px;height:9px;margin-right:4px;background:var(--ch-box);border-radius:2px}
 #chan-panel, #chan-back, #chan-state {
   position:absolute; z-index:31; right:12px; top:26px;
   background:var(--bg-panel); color:var(--text); font-size:12px;
@@ -32,7 +33,8 @@
 #chan-panel .ch-space {margin-right:auto}
 #chan-panel .ch-label, #chan-panel summary {font-weight:600}
 #chan-panel summary {cursor:pointer}
-#chan-panel .ch-note {color:var(--text-secondary);font-size:11.5px;overflow-wrap:anywhere}
+#chan-panel .ch-note {color:color-mix(in srgb,var(--text-secondary) 70%,var(--text));font-size:11.5px;overflow-wrap:anywhere}
+#chan-panel .ch-evidence .ch-note {color:color-mix(in srgb,var(--text) 75%,var(--text-secondary));font-size:12px}
 #chan-panel .ch-scope {
   display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;
   position:sticky;top:38px;background:var(--bg-panel);padding:5px 0;
@@ -50,6 +52,11 @@
 #chan-panel .ch-pref .ch-row button:not(.ch-dot)::before {content:"○";margin-right:5px}
 #chan-panel .ch-pref .ch-row button:not(.ch-dot)[aria-pressed=true]::before {content:"●"}
 #chan-panel .ch-rows {margin-top:6px}
+#chan-panel .ch-ink {cursor:pointer;padding-inline:4px}
+#chan-panel .ch-ink input {width:34px;height:28px;padding:1px 3px;cursor:pointer;
+  background:var(--bg-panel);border:1px solid var(--border);border-radius:5px}
+#chan-panel .ch-latest {font-weight:700;box-shadow:inset 0 -2px #109bba}
+#chan-panel .ch-estimate {border-style:dashed}
 #chan-panel .ch-danger {color:var(--up-color)}
 #chan-panel .ch-list {margin-top:6px; max-height:132px;overflow:auto}
 #chan-panel .ch-dot {border-radius:50%;padding:0;width:19px;height:19px;min-height:0;border:3px solid var(--bg-panel)}

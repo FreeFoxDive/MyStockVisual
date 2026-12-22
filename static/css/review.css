@@ -2,12 +2,14 @@
   color-scheme: dark;
   --bg:#0e141d; --panel:#141d29; --panel2:#1b2735; --line:#273647; --text:#e3ebf5; --muted:#96a9bf;
   --accent:#49d7c4; --up:#f86870; --down:#27ba91; --on:#0d2728;
+  --up-text:#ff8689; --down-text:#41d3aa;
   --tint:color-mix(in srgb,var(--accent) 11%,transparent);
   font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif;
 }
 :root[data-theme=light] {
   color-scheme:light; --bg:#f4f6fa; --panel:#fff; --panel2:#eef2f6; --line:#dbe3eb;
   --text:#1b3045; --muted:#5d7185; --accent:#087f77; --up:#dc3545; --down:#00895d; --on:white;
+  --up-text:#bd2333; --down-text:#00734c;
 }
 * {box-sizing:border-box}
 body {margin:0;background:var(--bg);color:var(--text);font-variant-numeric:tabular-nums}

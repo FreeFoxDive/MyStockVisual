@@ -16,9 +16,9 @@ require('../static/js/review-pack.js');
 
 const dates=i=>new Date(Date.UTC(2026,1,1+i)).toISOString().slice(0,10);
 const line=ChanLines.create('first',dates(1),'forward',0);
-function sample() {
+function sample(turns=[14,12,16,13,15,11,14,12,17,14,15,10]) {
   const prices=[11,10];
-  for (const n of [14,12,16,13,15,11,14,12,17,14,15,10]) {
+  for (const n of turns) {
     const a=prices.at(-1);
     for (let i=1;i<=4;i++) prices.push(a+(n-a)*i/4);
   }
@@ -48,6 +48,139 @@ async function captureFrozenFrame(rows,line,snapshot) {
     bars:rows.map(({date,...b})=>({...b,time:date}))};
 }
 const cases={
+  boxIdentity(){
+    const l=ChanLines.effective(line,{overlaps:true});
+    const at=n=>ChanLines.view(l,bars.slice(0,n),'1d');
+    const first=at(14), early=at(31), candidate=at(39), full=at(51);
+    const key=ChanLines.boxKey(early,early.result.overlaps[0]);
+    const center=ChanLines.boxKey(full,full.result.centers[0]);
+    assert.equal(key,ChanLines.boxKey(first,first.result.overlaps[0]));
+    assert.equal(center,ChanLines.boxKey(candidate,candidate.result.centers[0]));
+    assert.equal(center,'new|1|2026-02-02|2026-02-14|2026-02-26');
+    const boxes={[key]:{hidden:true},[center]:{color:'#aCb012'}};
+    early.line=full.line={...l,boxes};
+    assert.ok(ChanLines.boxStyle(early,early.result.overlaps[0]).hidden);
+    assert.ok(!ChanLines.boxStyle(early,early.result.overlaps[1]).hidden);
+    assert.ok(!ChanLines.boxStyle(full,full.result.overlaps[0]).hidden,'同编号换组，不能继承旧框的隐藏');
+    assert.deepEqual(ChanLines.boxStyle(full,full.result.centers[0]),{hidden:false,color:'#aCb012'});
+    const old=ChanLines.view({...l,boxes,rule:'old'},bars,'1d');
+    assert.equal(ChanLines.boxStyle(old,old.result.centers[0]).color,undefined);
+    const prefix=[{...bars[0],date:'2026-01-31'}];
+    const shifted=ChanLines.view({...l,boxes},prefix.concat(bars),'1d');
+    assert.equal(ChanLines.boxKey(shifted,shifted.result.centers[0]),center,'补左侧行情不改变标识');
+    // 10 个线段依次折返，基础枢右沿不断延长，直到出现上一级。
+    const turns=[];
+    for (let i=0;i<10;i++) turns.push(...(i%2?[11.5,14.5,10]:[14.5,11.5,16]));
+    const rows=sample(turns);
+    const before=ChanLines.view(l,rows.slice(0,51),'1d'), after=ChanLines.view(l,rows,'1d');
+    assert.ok(after.result.centers[0].to>before.result.centers[0].to);
+    assert.equal(ChanLines.boxKey(after,after.result.centers[0]),ChanLines.boxKey(before,before.result.centers[0]));
+    assert.equal(ChanLines.boxKey(after,after.result.centers[1]),['new',2,dates(1),dates(37),dates(73)].join('|'));
+    for (const period of ['1w','1M']) {
+      const get=offset=>{
+        const data=bars.map((b,i)=>({...b,date:new Date(period==='1w'?Date.UTC(2026,0,5+7*i+offset):
+          Date.UTC(2026,i,1+offset)).toISOString().slice(0,10)}));
+        const v=ChanLines.view({...l,start:data[1].date},data,period);
+        return ChanLines.boxKey(v,v.result.centers[0]);
+      };
+      assert.equal(get(0),get(4),'周期内换日期标签不换框');
+    }
+  },
+  boxPivots(){
+    // 第 10 笔低于第 8 笔，高于第 6 笔，只有选到第 8 笔为参照才产生面积背离。
+    const data=sample([14,12,16,13,15,11,14,12,17,11.5,15,10]);
+    const v=ChanLines.view(line,data,'1d'), base=v.result;
+    const key=ChanLines.boxKey(v,base.centers[0]);
+    const hidden={...line,boxes:{[key]:{hidden:true,color:'#aabbcc'}}};
+    const pen=n=>v.result.comparisons[n-1];
+    const signal=n=>v.result.signals.find(s=>s.unit==='pen' && s.current.number===n);
+    const show=(l,regions=[])=>{v.line=l; ChanLines.applyPivots(v,regions);};
+    assert.equal(pen(10).reference,null);
+    const snap=ChanLines.snapshot(v);
+    for (const l of [hidden,ChanLines.effective(line,{centers:false}),ChanLines.effective(line,{'level-1':false}),
+      ChanLines.effective({...line,overrides:{'level-1':true}},{centers:false})]) {
+      show(l);
+      assert.equal(pen(10).reference.number,8);
+      assert.equal(signal(10).kind,'area');
+      assert.equal(signal(10).confirmedAt,42);
+      assert.equal(v.result.centers,base.centers);
+      assert.equal(v.result.overlaps,base.overlaps);
+      assert.equal(v.result.signals.at(-1),base.signals.at(-1),'高级别信号不受笔参照变化影响');
+      assert.deepEqual(ChanLines.snapshot(v),snap);
+    }
+    const rect={id:'manual',left:29,right:33,low:10,high:16};
+    show(hidden,[rect]);
+    assert.equal(pen(10).reference.number,6);
+    assert.equal(pen(10).pivotNote,'跳过手动中枢');
+    assert.equal(signal(10),undefined);
+    assert.equal(pen(11).pivotNote,undefined,'隐藏自动中枢引起的参照变化不能标成跳过手动中枢');
+    show(hidden,[]);
+    assert.equal(signal(10).reference.number,8,'删除最后一个手画框不能恢复已隐藏中枢');
+    const seventh={...rect,left:25,right:29};
+    show(line,[seventh]);
+    assert.equal(signal(9).confirmedAt,50);
+    show(hidden,[seventh]);
+    assert.equal(signal(9).reference.number,5);
+    assert.equal(signal(9).confirmedAt,38,'移除自动归属后，确认时间只看剩余证据');
+    show(ChanLines.effective({...line,overrides:{centers:true}},{centers:false}));
+    assert.equal(v.result,base);
+    show({...line,boxes:{[key]:{color:'#faba00'}}});
+    assert.equal(v.result,base,'换色不改变笔比较');
+    assert.equal(ChanLines.view(line,data,'1d').result,base);
+    const split=data.concat(data).map((b,i)=>({...b,date:dates(i),gapBefore:i===data.length}));
+    const gap=ChanLines.view(hidden,split,'1d');
+    ChanLines.applyPivots(gap,[]);
+    assert.equal(gap.result.comparisons[9].reference.number,8);
+    assert.equal(gap.result.comparisons[12].reference,null,'不跨缺口');
+    assert.equal(gap.result.comparisons[21].reference,null,'另一中枢继续有效');
+    // 第 11 笔在手画框内。只有隐藏自动框后，未完成的第 13 笔才能用第 9 笔预估。
+    const rows=sample([14,12,16,13,15,11,14,12,17,14,15,10,18]).slice(0,-1);
+    rows.forEach((b,i)=>{b.macd_hist=i<49 ? .2 : [0,0,.02,.03,.033][i-49];});
+    const live=ChanLines.view(hidden,rows,'1d',true);
+    const manual=[{...rect,left:41,right:45}];
+    ChanLines.applyPivots(live,manual);
+    const estimate=()=>live.result.signals.find(s=>s.kind==='estimate');
+    assert.deepEqual([estimate().reference.number,estimate().current.number,estimate().estimatedArea],[9,13,.166]);
+    live.line=line;
+    ChanLines.applyPivots(live,manual);
+    assert.equal(estimate(),undefined);
+  },
+  async boxReplay(){
+    const period='1m', data=sample().map((b,i)=>({...b,
+      date:new Date(Date.UTC(2026,2,9,9,31+i)).toISOString().slice(0,16).replace('T',' ')}));
+    const l=ChanLines.create('a',data[1].date,'forward',0);
+    const v=ChanLines.view(l,data,period), key=ChanLines.boxKey(v,v.result.centers[0]);
+    const overlap=ChanLines.boxKey(v,v.result.overlaps[0]);
+    l.show.overlaps=true;
+    l.boxes={[key]:{hidden:true},[overlap]:{color:'#125534'}};
+    const frame=await captureFrozenFrame(data,l,ChanLines.snapshot(v));
+    const capture=require('../static/js/review-capture.js');
+    const doc=capture.payload(frame,{start:8,end:50},{draw:true,macd:true});
+    const reopened=await ReviewPack.importPack(await ReviewPack.exportPack(doc));
+    assert.deepEqual(reopened.chanLines[0].boxes,l.boxes);
+    for (const count of [43,31,43]) {
+      const views=ChanReview.build(reopened,reopened.bars.slice(0,count),period);
+      assert.deepEqual(views.map(item=>item.frozen),[true,false]);
+      for (const entry of views) {
+        assert.ok(ChanLines.boxStyle(entry,entry.result.centers[0]).hidden);
+        if (count===43) {
+          assert.equal(entry.result.comparisons[9].reference.number,8);
+          assert.equal(ChanLines.boxStyle(entry,entry.result.overlaps[0]).color,'#125534');
+        }
+      }
+    }
+    const valid=doc.chanLines[0];
+    // 旧包只保存图层显隐。冻结行情与跟踪行情分别使用截取当时的样式。
+    const legacy=doc.chanLines.map(({boxes,...cfg})=>cfg);
+    legacy[0].levels=[1];
+    const old=await ReviewPack.importPack(await ReviewPack.exportPack({...doc,chanLines:legacy}));
+    const [a,b]=ChanReview.build(old,old.bars,period);
+    assert.equal(a.result.comparisons[9].reference.number,8);
+    assert.equal(b.result.comparisons[9].reference,null);
+    for (const boxes of [null,[],{bad:{hidden:true}},{[key]:{}},{[key]:{hidden:false}},
+      {[key]:{color:'red;'}},{[key]:{hidden:true,extra:1}},{[key.replace('09:32','09:99')]:{hidden:true}}])
+      assert.throws(()=>ReviewPack.metadata({...doc,chanLines:[{...valid,boxes}]}),/缠论/);
+  },
   manualPivots(){
     // 第 5 笔高于第 1 笔、低于第 3 笔。参照变化应使面积与 DIF 结论一起改变。
     for (const d of [1,-1]) {

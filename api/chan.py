@@ -91,6 +91,10 @@ def _valid_snapshot(snapshot, minutes):
     return True
 
 
+def _valid_color(value):
+    return isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value) is not None
+
+
 def _valid_style(values):
     if not isinstance(values, dict):
         return False
@@ -98,7 +102,7 @@ def _valid_style(values):
               "signals", "turns", "numbers", "dim"}
     for key, value in values.items():
         if key == "color":
-            if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+            if not _valid_color(value):
                 return False
         elif key == "width":
             if type(value) is not int or value not in (1, 2):
@@ -107,6 +111,35 @@ def _valid_style(values):
             if type(value) is not bool:
                 return False
         else:
+            return False
+    return True
+
+
+def _valid_boxes(boxes, period):
+    """逐框设置只属于本线，可同时保留新老笔各自的覆盖项。"""
+    if not isinstance(boxes, dict):
+        return False
+    minutes = period in market.MINUTE_PERIODS
+    size = 16 if minutes else 7 if period == "1M" else 10
+    for key, style in boxes.items():
+        parts = key.split("|", 4)
+        if (len(parts) != 5 or parts[0] not in ("new", "old")
+                or not re.fullmatch(r"0|[1-9][0-9]?", parts[1])
+                or not parts[2] < parts[3] < parts[4]):
+            return False
+        for stamp in parts[2:]:
+            if len(stamp) != size:
+                return False
+            try:
+                value = datetime.fromisoformat(stamp + "-01" if period == "1M" else stamp)
+            except ValueError:
+                return False
+            expected = value.isoformat(" ", timespec="minutes") if minutes else value.date().isoformat()
+            if stamp != (expected[:7] if period == "1M" else expected) or (period == "1w" and value.weekday()):
+                return False
+        if (not isinstance(style, dict) or not style or style.keys() - {"color", "hidden"}
+                or ("hidden" in style and style["hidden"] is not True)
+                or ("color" in style and not _valid_color(style["color"]))):
             return False
     return True
 
@@ -129,6 +162,8 @@ def _valid_lines(lines, period):
         if datetime.strptime(start, fmt).strftime(fmt) != start:
             return False
         if "overrides" in line and not _valid_style(line["overrides"]):
+            return False
+        if "boxes" in line and not _valid_boxes(line["boxes"], period):
             return False
         if "snapshot" in line and not _valid_snapshot(line["snapshot"], minutes):
             return False
@@ -167,7 +202,7 @@ def chan_lines():
         return _error("无效的缠论折线版本")
     try:
         if not _valid_lines(lines, period):
-            return _error("请检查缠论起点、笔规则和复权方式，每个周期最多保存 500 条")
+            return _error("请检查缠论起点、笔规则、复权方式和框设置，每个周期最多保存 500 条")
         _, version = trades.chan_line_snapshot(*scope, lines=lines, revision=revision)
     except trades.DrawingConflict:
         return _json({"error": "其他页面已更新缠论折线，请重新加载", "code": "revision"}, 409)

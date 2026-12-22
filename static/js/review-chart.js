@@ -295,7 +295,7 @@
             return lines.join('\n');
           }},axisPointer:{link:[{xAxisIndex:'all'}]}},{notMerge:true,silent:true});
       if (chanCanvas) ChanReview.draw(chanCanvas,chanViews,ec,grid,subs,first,step,w,h,
-        {bg:panel,text:color('text'),up,down});
+        {bg:panel,text:color('text'),up:color('up-text')||up,down:color('down-text')||down});
       quote(bars.length-1);
       onView();
     }

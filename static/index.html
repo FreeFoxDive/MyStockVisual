@@ -2301,6 +2301,7 @@ const CHART_VAR_MAP = {
   gridLine: '--chart-grid', crossLine: '--chart-cross',
   border: '--border',
   up: '--up-color', down: '--down-color', halt: '--chart-halt',
+  upText: '--up-text', downText: '--down-text',
   gapFill: '--chart-gap-fill', gapBorder: '--chart-gap-border',
   ma5: '--chart-ink', macdDif: '--chart-ink', kdjK: '--chart-ink', rsi6: '--chart-ink', obv: '--chart-ink',
   ma10: '--chart-amber', macdDea: '--chart-amber', kdjD: '--chart-amber', rsi12: '--chart-amber',
@@ -3193,6 +3194,10 @@ async function runHistoryTask(data, options, run) {
     return await run(task, signal, current);
   } catch (error) {
     if (current() && !signal.aborted) {
+      // 普通图与下钻图共用自动补页的额度冷却。手动翻页仍沿用各自的短退避。
+      if (error.status === 429) {
+        data._historyQuotaRetryAt = Date.now() + (Number.isFinite(error.retryAfter) ? Math.max(0, error.retryAfter) : 60000);
+      }
       options.onError(error);
     }
   } finally {
@@ -10218,15 +10223,8 @@ function paintExtremeBar(c2, extreme, P, ctx, candleWidth, color, priceBoxes) {
   c2.restore();
 }
 
-function paintPolyExtreme(c2, extreme, P, ctx, hoverBoxes) {
-  const occupied = ctx.extremeBlockers.concat(hoverBoxes);
-  // 两个浮层和画线画布同属 chart-wrap，使用相同的 CSS 像素坐标。
-  for (const id of ['draw-palette', 'draw-menu']) {
-    const el = document.getElementById(id);
-    if (!el.offsetWidth) continue;
-    const left = el.offsetLeft, top = el.offsetTop;
-    occupied.push({ left: left - 3, top: top - 3, right: left + el.offsetWidth + 3, bottom: top + el.offsetHeight + 3 });
-  }
+// 现价和风控价由主图绘制。普通折线、缠论标记共用同一组价签位置。
+function priceTagBoxes(c2, P) {
   c2.save();
   c2.font = '10px monospace';
   const priceBoxes = [];
@@ -10238,7 +10236,21 @@ function paintPolyExtreme(c2, extreme, P, ctx, hoverBoxes) {
     priceBoxes.push({ left: P.grid.left, right: P.grid.left + width,
       top: slot.centerY - TAG_PITCH / 2, bottom: slot.centerY + TAG_PITCH / 2 });
   }
-  occupied.push(...priceBoxes);
+  c2.restore();
+  return priceBoxes;
+}
+
+function paintPolyExtreme(c2, extreme, P, ctx, hoverBoxes) {
+  const priceBoxes = priceTagBoxes(c2, P);
+  const occupied = ctx.extremeBlockers.concat(hoverBoxes, priceBoxes);
+  // 两个浮层和画线画布同属 chart-wrap，使用相同的 CSS 像素坐标。
+  for (const id of ['draw-palette', 'draw-menu']) {
+    const el = document.getElementById(id);
+    if (!el.offsetWidth) continue;
+    const left = el.offsetLeft, top = el.offsetTop;
+    occupied.push({ left: left - 3, top: top - 3, right: left + el.offsetWidth + 3, bottom: top + el.offsetHeight + 3 });
+  }
+  c2.save();
   const high = extreme.kind === 'high';
   const label = (high ? '高 ' : '低 ') + fmtPrice3(extreme.price);
   c2.font = 'bold 11px monospace';
@@ -10375,7 +10387,8 @@ function _renderDrawingsNow() {
   }
   if (STATE.draw.autoLines) refreshAutoLines(dctx);
   dctx.pivots = Drawings.zhongshuRegions(STATE.draw.drawings, dctx);
-  globalThis.ChanDraw?.paint(c2, P, dctx);
+  let paintStart;
+  globalThis.ChanDraw?.paint(c2, P, dctx, false, hoverBoxes, draw => { paintStart = draw; });
   globalThis.MacdDraw?.paint(c2, P);
   positionDrawMenu();
   const extreme = STATE.draw.enabled && activePolyExtreme(STATE.draw, dctx);
@@ -10403,6 +10416,8 @@ function _renderDrawingsNow() {
     if (STATE.draw._touchPreview) paintTouchGuide(c2, P, dctx);
     if (extreme) paintPolyExtreme(c2, extreme, P, dctx, hoverBoxes);
     if (STATE.draw.boxDrag || STATE.draw.boxSelected) paintDrawBox(c2, P, dctx);
+    // 已选缠论起点的手柄和命中都优先于普通画线。
+    paintStart?.();
   } finally {
     c2.restore();
   }

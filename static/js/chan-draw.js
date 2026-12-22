@@ -13,7 +13,8 @@
     STATE.symbol===store.symbol && STATE.period===store.period &&
     STATE.klineData?.symbol===store.symbol && STATE.klineData?.period===store.period;
   let store,profile,selected,focus,drag,compare=false,reposition,request,restoreFrom,localStyle=false;
-  let views=new Map(),hits=[],frame,stop,subscription,cache,failedKey,paused;
+  let views=new Map(),hits=[],frame,stop,subscription,cache,paused;
+  let locating=null,sidePinned=false;
   const selectedLine=()=>store?.lines.find(l=>l.id===selected);
   const selectedView=()=>views.get(selected);
   const basis=()=>ChanPanel.basis[adjust()];
@@ -46,6 +47,7 @@
   }
   function deselect() {
     selected=focus=drag=null;compare=localStyle=false;
+    locating=null;sidePinned=false;
     if ($('panel')) $('panel').hidden=true;
     if (STATE.draw) STATE.draw.chanSelected=false;
   }
@@ -70,6 +72,7 @@
   function suspend() {
     // 返回父周期的行情可能尚未加载完，重新显示时不能再抢走普通画线的选区。
     restoreFrom=null;
+    locating=null;clearHistoryRetry();
     hits=[];
     deactivate(true);
     panel();
@@ -111,7 +114,9 @@
   function leave() {
     request?.abort();request=null;
     deselect();cancel();deactivate();
-    store=profile=null;views.clear();hits=[];failedKey=null;
+    clearHistoryRetry();
+    if (store) store.loading=null;
+    store=profile=null;views.clear();hits=[];
     STATE.draw.chanFuture=false;
     $('back').hidden=$('state').hidden=true;
   }
@@ -311,42 +316,93 @@
     stop=ChanLive.subscribe({symbol:s.symbol,period:s.period,user_id:s.user_id,adjust:adjust(),active,getChart:()=>STATE.klineData},
       f=>{if (active()) {frame=f; dirty();redrawDrawings();}});
   }
-  async function fillHistory(s,line,data) {
-    // 使用已有分页与复权接缝检查，不从首屏左端静默改起点。
+  function clearHistoryRetry() {
+    if (!store) return;
+    if (store.historyTimer!=null) clearTimeout(store.historyTimer);
+    store.historyTimer=null;store.historyDelay=0;
+  }
+  function startPage(line,data) {
+    if (!line || line.hidden || line.adjust!==adjust()) return;
+    const bars=data.klines;
+    const side=line.start<bars[0]?.date ? 'before' : line.start>bars.at(-1)?.date ? 'after' : null;
+    if (!side || ChanLines.indexOf(bars,line.start,STATE.period)>=0) return;
+    // 下钻窗口只在明确定位时沿相应方向翻页，不启动行情跟踪。
+    if (data.segment_window) return line===locating && data.segment_more?.[side] ? side : null;
+    return side==='before' && data.has_more ? side : null;
+  }
+  async function fillHistory(s,task) {
+    const {line,data,side}=task;
+    const needed=()=>s===store && s.loading===task && ready() && visible() && data===STATE.klineData &&
+      (line===latest() || line===locating) && startPage(line,data)===side;
+    // 跟踪线与手动定位共用原有分页和复权接缝检查。没有进展时退避，不能永久封住该线。
     try {
-      while (ready() && visible() && s===store && latest()===line && data===STATE.klineData && !data.segment_window &&
-             data.has_more && line.start<data.klines[0].date && ChanLines.indexOf(data.klines,line.start,s.period)<0) {
-        const first=data.klines[0].date;
-        await loadOlderKlines(false);
-        if (data.klines[0]?.date===first) break;
+      while (needed() && !(data._historyQuotaRetryAt>Date.now())) {
+        const at=side==='before'?0:-1, edge=data.klines.at(at).date;
+        if (data.segment_window) await loadSegmentKlinePage(side);
+        else await loadOlderKlines(false);
+        if (data.klines.at(at)?.date===edge) break;
+        s.historyDelay=0;
       }
     } catch (e) {
-      if (s===store && latest()===line) info('历史补齐失败 · '+e.message);
+      if (needed()) info('历史补齐失败 · '+e.message);
     } finally {
-      if (s===store && s.loading===line.id) {
-        if (visible() && latest()===line && data===STATE.klineData && ChanLines.indexOf(data.klines,line.start,s.period)<0) failedKey=line.id;
+      if (s===store && s.loading===task) {
+        if (needed()) {
+          s.historyDelay=Math.min(60000,(s.historyDelay||750)*2);
+          const retryAt=data.segment_window?data._segmentRetryAt?.[side]:data._historyRetryAt;
+          const delay=Math.max(s.historyDelay,Math.max(data._historyQuotaRetryAt||0,retryAt||0)-Date.now());
+          s.historyTimer=setTimeout(()=>{
+            s.historyTimer=null;
+            if (s===store && ready() && visible()) { dirty();redrawDrawings(); }
+          },delay);
+        }
         s.loading=null;dirty();redrawDrawings();
       }
     }
+  }
+  function ensureStart(data,active) {
+    if (locating && (locating!==selectedLine() || locating.hidden || locating.adjust!==adjust())) locating=null;
+    if (locating && !startPage(locating,data)) {
+      const i=ChanLines.indexOf(data.klines,locating.start,STATE.period);
+      locating=null;
+      // 找不到同一时间槽时保持当前视窗和已存起点。定位仅调整缩放，不修改或解冻线。
+      if (i>=0) {
+        const zoom=chartModel()?.getComponent('dataZoom',0)?.option;
+        const span=Math.min(data.klines.length-1,Math.max(4,Math.min(80,zoom?.endValue-zoom?.startValue||60)));
+        const startValue=Math.max(0,Math.min(data.klines.length-1-span,i-Math.round(span/4)));
+        STATE.chart.dispatchAction({type:'dataZoom',startValue,endValue:startValue+span},{silent:true});
+        root.scheduleChartZoomSync?.(false);
+      } else info('当前行情未覆盖原起点，已保留起点和历史快照');
+    }
+    const line=locating||active,side=startPage(line,data);
+    if (!side) {clearHistoryRetry();return;}
+    const s=store;
+    if (s.loading || s.historyTimer!=null) return;
+    const task=s.loading={line,data,side};
+    Promise.resolve().then(()=>fillHistory(s,task));
   }
   const identity=m=>[m.unit,m.level,m.kind,m.type].join('/');
   function focused(v) {
     if (!v) return null;
     const groups=ChanPanel.items(v.result);
     if (focus && groups[focus.kind]) {
-      const item=groups[focus.kind].find(m=>v.bars[ChanPanel.at(m)]?.date===focus.date &&
+      if (focus.kind==='signal' && !v.line.show.signals) return null;
+      const item=groups[focus.kind].find(m=>focus.box ? ChanLines.boxKey(v,m)===focus.box :
+        v.bars[ChanPanel.at(m)]?.date===focus.date &&
         identity(m)===focus.sub && (!m.start || v.bars[m.start.i]?.date===focus.start));
       return item ? {kind:focus.kind,item} : null;
     }
-    for (const kind of ['signal','segment','pen','fractal','merged','center','turn']) {
+    for (const kind of ['signal','segment','pen','fractal','merged','center','overlap','turn']) {
+      if (kind==='signal' && !v.line.show.signals) continue;
       const list=groups[kind];
       if (list.length) return {kind,item:list.at(-1)};
     }
     return null;
   }
   function choose(kind,item) {
-    const bars=selectedView()?.bars;
+    const v=selectedView(), bars=v?.bars;
     focus=bars && item ? {kind,date:bars[ChanPanel.at(item)]?.date,sub:identity(item),
+      box:kind==='center'||kind==='overlap'?ChanLines.boxKey(v,item):undefined,
       start:item.start?bars[item.start.i]?.date:undefined}:null;
     redrawDrawings();
   }
@@ -364,6 +420,7 @@
     // 拖动和撤销可以原地修改端点，不能只比对画线数组的引用。
     const pivotKey=regions.length ? JSON.stringify(regions) : '';
     const stamp=[adjust(),bars.length,bars[0].date,tail.date,tail.high,tail.low,tail.close,tail.macd_hist,
+      tail.partial,tail.incomplete,tail.gapBefore,tail.through,data.tail_incomplete,
       tail.macd_dif,ChanLive.indicatorsPending(data),data.meta?.server_time,data.meta?.period_close,data.meta?.bars_asof,
       !!data.segment_window,compare?selected:'',Math.floor(Date.now()/60000)].join('/');
     if (cache?.bars===bars && cache.stamp===stamp) {
@@ -387,14 +444,7 @@
       const diff=compare&&selected===line.id;
       const previous=views.get(line.id);
       let v;
-      if (follow) {
-        v=liveView(line,live,diff);
-        if (!v && line.start<bars[0].date && !store.loading && failedKey!==line.id) {
-          store.loading=line.id;
-          const owner=store;
-          Promise.resolve().then(()=>fillHistory(owner,line,data));
-        }
-      }
+      if (follow) v=liveView(line,live,diff);
       if (!v) {
         const snap=line.snapshot;
         v=previous?.source===line && !previous.live && !!previous.diff===diff?previous:
@@ -413,6 +463,7 @@
       rebuilt.set(line.id,v);
     }
     views=rebuilt;
+    ensureStart(data,active);
     if (restoreFrom && restoreFrom.period===period && restoreFrom.symbol===STATE.symbol && restoreFrom.owner===store.user_id) {
       const back=restoreFrom, src=views.get(back.id);
       if (!store.loading) {
@@ -461,7 +512,40 @@
     if (x>P.grid.right+Math.abs(P.x(1)-P.x(0))) return;
     return {price:q.last_price,time,x};
   }
-  function paint(c,P,ctx,snapshot=false,boxes=STATE.draw._hoverBoxes) {
+  function panelBounds() {
+    const el=$('panel');
+    if (el?.hidden || !el?.offsetWidth) return;
+    const x=el.offsetLeft,y=el.offsetTop;
+    return [x,y,x+el.offsetWidth,y+el.offsetHeight];
+  }
+  function avoidStartHandle() {
+    const el=$('panel');
+    if (drag) return;
+    if (el.style?.maxHeight) Object.assign(el.style,{top:'',bottom:'',maxHeight:''});
+    if (!selected || sidePinned || el.hidden) return;
+    const handle=hits.findLast(h=>h.id===selected && h.kind==='start' && !h.box);
+    if (!handle) return;
+    const {x,y}=handle;
+    const covers=([l,t,r,b]=[])=>l<x+10 && r>x-10 && t<y+10 && b>y-10;
+    if (!covers(panelBounds())) return;
+    // 窄屏由 CSS 在上、下切换。若两侧都挡住，临时把面板限制在手柄上方或下方。
+    const side=el.dataset.side || 'right';
+    el.dataset.side=side==='left'?'right':'left';
+    if (covers(panelBounds())) {
+      el.dataset.side=side;
+      const above=y,below=STATE.chart.getHeight()-y;
+      Object.assign(el.style,{top:above>=below?'8px':'auto',bottom:above>=below?'auto':'8px',
+        maxHeight:Math.max(0,Math.floor(Math.max(above,below)-22))+'px'});
+    }
+  }
+  function handleLeft(P,v) {
+    const palette=document.getElementById('draw-palette');
+    if (!palette?.offsetWidth) return;
+    const y=Math.max(P.grid.top+7,Math.min(P.grid.bottom-7,P.y(v.bars[v.result.start].low)+12));
+    if (palette.offsetTop<=y+7 && palette.offsetTop+palette.offsetHeight>=y-7)
+      return palette.offsetLeft+palette.offsetWidth+4;
+  }
+  function paint(c,P,ctx,snapshot=false,boxes=STATE.draw._hoverBoxes,deferHandle) {
     if (!snapshot) hits=[];
     if (!ready() || !store.lines.length || !visible()) {
       if (!snapshot) panel();
@@ -471,8 +555,13 @@
       return;
     }
     syncSubscription();prepare(ctx);
+    if (!snapshot) panel();
+    const panelRect=snapshot?undefined:panelBounds();
     // 共用主图标题和均线图例的占位，避免密集的中枢、指标标签覆盖读数。
     const colors=C(),occupied=(boxes||[]).map(b=>[b.left,b.top,b.right,b.bottom]);
+    if (!snapshot && STATE._tagSlots) {
+      for (const b of priceTagBoxes(c,P)) occupied.push([b.left,b.top,b.right,b.bottom]);
+    }
     const reserved=occupied.length;
     const axis=STATE.draw._chanMacd;
     const rect=axis>0 && chartModel()?.getComponent('grid',axis)?.coordinateSystem?.getRect();
@@ -480,11 +569,16 @@
     const ordered=[...views.values()].sort((a,b)=>Number(a.line.id===selected)-Number(b.line.id===selected));
     for (const v of ordered) {
       const isSelected=!snapshot && selected===v.line.id;
+      // 冻结快照可以向左外推笔段以便裁切，但起点必须落在主图同一个真实时间槽。
+      const anchor=!snapshot && STATE.draw.enabled && ctx.bars[v.map(v.result.start)];
+      const edit=!!anchor && ChanLines.slot(anchor.date,v.period)===ChanLines.slot(v.line.start,v.period);
       c.save();
       if (!snapshot && selectedView()?.line.show.dim && !isSelected) c.globalAlpha=.25;
       ChanOverlay.paint(c,P,v,{selected:isSelected,focus:isSelected&&focus?focused(v):null,
-        bg:colors.bg,text:colors.tipText,up:colors.up,down:colors.down,occupied,macd,
-        hits:!snapshot&&STATE.draw.enabled?hits:null,edit:!snapshot&&STATE.draw.enabled,numbers:STATE.draw.polyNumbers,
+        bg:colors.bg,text:colors.tipText,up:colors.upText||colors.up,down:colors.downText||colors.down,occupied,reserved,macd,
+        panelRect,deferHandle:isSelected?deferHandle:null,
+        handleLeft:isSelected && edit ? handleLeft(P,v) : undefined,
+        hits:!snapshot&&STATE.draw.enabled?hits:null,edit,numbers:STATE.draw.polyNumbers,
         quote:v.live&&!v.missing&&!snapshot?quote(P,ctx):null});
       c.restore();
     }
@@ -497,7 +591,10 @@
       c.save();c.strokeStyle=colors.tipText;c.setLineDash([3,4]);c.beginPath();
       c.moveTo(P.x(drag.index),P.grid.top);c.lineTo(P.x(drag.index),P.grid.bottom);c.stroke();c.restore();
     }
-    panel();
+    if (panelRect) {
+      avoidStartHandle();
+      if (panelBounds()?.some((v,i)=>v!==panelRect[i])) redrawDrawings();
+    }
   }
   function saveLine(line,delta) {
     // 只记录本次真正写入的字段。行情会在两次手动操作之间自动更新。
@@ -563,16 +660,22 @@
   }
   function down(info,ordinary,radius) {
     const h=pick(info,radius);
-    if (!h || (ordinary && (ordinary.hit.part.startsWith('h') ||
+    const start=h?.kind==='start' && h.id===selected;
+    if (!h || (!start && ordinary && (ordinary.hit.part.startsWith('h') ||
         (!ordinary.hit.rect && (h.box || h.dist>=ordinary.hit.dist))))) return false;
     select(h.id,h);
-    if (h.kind==='start') drag={id:h.id,x:info.px};
+    if (h.kind==='start') {
+      // 只补偿按下位置和手柄圆心的偏差，不能把工具栏挤开的距离带入新落点。
+      const center=!h.box && Number.isFinite(h.x) ? info.P?.idxAt(h.x) :
+        ChanLines.indexOf(STATE.klineData.klines,selectedLine().start,STATE.period);
+      drag={id:h.id,x:info.px,offset:Number.isFinite(center-info.idxF)?center-info.idxF:0};
+    }
     return true;
   }
   function move(info) {
     if (!drag) return false;
     const index=Math.abs(drag.x-info.px)<=3 ? null :
-      Math.min(info.ctx.n-1,Math.max(0,Math.round(info.idxF)));
+      Math.min(info.ctx.n-1,Math.max(0,Math.round(info.idxF+drag.offset)));
     if (index!==drag.index) {
       drag.index=index;
       redrawDrawings();
@@ -613,7 +716,6 @@
       {id:prev.id,start:prev.start,snapshot:prev.snapshot} : null;
     if (commit(store.lines.filter(other=>other!==l),{removed:l,previous})) {
       selectDrawing(null);
-      if (latest()) failedKey=null;
     }
     return true;
   }
@@ -622,14 +724,8 @@
     if (!z) return;
     const a=v.map(z.from),b=v.map(z.to),n=STATE.klineData.klines.length;
     if (!Number.isFinite(a+b) || b<0 || a>=n) return info('当前行情未覆盖中枢区间，请先加载对应历史');
-    const line=v.line;
     choose('center',z);
-    if (!line.show.centers || line.levels.includes(z.level)) {
-      const overrides={...line.overrides};
-      if (!line.show.centers) overrides.centers=true;
-      if (line.levels.includes(z.level)) overrides['level-'+z.level]=true;
-      if (!saveLine(v.source,{overrides})) return;
-    }
+    if (ChanLines.boxStyle(v,z).hidden && !editBox(v,z,'reveal')) return;
     const pad=Math.max(3,Math.ceil((b-a+1)/6));
     let startValue=Math.max(0,a-pad),endValue=Math.min(n-1,b+pad);
     // 侧栏会覆盖画布。按实际遮挡比例给该侧留出空间，窄屏底部面板不参与横向换算。
@@ -646,6 +742,32 @@
       }
     }
     STATE.chart.dispatchAction({type:'dataZoom',startValue,endValue});
+  }
+  // 一个框的颜色和隐藏互相独立。只有「显示并定位」会同时打开此线的图层与级别。
+  function editBox(v,z,op,color) {
+    const l=v.source, key=ChanLines.boxKey(v,z), own={...l.boxes?.[key]};
+    const delta={};
+    if (op==='reveal') {
+      const {line}=v, overrides={...l.overrides};
+      if (!line.show.centers) overrides.centers=true;
+      if (line.levels.includes(z.level)) overrides['level-'+z.level]=true;
+      if (!line.show.centers || line.levels.includes(z.level)) delta.overrides=overrides;
+      delete own.hidden;
+    } else if (op==='box-toggle') {
+      if (own.hidden) delete own.hidden;
+      else own.hidden=true;
+    } else if (op==='box-reset') {
+      if (!own.color) return;
+      delete own.color;
+    } else if (op==='box-color' && /^#[0-9a-f]{6}$/i.test(color) && color!==own.color) own.color=color;
+    else return;
+    if (l.boxes?.[key] || Object.keys(own).length) {
+      const boxes={...l.boxes};
+      if (Object.keys(own).length) boxes[key]=own;
+      else delete boxes[key];
+      delta.boxes=Object.keys(boxes).length?boxes:undefined;
+    }
+    return saveLine(l,delta);
   }
   function styleAction(key,l,v) {
     if (key==='scope-global' || key==='scope-local') {
@@ -679,10 +801,13 @@
     if (!l || !ready()) return;
     if (key==='side') {
       const el=$('panel');el.dataset.side=el.dataset.side==='left'?'right':'left';
+      sidePinned=true;redrawDrawings();
     } else if (key==='close') selectDrawing(null);
     else if (key==='delete') remove();
     else if (key==='hidden') {
       saveLine(l,{hidden:!l.hidden,snapshot:freeze(l).snapshot});
+    } else if (key==='locate-start') {
+      locating=l;sidePinned=false;dirty();redrawDrawings();
     } else if (key==='relocate') {
       setDrawTool('chan');reposition=l.id;showToast('点选新的分析起点，Esc 取消');
     } else if (key==='new'||key==='old') {
@@ -692,7 +817,13 @@
       choose('overlap',v.result.overlaps.at(-1));
       saveLine(l,{overrides:{...l.overrides,overlaps:true}});
     }
-    else if (key==='compare') {compare=!compare;dirty();redrawDrawings();}
+    else if (key.startsWith('box-') && v) {
+      const f=focused(v);
+      if (f?.kind==='center'||f?.kind==='overlap') editBox(v,f.item,key);
+    } else if (key.startsWith('signal-') && v?.line.show.signals) {
+      const s=v.result.signals[Number(key.slice(7))];
+      if (s) choose('signal',s);
+    } else if (key==='compare') {compare=!compare;dirty();redrawDrawings();}
     else if (key.startsWith('copy-') && v) copy(v,key.slice(5));
     else if (key==='drill' && v) drill(v);
     else if (v) styleAction(key,l,v);
@@ -719,7 +850,14 @@
       if (!ready()) return;
       const type=e.target.dataset.select;
       if (type==='line') {select(store.lines[e.target.value].id);return;}
-      const v=selectedView(),kind=panel.querySelector('[data-select=kind]').value;
+      const v=selectedView();
+      if (!v) return;
+      if (type==='box-color') {
+        const f=focused(v);
+        if (f?.kind==='center'||f?.kind==='overlap') editBox(v,f.item,type,e.target.value);
+        return;
+      }
+      const kind=panel.querySelector('[data-select=kind]').value;
       const list=ChanPanel.items(v.result)[kind];
       const initial=kind==='center'?ChanPanel.targetCenter(v.result)||list.at(-1):list.at(-1);
       choose(kind,type==='kind'?initial:list[e.target.value]);

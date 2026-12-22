@@ -53,7 +53,8 @@ async function tracking(period,dates) {
     }},
     document:{getElementById:id=>dom[id]??={dataset:{}}},
     STATE:{draw,symbol,period,klineData:data,_drawnKlineWindow:{futureBars:8}},
-    ChanOverlay:{paint(c,P,v,opts){painted.set(v.line.id,{v,quote:opts.quote});}},
+    ChanOverlay:{paint(c,P,v,opts){painted.set(v.line.id,{v,quote:opts.quote,edit:opts.edit,
+      reserved:opts.occupied.slice(0,opts.reserved)});}},
     marketStore:{quotes},MINUTE_PERIODS:['1m','5m','15m','30m','60m'],
     chartQuoteDay:q=>q.quote_trade_date,VisualMarketStore:{stamp:ts=>ts},
     selectDrawing:()=>ChanDraw.deselect(),drawMapper:()=>null,C:()=>({}),
@@ -82,6 +83,22 @@ const price=v=>v.result.pens.at(-1).end.p;
 const panel=()=>document.getElementById('chan-panel');
 const openLine=()=>document.getElementById('chan-state').onclick();
 const action=act=>panel().onclick({target:{closest:()=>({dataset:{act}})}});
+const starts=()=>tracking('5m',Array.from({length:6},(_,i)=>stamp(575+i*5)));
+function zoomRecorder() {
+  const actions=[];
+  global.chartModel=()=>({getComponent:()=>({option:{startValue:3,endValue:5}})});
+  STATE.chart={dispatchAction:event=>actions.push(event)};
+  return actions;
+}
+function checkTracked(v,data) {
+  assert.ok(v?.live,'the original tracking line must catch up without reopening the chart');
+  const live=ChanLive.merge(data,null);
+  assert.equal(v.bars.at(-1).date,live.bars.at(-1).date);
+  assert.equal(v.bars.at(-1).through,live.bars.at(-1).through);
+  const expected=ChanAnalysis.analyze(live.bars,{start:1,rule:'new',forming:live.forming,
+    isGap:require('../static/js/review-replay.js').minuteGap(data.period,data)});
+  assert.deepEqual(v.result,expected,'incremental analysis must match a fresh analysis of all visible inputs');
+}
 async function minuteChart() {
   const f=await tracking('5m',Array.from({length:6},(_,i)=>stamp(575+i*5)));
   assert.equal(price(f.paint()),14);
@@ -95,6 +112,192 @@ async function minuteChart() {
 }
 
 const cases={
+  async startHandle() {
+    const {data,paint,painted,web}=await starts();
+    paint();openLine();
+    const zoom=zoomRecorder();
+    ChanOverlay.hit=()=>({id:'a',kind:'start',dist:0});
+    const ordinary={hit:{part:'h1',dist:0}};
+    assert.equal(ChanDraw.down({px:10,py:25},ordinary,5),true,
+      'the selected start must be draggable over an ordinary drawing handle');
+    ChanDraw.move({px:30,idxF:3,ctx:{n:6}});
+    ChanDraw.move({px:10,idxF:1,ctx:{n:6}});
+    ChanDraw.up();paint();
+    action('locate-start');paint();
+    assert.ok(zoom.at(-1)?.startValue<=1 && zoom.at(-1).endValue>=1);
+    assert.equal(ChanDraw.capture()[0].start,data.klines[1].date);
+    assert.equal(STATE.draw.undo.length,0);
+    assert.equal(web.puts.length,0);
+    // 从手柄右侧按下时，保持指针和原 K 线的偏移，不跳到相邻一根。
+    ChanDraw.down({px:17,py:25,idxF:1.7},ordinary,24);
+    ChanDraw.move({px:37,idxF:3.7,ctx:{n:6}});
+    ChanDraw.up();paint();await flush();
+    assert.equal(web.remote.lines[0].start,data.klines[3].date);
+    ChanDraw.undo(STATE.draw.undo.pop());paint();await flush();
+    assert.equal(web.remote.lines[0].start,data.klines[1].date);
+    assert.equal(ChanDraw.down({px:10,py:25},ordinary,5),false,'the priority ends with the selection');
+    // 工具栏遮挡时，圆心被挪到原 K 线右边。拖到无遮挡的新 K 线仍应按落点选取。
+    openLine();
+    ChanOverlay.hit=()=>({id:'a',kind:'start',dist:0,x:28});
+    ChanDraw.down({px:28,py:25,idxF:2.8,P:{idxAt:x=>x/10}},ordinary,24);
+    ChanDraw.move({px:40,idxF:4,ctx:{n:6}});
+    ChanDraw.up();paint();await flush();
+    assert.equal(web.remote.lines[0].start,data.klines[4].date);
+    ChanDraw.undo(STATE.draw.undo.pop());paint();
+    STATE.draw.enabled=true;
+    STATE._tagSlots={last:{centerY:100}};
+    global.priceTagBoxes=()=>[{left:20,top:90,right:85,bottom:110}];
+    ChanDraw.quoteChanged();paint();
+    assert.equal(painted.get('a').edit,true);
+    assert.deepEqual(painted.get('a').reserved,[[20,90,85,110]],'signal labels must leave the price readable');
+    // 用两根更早的柱替代开头两根，快照前缀仍能外推到下标 1，但该处已经不是 09:40。
+    data.klines[0]={...data.klines[0],date:stamp(565)};
+    data.klines[1]={...data.klines[1],date:stamp(570)};
+    ChanDraw.quoteChanged();assert.equal(paint(),undefined);
+    assert.equal(painted.get('a').v.map(1),1);
+    assert.equal(painted.get('a').edit,false,'an extrapolated snapshot coordinate is not an editable start');
+    STATE.draw.enabled=false;
+    openLine();
+    const messages=[];
+    global.showToast=message=>messages.push(message);
+    const before=zoom.length;
+    action('locate-start');paint();
+    assert.match(messages.at(-1),/未覆盖原起点/);
+    assert.equal(zoom.length,before);
+    assert.equal(ChanDraw.capture()[0].start,stamp(580));
+    ChanDraw.leave();
+  },
+  async startHistory() {
+    const {data,paint,painted,web}=await starts();
+    const earlier=data.klines.splice(0,3);
+    data.has_more=true;
+    let now=Date.now(), calls=0, timers=new Set();
+    const clock=Date.now, schedule=global.setTimeout, cancel=global.clearTimeout;
+    Date.now=()=>now;
+    global.setTimeout=(fn,ms)=>{const timer={fn,ms};timers.add(timer);return timer;};
+    global.clearTimeout=timer=>timers.delete(timer);
+    global.loadOlderKlines=async()=>{
+      if (++calls===1) {data._historyRetryAt=now+1500;data._historyQuotaRetryAt=now+4500;return false;}
+      if (calls===2) return false;
+      data.klines=earlier.concat(data.klines);
+      data.has_more=false;
+    };
+    try {
+      assert.equal(paint(),undefined);
+      await flush();
+      const retry=async minimum=>{
+        for (let j=0;j<3;j++) {
+          ChanDraw.dirty();ChanDraw.quoteChanged();
+          assert.equal(paint(),undefined);
+          assert.ok(painted.get('a').v.missing);
+          await flush();
+        }
+        assert.equal(timers.size,1,'a failed page must have exactly one retry');
+        const [timer]=timers;
+        assert.ok(timer.ms>=minimum,'respect quota cooldown and back off on repeated errors');
+        timers.delete(timer);now+=timer.ms;timer.fn();
+        paint();await flush();
+      };
+      await retry(4500);
+      assert.equal(calls,2);
+      const next={...data.klines.at(-1),date:stamp(605),high:16,low:15,close:15};
+      data.klines.push(next);data.meta.bars_asof=stamp(605);
+      await retry(3000);
+      assert.equal(calls,3);
+      checkTracked(paint(),data);
+      assert.equal(timers.size,0);
+      assert.equal(web.puts.length,0);
+      assert.equal(ChanDraw.capture()[0].start,stamp(580));
+      data.klines.splice(0,3);
+      ChanDraw.quoteChanged();assert.equal(paint(),undefined);
+      await flush();
+      assert.equal(timers.size,0,'do not spin when the actual history boundary has been reached');
+      assert.equal(calls,3);
+    } finally {
+      ChanDraw.leave();Date.now=clock;global.setTimeout=schedule;global.clearTimeout=cancel;
+    }
+  },
+  async frozenStart() {
+    const {data,paint,painted,web}=await starts();
+    paint();ChanDraw.place(4);paint();await flush();
+    const saved=structuredClone(web.remote.lines), count=web.puts.length;
+    const zoom=zoomRecorder(), earlier=data.klines.splice(0,3);
+    data.has_more=true;
+    global.loadOlderKlines=async()=>{data.klines=earlier.concat(data.klines);data.has_more=false;};
+    ChanDraw.quoteChanged();paint();
+    panel().onchange({target:{dataset:{select:'line'},value:'0'}});
+    action('locate-start');paint();await flush();
+    assert.equal(data.klines[1].date,stamp(580),'fetch the original frozen start on request');
+    paint();
+    assert.equal(painted.get('a').v.frozen,true);
+    assert.ok(zoom.at(-1)?.startValue<=1 && zoom.at(-1).endValue>=1);
+    const rest=data.klines.splice(1);
+    data.segment_window={};data.segment_more={after:true};
+    let pages=[];
+    global.loadSegmentKlinePage=async side=>{
+      pages.push(side);data.klines.push(...rest);data.segment_more.after=false;
+    };
+    ChanDraw.quoteChanged();assert.equal(paint(),undefined);
+    await flush();assert.deepEqual(pages,[],'a historical window must not follow the latest line');
+    action('locate-start');paint();await flush();
+    assert.deepEqual(pages,['after']);
+    assert.equal(paint(),undefined,'locating the frozen line must not restart tracking');
+    assert.equal(zoom.length,2);
+    assert.deepEqual(web.remote.lines,saved);
+    assert.equal(web.puts.length,count);
+    ChanDraw.leave();
+  },
+  async nativeCorrections() {
+    const {data,paint}=await starts();
+    checkTracked(paint(),data);
+    const check=()=>{
+      ChanDraw.quoteChanged();
+      const v=paint();checkTracked(v,data);
+      return v.result.pens;
+    };
+    for (let i=1;i<=5;i++) {
+      const date=stamp(600+i*5);
+      data.klines.push({date,open:12,high:13,low:11,close:12,partial:i===1});
+      data.meta.bars_asof=date;
+      if (i===1) {
+        assert.equal(check()[0].confirmed,false);
+        data.klines.at(-1).partial=false; // 同一根从预判转正式，时间和价格均未改变
+      }
+      const pens=check();
+      assert.equal(pens.length,1);
+      assert.equal(pens[0].end.i,5);
+      assert.equal(pens[0].confirmed,true);
+    }
+    for (const p of [10,9,8,7,8]) {
+      const date=stamp(575+data.klines.length*5);
+      data.klines.push({date,open:p,high:p,low:p,close:p});
+      data.meta.bars_asof=date;
+      check();
+    }
+    assert.equal(check().at(-1).end.p,7);
+    Object.assign(data.klines.at(-1),{high:6,low:6,close:6});
+    assert.equal(check().at(-1).end.p,6);
+    ChanDraw.leave();
+    // 再从包含已确认中枢与背驰的长样本逐根推进，避免只比较两个空列表。
+    const series=await tracking('1m',Array.from({length:6},(_,i)=>stamp(571+i)));
+    const prices=[11,11,11,10];
+    for (const end of [14,12,16,13,15,11,14,12,17,14,15,10,11,10]) {
+      const first=prices.at(-1);
+      for (let k=1;k<=4;k++) prices.push(first+(end-first)*k/4);
+    }
+    series.data.klines=[];
+    let current;
+    for (const [i,p] of prices.entries()) {
+      const date=stamp(571+i);
+      series.data.klines.push({date,open:p,high:p,low:p,close:p,
+        macd_hist:Math.sin(i-2)/10,macd_dif:Math.cos(i-2)/10});
+      series.data.meta.bars_asof=date;
+      if (!i) continue;
+      ChanDraw.quoteChanged();current=series.paint();checkTracked(current,series.data);
+    }
+    assert.ok(current.result.centers.some(z=>z.confirmed) && current.result.signals.some(s=>s.confirmed));
+    ChanDraw.leave();
+  },
   async resumeMinuteSnapshot() {
     const {paint,painted,send,web,subscriptions,data,quotes}=await minuteChart();
     const native=structuredClone(data.klines);

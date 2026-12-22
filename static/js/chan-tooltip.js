@@ -20,7 +20,7 @@
       return bars[i]?.through || bars[i]?.date || '—';
     };
     const rows=[];
-    const row=(title,value='',kind='')=>rows.push({title,value,kind});
+    const row=(title,value='',kind='',color)=>rows.push({title,value,kind,color});
     const pens=r.pens.filter(covers);
     const signals=show.signals?r.signals.filter(s=>covers(s.current)):[];
     const confirmed=signals.filter(s=>s.confirmed && Number.isInteger(s.confirmedAt));
@@ -73,15 +73,18 @@
     }
     if (sameTime) row('以上信号均确认于',confirmation(confirmed[0]));
     if (show.centers) for (const z of r.centers) {
-      if (line.levels.includes(z.level)) continue;
+      const style=ChanLines.boxStyle(v,z);
+      if (style.hidden) continue;
       const roles=z.penRelations.filter(m=>pens.some(p=>p.number===m.number));
       if (!spans(z.from,z.to) && !roles.length) continue;
-      row(ChanOverlay.levelName(z.level)+' '+z.number+' · '+(z.confirmed?'已确认':'候选'),fmt(z.low)+' – '+fmt(z.high),'center');
+      row(ChanOverlay.levelName(z.level)+' '+z.number+' · '+(z.confirmed?'已确认':'候选'),fmt(z.low)+' – '+fmt(z.high),'center',style.color);
       if (roles.length) row(roles.map(m=>'笔'+m.number+' '+m.role+' · '+m.relation).join(' / '));
     }
     if (show.overlaps) for (const z of r.overlaps) {
-      if (spans(z.from,z.to)) row('笔重叠 '+z.number+(z.confirmed?'':' · 候选'),
-        '笔 '+z.formingUnits.join('、')+'　'+fmt(z.low)+' – '+fmt(z.high),'center');
+      if (!spans(z.from,z.to)) continue;
+      const style=ChanLines.boxStyle(v,z);
+      if (!style.hidden) row('笔重叠 '+z.number+(z.confirmed?'':' · 候选'),
+        '笔 '+z.formingUnits.join('、')+'　'+fmt(z.low)+' – '+fmt(z.high),'center',style.color);
     }
     const details=[];
     if (show.fractals) for (const f of r.fractals) if (map(f.i)===idx)
@@ -110,7 +113,8 @@
       }
       const color=/^#[0-9a-f]{6}$/i.test(v.line.color)?v.line.color:'currentColor';
       blocks.push('<div class="bar-tip-section ch-tip"><strong style="--ch-ink:'+color+'">'+esc(heading)+'</strong>'+
-        rows.map(r=>'<div class="ch-line '+r.kind+'"><span>'+esc(r.title)+'</span>'+
+        rows.map(r=>'<div class="ch-line '+r.kind+'"><span>'+
+          (/^#[0-9a-f]{6}$/i.test(r.color)?'<i style="--ch-box:'+r.color+'"></i>':'')+esc(r.title)+'</span>'+
           (r.value?'<b>'+esc(r.value)+'</b>':'')+'</div>').join('')+'</div>');
     }
     return blocks.join(plain?'\n':'');

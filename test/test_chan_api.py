@@ -98,6 +98,36 @@ class ChanApiTest(unittest.TestCase):
         self.assertEqual(self.read()["style"], style)
         self.assertEqual(self.read(symbol="600181.SH")["lines"], [])
 
+    def test_box_styles_round_trip_by_period_and_belong_to_one_line(self):
+        symbol = "600182.SH"
+        for period, slots in [
+            ("1d", "2026-03-09|2026-03-10|2026-03-11"),
+            ("1w", "2026-03-09|2026-03-16|2026-03-23"),
+            ("1M", "2026-03|2026-04|2026-05"),
+            ("5m", "2026-03-09 09:35|2026-03-09 10:15|2026-03-09 10:55"),
+        ]:
+            scope = dict(symbol=symbol, period=period)
+            boxes = {"new|1|" + slots: {"hidden": True}, "new|0|" + slots: {"color": "#ffC210"},
+                     "old|2|" + slots: {"hidden": True, "color": "#3489c2"}}
+            line = dict(self.line, adjust="forward", start="2026-03-09 09:35" if period == "5m" else self.line["start"])
+            lines = [dict(line, boxes=boxes), dict(line, id="b")]
+            self.assertEqual(self.put(lines, 0, **scope).status_code, 200)
+            self.assertEqual(self.read(**scope)["lines"], lines)
+        self.assertEqual(self.put_style({"boxes": boxes}, self.read()["style"]["revision"]).status_code, 400)
+
+    def test_reject_invalid_box_keys_and_values(self):
+        key = "new|1|2026-03-09|2026-03-10|2026-03-11"
+        scope = dict(symbol="600183.SH")
+        for boxes in (None, [], {"__proto__": {"hidden": True}}, {key: {}}, {key: {"hidden": 1}},
+                      {key: {"hidden": False}}, {key: {"color": "#fff"}}, {key: {"color": "url(#123)"}},
+                      {key: {"extra": True}}, {key.replace("new", "rule"): {"hidden": True}},
+                      {key.replace("|1|", "|-1|"): {"hidden": True}}, {key.replace("-10", "-09"): {"hidden": True}},
+                      {key.replace("03-10", "03-99"): {"hidden": True}}):
+            with self.subTest(boxes=boxes):
+                result = self.put([dict(self.line, boxes=boxes)], 0, **scope)
+                self.assertEqual(result.status_code, 400)
+        self.assertEqual(self.read(**scope)["lines"], [])
+
     def test_concurrent_preferences_writers(self):
         version = self.read()["style"]["revision"]
         gate = threading.Barrier(2)

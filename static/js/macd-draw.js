@@ -182,6 +182,11 @@
     if (!store.items.length&&!STATE.draw.enabled&&!exporting) {ui.suspend();return;}
     const f=frameData();
     if (!exporting && f.items.length && f.hasMore) fillHistory(store,STATE.klineData,f.adjust);
+    const tools=!exporting && STATE.draw.enabled && document.getElementById('draw-palette');
+    if (tools?.offsetWidth && tools.offsetTop+tools.offsetHeight>grid.top) {
+      f.palette={left:tools.offsetLeft,right:tools.offsetLeft+tools.offsetWidth,
+        top:tools.offsetTop,bottom:tools.offsetTop+tools.offsetHeight};
+    }
     const colors=C();
     ui.paint(g,{...f,grid,x:P.x,idx:P.idxAt,y:value=>STATE.chart.convertToPixel({yAxisIndex:axis},value),
       mode,up:colors.up,down:colors.down,dark:STATE.theme==='dark',occupied:STATE.draw._hoverBoxes,

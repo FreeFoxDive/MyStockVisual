@@ -30,6 +30,17 @@
     const ry=Math.max(8,(bottom-top)*.57+5);
     return {v,id:item.id,a,b,cx,cy,rx,ry,step,labels:[]};
   }
+  // 时间边界 a、b 固定在柱心。只挪动编辑拉点，绘制与命中共用同一组坐标。
+  function handles(s,{grid,palette}) {
+    const y=clamp(s.cy,grid.top+6,grid.bottom-6);
+    const covered=palette && palette.top<y+6 && palette.bottom>y-6;
+    const min=Math.max(grid.left,covered?palette.right:grid.left)+6,max=grid.right-6;
+    if (max<=min || s.cx+s.rx<grid.left || s.cx-s.rx>grid.right) return null;
+    const gap=Math.min(24,max-min);
+    const left=clamp(Math.min(s.a,s.cx-gap/2),min,max-gap);
+    const right=clamp(Math.max(s.b,s.cx+gap/2),left+gap,max);
+    return {left,right,y};
+  }
   function paintShapes(g,f,views,selected) {
     const {grid}=f, accent=f.dark?'#84baff':'#155ec3', ink=f.dark?'#f2f6ff':'#16243e';
     const paper=f.dark?'#171f2c':'#ffffff', ref=f.dark?'#f3be70':'#98600d';
@@ -38,6 +49,8 @@
     const shapes=views.map(v=>geometry(f,v)).filter(Boolean);
     const priority=s=>s.id===selected?2:refs.has(s.id)?1:0;
     shapes.sort((a,b)=>priority(a)-priority(b));
+    const boxes=[...(f.occupied||[])];
+    if (f.palette) boxes.push(f.palette);
     g.save();
     try {
       g.beginPath();g.rect(grid.left,grid.top,grid.right-grid.left,grid.bottom-grid.top);g.clip();
@@ -64,17 +77,30 @@
               g.beginPath();g.arc(x,y,Math.min(s.step*.28,2.2),0,Math.PI*2);g.fill();
             }
           }
-          g.lineWidth=1;g.strokeStyle=accent;
-          for (const x of [a,b]) {
-            g.setLineDash([2,3]);g.beginPath();g.moveTo(x,grid.top);g.lineTo(x,grid.bottom);g.stroke();
-            if (v.item.mode==='wave') continue;
-            g.setLineDash([]);g.beginPath();g.arc(x,cy,4,0,Math.PI*2);
-            g.fillStyle=paper;g.fill();g.lineWidth=2;g.stroke();g.lineWidth=1;
+          g.lineWidth=1;g.strokeStyle=accent;g.setLineDash([2,3]);
+          for (const x of a===b?[a]:[a,b]) {
+            g.beginPath();g.moveTo(x,grid.top);g.lineTo(x,grid.bottom);g.stroke();
+          }
+          if (v.item.mode!=='wave') s.handles=handles(s,f);
+          if (s.handles) {
+            const {left,right,y}=s.handles;
+            g.setLineDash([]);g.fillStyle=paper;
+            // 贴边时拉点可能超出椭圆，短线标明它们属于哪个圈。
+            for (const x of [left,right]) {
+              const edge=clamp(x,cx-rx,cx+rx);
+              if (Math.abs(x-edge)>4) {
+                g.beginPath();g.moveTo(edge,cy);g.lineTo(x,y);g.stroke();
+              }
+            }
+            g.lineWidth=2;
+            for (const x of [left,right]) {
+              g.beginPath();g.arc(x,y,4,0,Math.PI*2);g.fill();g.stroke();
+              boxes.push({left:x-6,right:x+6,top:y-6,bottom:y+6});
+            }
           }
         }
         g.restore();
       }
-      const boxes=[...(f.occupied||[])];
       g.font='600 11px "Segoe UI","Microsoft YaHei",sans-serif';
       g.textAlign='left';g.textBaseline='middle';
       for (const s of [...shapes].reverse()) {
@@ -273,14 +299,15 @@
       for (let i=shapes.length-1;i>=0;i--) {
         const s=shapes[i];
         if (s.v.item.locked) continue;
-        const {cx,cy,rx,ry,a,b}=s;
-        if (s.id===selected && s.v.item.mode!=='wave') {
+        const {cx,cy,rx,ry}=s;
+        if (s.id===selected && s.handles) {
+          const {left,right,y:hy}=s.handles,mid=(left+right)/2;
           const radius=touch?20:7;
-          // 两个端点很近时保留中央拖动区域；单柱圈也可通过加减键扩展。
-          if (b>a && Math.abs(x-cx)>Math.min((b-a)*.24,touch?9:4)) {
-            const left=x<cx;
-            if (Math.hypot(x-(left?a:b),y-cy)<=radius) return {s,part:left?'left':'right'};
-          }
+          // 两个热区重叠时按距离选边，留出中间区域平移圈身。
+          if (Math.abs(x-mid)>Math.min((right-left)*.24,touch?9:4)) {
+            const start=x<mid;
+            if (Math.hypot(x-(start?left:right),y-hy)<=radius) return {s,part:start?'left':'right'};
+          } else if (Math.abs(y-hy)<=radius) return {s,part:'body'};
         }
         const pad=touch?9:3;
         if (s.labels.some(box=>inGrid(box,x,y))||Math.hypot((x-cx)/(rx+pad),(y-cy)/(ry+pad))<=1)
@@ -294,7 +321,10 @@
       if (!inGrid(frame?.grid,x,y)) return false;
       const hit=creating?null:pick(x,y,touch);
       if (!creating&&!hit) {clear();refresh();return false;}
-      const previous=selected,prev=hit?hit.s.v.item:null,index=at(x);
+      const previous=selected,prev=hit?hit.s.v.item:null;
+      // 手动区间拖动以真实端点为基准，平移以起点为基准。按下处可能在可见柱之外。
+      const anchor=prev && prev.mode!=='wave' ? (hit.part==='right'?hit.s.v.last:hit.s.v.first) : null;
+      const index=anchor??at(x);
       const mode=creationMode||frame.mode||'range',h=frame.bars[index].macd_hist;
       if (creating&&mode==='wave'&&(!Number.isFinite(h)||!h)) {
         notify?.('请从有效的红柱或绿柱起笔');return true;
@@ -303,13 +333,14 @@
         start:time(index),end:time(index),mode,color:(mode==='wave'?h>0:y<=frame.y(0))?'red':'green',adjust:frame.adjust,refs:{}};
       selected=next.id;
       drag={prev,next,previous,origin:time(0),part:hit?.part||'new',index,first:hit?.s.v.first,last:hit?.s.v.last,
-        offset:hit?index-hit.s.v.first:0};
+        gripOffset:anchor==null?0:x-frame.x(anchor)};
       refresh();return true;
     }
     function move(x) {
       if (!drag||!Number.isFinite(x)) return false;
-      const {part,index,first,last,offset,prev}=drag;
-      const i=at(x);
+      const {part,index,first,last,prev}=drag;
+      // 从按下位置计算相对位移，避免单击或拖动错位的拉点时跳过多根柱。
+      const i=at(x-drag.gripOffset);
       let left=first,right=last;
       if (prev&&i===index) {
         drag.next={...prev};refresh();return true;
@@ -330,7 +361,7 @@
           drag.next.color=h>0?'red':'green';
           left=right=i;
         } else {
-          left=clamp(i-offset,0,frame.bars.length-1-(last-first));
+          left=clamp(i,0,frame.bars.length-1-(last-first));
           right=left+last-first;
         }
       }

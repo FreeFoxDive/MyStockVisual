@@ -100,7 +100,7 @@
         v.map=i=>i-past.length;
         v.pivotAt=rect=>pivotAt(rect,rows,config);
         v.frozen=!!config.until;
-        if (regions.length) ChanLines.applyPivots(v,regions);
+        ChanLines.applyPivots(v,regions);
         views.push(v);
       }
     }

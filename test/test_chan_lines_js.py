@@ -15,6 +15,15 @@ class ChanLinesTest(unittest.TestCase):
     def test_snapshots(self):
         self.check("snapshots")
 
+    def test_box_identity_survives_confirmation_extension_and_relabeling(self):
+        self.check("boxIdentity")
+
+    def test_box_visibility_recomputes_pen_references_with_and_without_manual_pivots(self):
+        self.check("boxPivots")
+
+    def test_box_settings_survive_capture_pack_and_rewind(self):
+        self.check("boxReplay")
+
     def test_manual_pivots_change_both_directions_and_estimates(self):
         self.check("manualPivots")
 

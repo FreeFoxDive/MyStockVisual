@@ -1,16 +1,58 @@
 /* 看盘与复盘共用的 Canvas 图层。每个可点击图元都记录它对应的结构。 */
 (function(root) {
   'use strict';
+  const lines=typeof module!=='undefined' ? require('./chan-lines.js') : root.ChanLines;
   const clamp=(x,lo,hi)=>Math.max(lo,Math.min(x,hi));
   const levelName=n=>n===0?'笔重叠':n===1?'基础中枢':'上'+(n-1)+'级中枢';
   const signalName=s=>({estimate:'预',double:'双',area:'积',dif:'DIF'})[s.kind];
-  const levelColor=n=>n===0?'#8798a9':n===1?'#328ad7':n===2?'#a76bd5':n===3?'#cb8032':'hsl('+((n*137)%360)+' 66% 50%)';
+  const fixedColors=['#8798a9','#328ad7','#a76bd5','#cb8032'];
+  function levelColor(n) {
+    if (fixedColors[n]) return fixedColors[n];
+    // 保持原来的 hsl(n*137 66% 50%)，转为取色器可直接使用的 #rrggbb。
+    const hue=((n*137)%360)/30;
+    return '#'+[0,8,4].map(offset=>{
+      const k=(hue+offset)%12;
+      return Math.round(255*(.5-.33*clamp(Math.min(k-3,9-k),-1,1))).toString(16);
+    }).join('');
+  }
+  // 已确认段、延伸中的段、段外连续笔分别比较新旧。行情断档两侧不能共用一组。
+  function signalGroups(r) {
+    const groups=new Map(), byPen=new Map(), boundaries=new Set();
+    for (const s of r.signals) if (s.unit==='pen') byPen.set(s.current.number,s);
+    if (!byPen.size) return groups;
+    for (const u of r.segments) {
+      boundaries.add(u.firstPen);
+      boundaries.add(u.lastPen+1);
+    }
+    let group=[], prev;
+    for (const p of r.pens) {
+      if (prev?.end.i!==p.start.i || boundaries.has(p.number)) group=[];
+      prev=p;
+      const s=byPen.get(p.number);
+      if (s) {group.push(s);groups.set(s,group);}
+    }
+    return groups;
+  }
+  // 平移、缩放和悬停反复投影同一份分析。重算（含参照变化）产生新的结果对象。
+  const paintedGroups=new WeakMap();
+  const arcRadius=13, halfAngle=1, halfWidth=arcRadius*Math.sin(halfAngle);
+  function arcDistance(h,px,py) {
+    const {cx,cy,dir}=h.arc, dx=px-cx, dy=py-cy;
+    const d=Math.hypot(dx,dy);
+    if (!d) return arcRadius;
+    // 在顶弧或底弧所在的半圆内，径向投影还须落在该信号分得的弧段上。
+    const x=cx+dx*arcRadius/d;
+    if (dy*dir<=0 && x>=h.x && x<=h.x2) return Math.abs(d-arcRadius);
+    return Math.min(Math.hypot(px-h.x,py-h.y),Math.hypot(px-h.x2,py-h.y2));
+  }
   function hit(shapes,px,py,radius) {
     let best=null,score=Infinity;
     for (let i=shapes.length-1;i>=0;i--) {
       const h=shapes[i];
-      const d=h.box?Math.hypot(px-clamp(px,h.x,h.x2),py-clamp(py,h.y,h.y2)):
+      const d=h.arc?arcDistance(h,px,py):
+        h.box?Math.hypot(px-clamp(px,h.x,h.x2),py-clamp(py,h.y,h.y2)):
         root.Drawings.pointSegDist(px,py,h.x,h.y,h.x2,h.y2);
+      if (h.selectedStart && d<=radius) return {...h,dist:d};
       const rank=d+h.bias;
       if (d<=radius && rank<score) {best={...h,dist:d};score=rank;}
     }
@@ -18,14 +60,19 @@
   }
   function paint(c,P,v,opts={}) {
     const {line,result:r,bars}=v, {show,color}=line;
+    if (line.hidden) return;
     const {left,top,right,bottom}=P.grid;
     const x=i=>P.x(v.map?v.map(i):i), y=p=>P.y(p);
     const step=Math.abs(P.x(1)-P.x(0)) || 1;
     const shapes=opts.hits, occupied=opts.occupied || [], labels=[];
     const focus=opts.focus;
-    const add=(kind,item,X,Y,X2=X,Y2=Y,bias=0,box=false)=>{
+    const comparison=show.signals && focus?.kind==='signal' && r.signals.includes(focus.item) ? focus.item : null;
+    const referenceColor=color==='#9870dd'?'#109bba':'#9870dd';
+    const spans=comparison ? [[comparison.reference,referenceColor],[comparison.current,color]] : [];
+    const add=(kind,item,X,Y,X2=X,Y2=Y,bias=0,box=false,arc=null)=>{
       if (shapes && [X,Y,X2,Y2].every(Number.isFinite))
-        shapes.push({id:line.id,kind,item,x:X,y:Y,x2:X2,y2:Y2,bias,box});
+        shapes.push({id:line.id,kind,item,x:X,y:Y,x2:X2,y2:Y2,bias,box,arc,
+          selectedStart:kind==='start' && !box && !!opts.selected});
     };
     const inX=(a,b=a)=>Number.isFinite(a)&&Number.isFinite(b)&&b>=left-6&&a<=right+6;
     const stroke=(x1,y1,x2,y2,ink,width=1,dash=[])=>{
@@ -36,6 +83,11 @@
       c.beginPath();c.arc(X,Y,size,0,Math.PI*2);c.setLineDash([]);
       c.fillStyle=solid?ink:opts.bg;c.fill();c.strokeStyle=ink;c.lineWidth=1.6;c.stroke();
     };
+    // 选中线最后绘制。其标记可以覆盖淡化的旧线，但仍须让开主图标题、图例和本线标记。
+    const before=occupied.length, reserved=opts.reserved??before, panel=opts.panelRect;
+    const intersects=(a,l,t,w,h)=>a[0]<l+w && a[2]>l && a[1]<t+h && a[3]>t;
+    const free=(l,t,w,h)=>!(panel && intersects(panel,l,t,w,h)) &&
+      !occupied.some((a,i)=>!(opts.selected && i>=reserved && i<before) && intersects(a,l,t,w,h));
     function tag(text,X,Y,ink,kind,item,force=false) {
       if (!inX(X) || !Number.isFinite(Y)) return;
       const w=c.measureText(text).width+8;
@@ -47,28 +99,119 @@
           if (a<l+w && u>l && b<Y+8 && v>Y-8 && u+5<=limit) l=u+5;
         }
       }
-      let t;
-      for (const shift of [0,-17,17,-34,34]) {
-        t=clamp(Y-8+shift,top+1,bottom-17);
-        if (!occupied.some(a=>a[0]<l+w && a[2]>l && a[1]<t+16 && a[3]>t)) break;
-        if (shift===34 && !force) return;
+      const shifts=force?[0,-17,17,-34,34,-51,51]:[0,-17,17,-34,34];
+      for (const shift of shifts) {
+        const t=clamp(Y-8+shift,top+1,bottom-17);
+        if (!free(l,t,w,16)) continue;
+        occupied.push([l,t,l+w,t+16]);
+        labels.push({text,ink,l,t,w,opacity:c.globalAlpha});
+        if (kind) add(kind,item,l,t,l+w,t+16,-1,true);
+        return;
       }
-      occupied.push([l,t,l+w,t+16]);
-      labels.push({text,ink,l,t,w,opacity:c.globalAlpha});
-      if (kind) add(kind,item,l,t,l+w,t+16,-1,true);
     }
     c.save();
     c.beginPath();c.rect(left,top,right-left,bottom-top);c.clip();
     c.font='11px "Microsoft YaHei", sans-serif';c.textBaseline='middle';c.textAlign='left';c.lineJoin='round';
     const alpha=c.globalAlpha;
+    // 先把手柄的位置留给选中的线。普通画线层画完后，仍可用同一位置置顶手柄。
+    const start=bars[r.start], startIndex=v.map?v.map(r.start):r.start;
+    const X=P.x(startIndex), Y=start && y(start.low);
+    let paintHandle;
+    if (start && startIndex>=0 && inX(X) && Number.isFinite(Y) && opts.edit) {
+      const innerLeft=Math.min(Math.max(left,opts.handleLeft??left)+7,right-7);
+      const hx=opts.selected?clamp(X,innerLeft,right-7):X, hy=clamp(Y+12,top+7,bottom-7);
+      add('start',start,hx,hy,hx,hy,-2);
+      if (opts.selected) occupied.push([hx-7,hy-7,hx+7,hy+7]);
+      if (opts.selected || !r.pens.length) tag('起',hx+(hx+26>right?-17:17),hy,color,'start',start);
+      paintHandle=()=>{
+        c.save();
+        c.globalAlpha=alpha;
+        if (opts.selected) dot(hx,hy,opts.bg,6,true);
+        dot(hx,hy,color,5,!!opts.selected);
+        c.restore();
+      };
+      stroke(X,Y,hx,hy,color);
+    }
+    // 先为弧线和信号标记占位，再排普通编号。笔和段同点时共用弧线，文字各自可点。
+    const markers=[];
+    if (show.signals && r.signals.length) {
+      if (!paintedGroups.has(r)) paintedGroups.set(r,signalGroups(r));
+      const groups=paintedGroups.get(r), at=new Map();
+      // 只检查候选文字下方的几根蜡烛。冻结线要避开主图的行情，复盘需扣除预热区。
+      const prices=v.chartBars||bars, origin=v.chartBars?P.x(0):x(0);
+      function clearPrices(l,t,w,h) {
+        const first=Math.max(0,Math.ceil((l-origin)/step-.45));
+        const last=Math.min(prices.length-1,Math.floor((l+w-origin)/step+.45));
+        for (let i=first;i<=last;i++)
+          if (y(prices[i].high)<t+h+2 && y(prices[i].low)>t-2) return false;
+        return true;
+      }
+      for (const s of r.signals) {
+        const {end,dir,number}=s.current, X=x(end.i);
+        if (!inX(X)) continue;
+        const Y=y(end.p);
+        if (!Number.isFinite(Y) || Y<top || Y>bottom) continue;
+        const key=end.i*dir;
+        if (!at.has(key)) {
+          const apex=clamp(Y-dir*(show.fractals?19:15),top+2,bottom-2);
+          // 价格贴边时把弧线移到同一折点旁，留出实心段端点和选中圈。
+          const offset=clamp(step*.46+13,16,24);
+          const side=Math.abs(Y-apex)<12 && [X+offset,X-offset].find(cx=>cx>=left+12 && cx<=right-12 &&
+            free(cx-12,apex-4+dir*3,24,8) && clearPrices(cx-12,apex-4+dir*3,24,8));
+          const marker={X:side||X,anchor:X,Y,apex,dir,ink:dir===1?opts.up:opts.down,badges:[],priority:0};
+          markers.push(marker);at.set(key,marker);
+          occupied.push([Math.min(X,marker.X)-12,Math.min(apex,Y)-3,
+            Math.max(X,marker.X)+12,Math.max(apex,Y)+3]);
+        }
+        const marker=at.get(key), group=groups.get(s);
+        const chosen=s===comparison, pending=s.kind==='estimate';
+        const old=!pending && group && group.findLast(m=>m.confirmed)!==s;
+        const u=s.unit==='segment' ? (s.level>1?'上'+(s.level-1):'')+'段' : '笔';
+        const n=show.numbers && opts.numbers!==false ? number : '';
+        const name=signalName(s);
+        marker.badges.push({s,chosen,pending,old,full:u+n+'·'+name,short:u+name});
+        marker.priority=Math.max(marker.priority,chosen?3:old?0:pending?1:2);
+      }
+      markers.sort((a,b)=>b.priority-a.priority);
+      for (const {badges,X,apex,dir,ink} of markers) {
+        badges.sort((a,b)=>a.s.level-b.s.level);
+        // 贴边先侧移保留全签。窄屏再缩短或换行，连短签也放不下时保留弧线和命中。
+        for (const format of ['full','short']) {
+          const widths=badges.map(b=>Math.ceil(c.measureText(b[format]).width)+10);
+          const w=widths.reduce((a,b)=>a+b+4,-4);
+          if (w>right-left-4) continue;
+          const l=clamp(X-w/2,left+2,right-w-2), t=apex-dir*13-9;
+          const side=clamp(t,top+2,bottom-20);
+          const slots=[[l,t]];
+          if (panel && intersects(panel,l-1,t-1,w+2,20)) {
+            if (X<=panel[0]) slots.push([panel[0]-w-4,t]);
+            if (X>=panel[2]) slots.push([panel[2]+4,t]);
+          }
+          if (format==='short') slots.push([l,t-dir*21]);
+          slots.push([X+15,side],[X-15-w,side]);
+          const pos=slots.find(([a,b])=>a>=left+2 && a+w<=right-2 && b>=top+2 &&
+            b+18<=bottom-2 && free(a-1,b-1,w+2,20) && clearPrices(a,b,w,18));
+          if (!pos) continue;
+          let [a,b]=pos;
+          occupied.push([a-1,b-1,a+w+1,b+19]);
+          badges.forEach((badge,i)=>{
+            labels.push({text:badge[format],ink,l:a,t:b,w:widths[i],badge});
+            add('signal',badge.s,a,b,a+widths[i],b+18,-2,true);
+            a+=widths[i]+4;
+          });
+          break;
+        }
+      }
+    }
     for (const centers of [show.overlaps?r.overlaps:[],show.centers?r.centers:[]]) {
       for (const z of centers) {
-        if (line.levels.includes(z.level)) continue;
         const pad=z.level?step*.46:0;
         const a=x(z.from)-pad, b=x(z.to)+pad;
         const h=y(z.high), l=y(z.low);
         if (!inX(a,b)||!Number.isFinite(h+l)||h>bottom||l<top) continue;
-        const ink=levelColor(z.level);
+        const style=lines.boxStyle(v,z);
+        if (style.hidden) continue;
+        const ink=style.color||levelColor(z.level);
         const chosen=focus?.item===z;
         c.fillStyle=ink;c.globalAlpha=alpha*(chosen ? .20 : z.level ? .13 : .06);
         c.fillRect(a,h,b-a,l-h);
@@ -133,23 +276,16 @@
       const X=x(turn.i),Y=y(isTop?bar.high:bar.low)+(isTop?-1:1)*(turn.kind==='dif'?33:20);
       tag((turn.kind==='dif'?'DIF':'柱')+(isTop?'峰':'谷'),X,Y,opts.text,'turn',turn);
     }
-    if (show.signals) for (const s of r.signals) {
-      const end=s.current.end, X=x(end.i),Y=y(end.p)-s.current.dir*19;
-      const tint=s.current.dir===1?opts.up:opts.down;
-      tag(signalName(s)+(s.confirmed||s.kind==='estimate'?'':'?'),X,Y,tint,'signal',s,focus?.item===s);
-    }
-    if (show.signals && focus?.kind==='signal') {
-      for (const [u,tint] of [[focus.item.reference,'#9870dd'],[focus.item.current,color]])
-        unit(u,'focus',tint,4,[],false);
+    if (comparison) {
+      for (const [u,tint] of spans) {
+        const prior=u===comparison.reference, X=x(u.end.i), Y=y(u.end.p);
+        unit(u,'focus',tint,3.5,prior || !u.confirmed ? [5,3] : [],false);
+        if (!inX(X) || !Number.isFinite(Y)) continue;
+        c.beginPath();c.arc(X,Y,6.5,0,Math.PI*2);c.lineWidth=1.8;
+        c.strokeStyle=tint;c.setLineDash(prior?[2,3]:[]);c.stroke();
+      }
     } else if ((focus?.kind==='pen' && show.pens) || (focus?.kind==='segment' && show.segments)) {
       unit(focus.item,'focus',opts.text,2,[2,3],false);
-    }
-    const start=bars[r.start], X=x(r.start),Y=y(start.low);
-    if (start && inX(X) && Number.isFinite(Y) && opts.edit) {
-      const handle=clamp(Y+12,top+7,bottom-7);
-      stroke(X,Y,X,handle,color);dot(X,handle,color,5,!!opts.selected);
-      add('start',start,X,handle,X,handle,-2);
-      if (opts.selected || !r.pens.length) tag('起',X+15,handle,color,'start',start);
     }
     const gap=r.gaps?.at(-1), from=gap?gap.at+Number(gap.skip):r.start;
     const tip=r.pens.at(-1)?.end;
@@ -158,20 +294,76 @@
       const q=opts.quote, endX=clamp(q.x,left,right-1);
       stroke(x(a.i),y(a.p),endX,y(q.price),color,1.3,[2,4]);
     }
+    c.lineCap='round';
+    for (const {X,anchor,Y,apex,dir,ink,priority,badges} of markers) {
+      const mid=-dir*Math.PI/2, cy=apex+dir*arcRadius;
+      c.globalAlpha=alpha*(priority?1:.55);
+      if (X!==anchor) {
+        const d=Math.sign(X-anchor);
+        stroke(anchor+d*4,Y,X-d*11,apex+dir*6,ink,1);
+      }
+      c.beginPath();c.arc(X,cy,arcRadius,mid-halfAngle,mid+halfAngle);
+      c.lineWidth=priority?2.5:1.5;
+      c.strokeStyle=ink;c.setLineDash(badges.every(b=>b.pending)?[3,3]:[]);c.stroke();
+      if (shapes) {
+        // 同一折点上的笔、段按屏幕从左到右分弧，底弧也保持相同顺序。
+        const arc={cx:X,cy,dir}, part=2*halfWidth/badges.length;
+        const yAt=x=>cy-dir*Math.sqrt(arcRadius**2-(x-X)**2);
+        badges.forEach(({s},i)=>{
+          const l=X-halfWidth+i*part, r=X-halfWidth+(i+1)*part;
+          add('signal',s,l,yAt(l),r,yAt(r),-1.5,false,arc);
+        });
+      }
+    }
     // 几何图元先画完，防止高级别边框或后续线段穿过已排好的文字。
-    for (const {text,ink,l,t,w,opacity} of labels) {
+    for (const {text,ink,l,t,w,opacity,badge} of labels) {
+      if (badge) {
+        const {s,chosen,old,pending}=badge;
+        const muted=old && !chosen;
+        const solid=!pending && !old && (chosen || s.unit!=='segment');
+        c.save();c.globalAlpha=alpha;
+        c.beginPath();
+        if (c.roundRect) c.roundRect(l,t,w,18,4);
+        else c.rect(l,t,w,18);
+        c.fillStyle=solid?ink:opts.bg;c.fill();
+        if (!muted && (!solid || chosen)) {
+          c.setLineDash(pending?[2,3]:[]);
+          c.strokeStyle=solid?opts.text:ink;c.lineWidth=chosen?2:1;c.stroke();
+        }
+        if (!muted) c.font='bold 11px "Microsoft YaHei", sans-serif';
+        c.globalAlpha=alpha*(muted ? .8 : 1);
+        c.fillStyle=solid?opts.bg:ink;c.textAlign='center';c.fillText(text,l+w/2,t+9);
+        c.restore();
+        continue;
+      }
       c.globalAlpha=opacity;
       c.fillStyle=opts.bg;c.fillRect(l,t,w,16);
       c.fillStyle=ink;c.fillText(text,l+4,t+8);
+    }
+    if (paintHandle) {
+      if (opts.selected && opts.deferHandle) opts.deferHandle(paintHandle);
+      else paintHandle();
     }
     c.restore();
     if (opts.macd) {
       const pane=opts.macd;
       c.save();c.beginPath();c.rect(left,pane.top,right-left,pane.bottom-pane.top);c.clip();
-      if (show.signals && focus?.kind==='signal') {
-        for (const [u,tint] of [[focus.item.reference,'#9870dd'],[focus.item.current,color]]) {
-          c.fillStyle=tint;c.globalAlpha=alpha*.2;
-          c.fillRect(x(u.start.i)-step/2,pane.top,x(u.end.i)-x(u.start.i)+step,pane.bottom-pane.top);
+      for (const [u,tint] of spans) {
+        const a=x(u.start.i)-step/2, b=x(u.end.i)+step/2, prior=u===comparison.reference;
+        if (!inX(a,b)) continue;
+        c.fillStyle=tint;c.globalAlpha=alpha*.12;
+        c.fillRect(a,pane.top,b-a,pane.bottom-pane.top);
+        c.globalAlpha=alpha;
+        stroke(a,pane.bottom-1,b,pane.bottom-1,tint,2,prior?[4,3]:[]);
+        // 只加强真正计入面积的同向柱，避免把反向柱误画为证据。
+        if (comparison.kind==='dif') continue;
+        c.globalAlpha=alpha*.6;
+        const zero=pane.y(0);
+        for (let i=u.start.i;i<=u.end.i;i++) {
+          const h=bars[i]?.macd_hist;
+          if (!Number.isFinite(h) || h*u.dir<=0 || !inX(x(i))) continue;
+          const Y=pane.y(h);
+          if (Number.isFinite(Y+zero)) stroke(x(i),zero,x(i),Y,tint,clamp(step*.4,1,6));
         }
       }
       c.globalAlpha=alpha;
@@ -180,8 +372,17 @@
         const Y=pane.y(t.value);
         if (Number.isFinite(Y)) dot(x(t.i),Y,t.kind==='hist'?color:ink,2.8,t.confirmed);
       }
+      if ((comparison?.kind==='dif' || comparison?.kind==='double') &&
+          Number.isFinite(comparison.referenceDif) && Number.isFinite(comparison.dif)) {
+        const a=x(comparison.reference.end.i), b=x(comparison.current.end.i);
+        const h=pane.y(comparison.referenceDif), l=pane.y(comparison.dif);
+        if (inX(a,b) && Number.isFinite(h+l)) {
+          stroke(a,h,b,l,opts.text,1.4,[4,4]);
+          dot(a,h,referenceColor,3.8,false);dot(b,l,color,3.2,true);
+        }
+      }
       c.restore();
     }
   }
-  root.ChanOverlay={paint,hit,levelName,levelColor,signalName};
+  root.ChanOverlay={paint,hit,levelName,levelColor,signalName,signalGroups};
 })(globalThis);

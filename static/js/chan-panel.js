@@ -27,7 +27,8 @@
     if (kind==='turn') return (m.kind==='hist'?'柱体':'DIF')+(m.type==='top'?'峰':'谷');
     if (kind==='signal') {
       const unit=m.unit==='pen'?'笔':m.level===1?'段':'上'+(m.level-1)+'级走势';
-      return unit+m.current.number+' · '+({double:'双指标背离',estimate:'面积 ×2 预估',dif:'DIF 背离',area:'面积背离'})[m.kind];
+      return unit+m.current.number+(m.current.dir>0?' ↑':' ↓')+' · '+
+        ({double:'双指标背离',estimate:'面积 ×2 预估',dif:'DIF 背离',area:'面积背离'})[m.kind];
     }
     return titles[kind]+' '+n+(m.dir>0?' ↑':' ↓');
   }
@@ -36,7 +37,8 @@
     if (focus?.kind==='center' && focus.item.level>0) return focus.item;
     return r.centers.findLast(z=>z.level===1 && z.confirmed) || r.centers.at(-1);
   }
-  function centerStatus(r,line,focus) {
+  function centerStatus(v,focus) {
+    const {result:r,line}=v;
     const z=targetCenter(r,focus);
     if (!z) {
       const done=r.segments.filter(u=>u.confirmed).length;
@@ -46,9 +48,51 @@
       return note(reason)+(overlap?row(overlap):'');
     }
     const count=r.centers.filter(z=>z.confirmed).length;
-    const hidden=!line.show.centers || line.levels.includes(z.level);
+    const {hidden}=ChanLines.boxStyle(v,z);
     const total='中枢 '+count+' 已确认'+(count<r.centers.length?' · '+(r.centers.length-count)+' 候选':'');
     return row('<span class="ch-space">'+total+'</span>'+btn('locate-center',hidden?'显示并定位中枢':'定位中枢'));
+  }
+  function boxControls(v,z) {
+    const {line}=v, own=line.boxes?.[ChanLines.boxKey(v,z)], name=z.level?'中枢':'笔重叠';
+    const enabled=z.level?line.show.centers && !line.levels.includes(z.level):line.show.overlaps;
+    const color=own?.color || ChanOverlay.levelColor(z.level);
+    const picker='<label class="ch-row ch-ink">框色<input type="color" data-select="box-color" '+
+      'aria-label="'+name+'颜色" value="'+esc(color)+'"></label>';
+    let html=row(btn('box-toggle',own?.hidden?'恢复此'+name:'隐藏此'+name)+picker+
+      btn('box-reset','默认色',null,!own?.color));
+    if (!enabled) html+=note('当前图层或级别已关闭，逐框设置在打开后生效。');
+    if (z.level===1 && z.confirmed) html+=note(!enabled || own?.hidden?
+      '此中枢已排除，笔背驰按其余有效中枢重算。':'隐藏此中枢会重新计算笔背驰。');
+    return html;
+  }
+  function signalLinks(v,kind,item) {
+    const {line,result:r}=v;
+    if (!line.show.signals || !r.signals.length) return '';
+    const selected=kind==='signal'?item:null;
+    const link=(s,latest)=>{
+      const name=s.unit==='pen'?'笔':s.level===1?'段':'上'+(s.level-1)+'级';
+      const label=name+s.current.number+(s.current.dir>0?'↑':'↓')+ChanOverlay.signalName(s);
+      return '<button type="button" data-act="signal-'+r.signals.indexOf(s)+'" aria-pressed="'+
+        (s===selected)+'" class="'+(s===latest?'ch-latest':!s.confirmed?'ch-estimate':'')+'">'+label+'</button>';
+    };
+    let html='';
+    if (selected) {
+      const same=r.signals.filter(s=>s.current.end.i===selected.current.end.i);
+      if (same.length>1) html+=row('同一折点'+same.map(s=>link(s)).join(''));
+    }
+    const pen=kind==='pen'?item:selected?.unit==='pen'?selected.current:null;
+    const seg=kind==='segment'?item:selected?.level===1?selected.current:
+      pen && r.segments.find(m=>m.firstPen<=pen.number && pen.number<=m.lastPen);
+    const group=seg?r.signals.filter(s=>s.unit==='pen' && s.current.number>=seg.firstPen && s.current.number<=seg.lastPen):
+      selected && ChanOverlay.signalGroups(r).get(selected);
+    if (!group?.length || (!seg && group.length===1)) return html;
+    const latest=group.findLast(s=>s.confirmed);
+    const count=dir=>group.filter(s=>s.confirmed && s.current.dir===dir).length;
+    const pending=group.filter(s=>!s.confirmed).length;
+    const listed=group.length===1 && (group[0]===selected || (html && group[0].current.end.i===selected.current.end.i));
+    return html+note((seg?'段 '+seg.number:'未归段')+' · 笔信号　顶 '+count(1)+'　底 '+count(-1)+
+      (pending?'　预估 '+pending:'')+(latest?'　最新确认 笔'+latest.current.number:''))+
+      (listed?'':row(group.map(s=>link(s,latest)).join('')));
   }
   function describe(v,focus,canDrill) {
     const {bars,result:r}=v,{kind,item:m}=focus;
@@ -110,7 +154,9 @@
       (reading.reference?'参照笔 '+reading.reference.number:'无可用同向参照'));
     if (m.reason) lines.push(m.reason);
     if (kind!=='merged') lines.push(m.confirmed?'确认于 '+(m.confirmedTime || time(m.confirmedAt)):'尚未确认');
-    return '<strong>'+esc(itemTitle(kind,m))+'</strong>'+lines.map(note).join('')+extra;
+    return '<strong>'+esc(itemTitle(kind,m))+'</strong>'+
+      (kind==='center'||kind==='overlap'?boxControls(v,m):'')+lines.map(note).join('')+extra+
+      (['signal','segment','pen'].includes(kind)?signalLinks(v,kind,m):'');
   }
   function appearance({line,v,preferences={},localStyle=false,numbers=true}) {
     const account=ChanLines.effective(ChanLines.defaults,preferences);
@@ -127,6 +173,7 @@
       btn('scope-global','账号全局',!localStyle)+btn('scope-local','仅当前线',localStyle)+'</div>';
     html+=localStyle?note('改动只作用于当前线。点「固定」可锁定现值。'):
       note('全局改哪项，旧线同步哪项。单独设置优先。');
+    html+=note('隐藏中枢会重算笔背驰，笔重叠仅影响显示。');
     if (!numbers) html+=note('编号已被工具栏「1·2」总开关隐藏');
     const colors=ChanLines.colors.map((color,i)=>`<button type="button" class="ch-dot" data-act="color-${i}" aria-label="笔色 ${i+1}" style="background:${color}" aria-pressed="${target.color===color}"></button>`).join('');
     const setting=(key,name,button)=>{
@@ -173,11 +220,11 @@
       btn('hidden',line.hidden?'显示':'隐藏')+btn('delete','删除')+'</div>'+note(status)+'</section>';
     if (line.adjust===adjust && !line.hidden) {
       html+='<section><div class="ch-row">'+btn('new','新笔',line.rule==='new')+btn('old','老笔',line.rule==='old')+
-        btn('compare','差异对照',compare,!v)+btn('relocate','重选起点')+'</div>';
+        btn('compare','差异对照',compare,!v)+btn('locate-start','定位起点')+btn('relocate','重选起点')+'</div>';
       if (v) {
         const r=v.result;
         html+=note(flag+'至 '+barTime(v.bars.at(-1))+' · '+r.pens.length+' 笔 · '+r.segments.length+' 段');
-        if (r.pens.length) html+=centerStatus(r,line,focus);
+        if (r.pens.length) html+=centerStatus(v,focus);
         if (!r.pens.length) html+=note('等待满足间距和极值条件的有效分型');
         html+='<div><span class="ch-key" style="background:'+line.color+'"></span>笔　<span class="ch-key" style="background:#da8627"></span>线段　○ 候选　● 确认</div>';
         if (v.diff) {
@@ -186,15 +233,20 @@
             note('笔 '+pens.here.length+' / '+pens.there.length+'　段 '+segments.here.length+' / '+segments.there.length);
         }
         html+='</section>';
-        const groups=items(r);
+        const groups=line.show.signals?items(r):{...items(r),signal:[]};
         const kind=focus?.kind || Object.keys(groups).find(k=>groups[k].length);
         if (kind) {
           const list=groups[kind], n=focus?list.indexOf(focus.item):list.length-1;
           const select=(name,options)=>'<select aria-label="'+(name==='kind'?'结构类型':'结构位置')+'" data-select="'+name+'">'+options+'</select>';
           const choice=(value,title,selected)=>'<option value="'+value+'" '+(selected?'selected':'')+'>'+esc(title)+'</option>';
+          const title=item=>{
+            const box=kind==='center'||kind==='overlap';
+            const hidden=box && ChanLines.boxStyle(v,item).hidden;
+            return (hidden?'已隐藏 · ':'')+itemTitle(kind,item)+' · '+barTime(v.bars[at(item)]);
+          };
           html+='<section><div class="ch-row">'+select('kind',Object.keys(groups).filter(k=>groups[k].length).map(k=>choice(k,titles[k],k===kind)).join(''))+
-            select('item',list.map((item,i)=>choice(i,itemTitle(kind,item)+' · '+barTime(v.bars[at(item)]),i===n)).join(''))+'</div>';
-          if (n>=0) html+='<div class="ch-rows">'+describe(v,{kind,item:list[n]},target)+'</div>';
+            select('item',list.map((item,i)=>choice(i,title(item),i===n)).join(''))+'</div>';
+          if (n>=0) html+='<div class="ch-rows ch-evidence">'+describe(v,{kind,item:list[n]},target)+'</div>';
           html+='</section>';
         }
         html+='<section>'+appearance(state);

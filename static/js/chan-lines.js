@@ -10,6 +10,7 @@
     for (const key in show) if (typeof line.show?.[key] === 'boolean') show[key] = line.show[key];
     return {start:line.start, rule:line.rule==='old'?'old':'new', show,
       levels:(Array.isArray(line.levels)?line.levels:[]).filter(n=>Number.isInteger(n)&&n>0),
+      ...(line.boxes ? {boxes:structuredClone(line.boxes)} : {}),
       width:line.width===2?2:1, color:/^#[0-9a-f]{6}$/i.test(line.color)?line.color:colors[0]};
   }
   function create(id, start, adjust, number) {
@@ -49,6 +50,18 @@
   }
   function slot(date, period) {
     return root.Drawings.periodBucket(date,period) ?? date;
+  }
+  // 编号会被新结构复用，右沿也会随候选确认和延伸移动。只认最初三个构件的起始槽。
+  // 高级中枢的构件是递归得到的走势，原始位置保存在 basis 中。
+  function boxKey(v,z) {
+    const units=z.level?v.result.segments:v.result.pens;
+    const starts=z.level>1 ? z.basis.map(b=>b.from) : z.formingUnits.map(n=>units[n-1].start.i);
+    return [v.line.rule,z.level,...starts.map(i=>slot(v.bars[i].date,v.period))].join('|');
+  }
+  function boxStyle(v,z) {
+    const {line}=v, own=line.boxes?.[boxKey(v,z)];
+    const enabled=z.level ? line.show.centers && !line.levels.includes(z.level) : line.show.overlaps;
+    return {hidden:!enabled || !!line.hidden || own?.hidden===true, color:own?.color};
   }
   function lowerBound(bars, date, period) {
     const key = slot(date,period);
@@ -224,14 +237,25 @@
       return {at:lowerBound(v.bars,b.date,v.period),time:b.through || b.date};
     };
   }
-  // 手画矩形属于图表，不能写进分析缓存或冻结快照。先把笔投影到矩形所在的时间轴，
-  // 再只替换笔的对比和提示；删框时直接恢复同一份原始结果。
+  function comparePens(base,centers,bars,members) {
+    const comparisons=[];
+    const signals=root.ChanAnalysis.divergences(base.pens,'pen',centers,bars,1,comparisons,members);
+    return {...base,comparisons,signals:replacePenSignals(base,signals)};
+  }
+  // 每次从完整结构重算，保留隐藏框供面板恢复。显隐和手画框都不能写进分析缓存或冻结快照。
   function applyPivots(v, regions) {
     const base=v.automatic || v.result;
     v.result=base;
     v.automatic=null;
     v.pivotPens=null;
-    if (!regions?.length || !base.pens.length) return;
+    if (!base.pens.length) return;
+    // 仅已确认基础中枢影响笔。先求可见自动框的参照，避免把隐藏引起的变化误标为跳过手动画框。
+    const centers=base.centers.filter(z=>z.level!==1 || !z.confirmed || !boxStyle(v,z).hidden);
+    if (centers.length!==base.centers.length) {
+      v.automatic=base;
+      v.result=comparePens(base,centers,v.bars);
+    }
+    if (!regions?.length) return;
     const map=v.map || (i=>i), members=new Map(), groups=new Map();
     const pivotAt=v.pivotAt || chartPivotClock(v,map);
     const pivots=regions.map(rect=>({rect,known:pivotAt(rect)}));
@@ -248,16 +272,15 @@
       }
     }
     if (!members.size) return;
-    const comparisons=[];
-    const signals=root.ChanAnalysis.divergences(base.pens,'pen',base.centers,v.bars,1,comparisons,members);
-    for (const m of comparisons) {
+    const result=comparePens(base,centers,v.bars,members);
+    for (const m of result.comparisons) {
       const n=m.current.number;
       if (members.has(n)) m.pivotNote='手动中枢内';
-      else if (m.reference!==base.comparisons[n-1].reference) m.pivotNote='跳过手动中枢';
+      else if (m.reference!==v.result.comparisons[n-1].reference) m.pivotNote='跳过手动中枢';
     }
     v.automatic=base;
     v.pivotPens=groups;
-    v.result={...base,comparisons,signals:replacePenSignals(base,signals)};
+    v.result=result;
   }
   function poly(view, type) {
     const units=view.result[type].filter(u=>u.confirmed);
@@ -290,7 +313,7 @@
       return data;
     }
   };
-  const api={colors,settings,create,defaults,styleValue,effective,follow,accountStore,slot,indexOf,snapshot,restore,cutoff,resume,frozenGaps,missingRanges,align,view,applyPivots,poly,Store};
+  const api={colors,settings,create,defaults,styleValue,effective,follow,boxKey,boxStyle,accountStore,slot,indexOf,snapshot,restore,cutoff,resume,frozenGaps,missingRanges,align,view,applyPivots,poly,Store};
   if (typeof module!=='undefined') module.exports=api;
   else root.ChanLines=api;
 })(globalThis);
