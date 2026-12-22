@@ -21,7 +21,7 @@ SAMPLE_CONFIG = {
     "impulse": False, "channel": True, "gap": True, "logScale": False,
     "adjust": "hfq", "maPeriods": [5, 13, 34], "bollParams": {"n": 20, "k": 2.5},
     "periodMore": False, "indMore": True, "polyNumbers": False,
-    "annualMa": False,
+    "annualMa": False, "chanLines": False,
 }
 
 
@@ -84,6 +84,7 @@ class PanelConfigApiTest(unittest.TestCase):
         self.assertIs(cfg["indMore"], True)
         self.assertIs(cfg["polyNumbers"], False)
         self.assertIs(cfg["annualMa"], False)
+        self.assertIs(cfg["chanLines"], False)
 
         r = self.client.get("/api/me/panel-config")
         self.assertEqual(r.get_json()["config"], cfg)

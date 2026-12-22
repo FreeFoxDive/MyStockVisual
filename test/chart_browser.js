@@ -610,6 +610,7 @@ window.addEventListener('load', async () => {
     const symbol = '600004.SH', originalFetch = window.fetch;
     const panel = document.getElementById('chan-panel');
     const status = document.getElementById('chan-state');
+    const showChan = document.getElementById('chk-chan');
     const button = name => panel.querySelector('[data-act="' + name + '"]');
     const lines = () => panel.querySelector('[data-select="line"]');
     const reads = [], saves = [], styleSaves = [];
@@ -724,10 +725,33 @@ window.addEventListener('load', async () => {
             chartGesture(handle.x, handle.y, 'mouse', null, [P.x(ctx.dateMap.map['2026-05-19 10:30']), handle.y]);
           } finally { STATE.draw.magnet = magnet; }
           assert(rect.points[0].t === '2026-05-19 10:30', 'move a child rectangle endpoint');
-        } else assert(rect.id === id, 'drilling again reuses the moved child rectangle');
+          back.click();
+          await waitFor(() => STATE.draw._loadedKey === symbol + ':1d' && back.hidden && ready(),
+            'return selects the original daily pen');
+          continue;
+        }
+        assert(rect.id === id, 'drilling again reuses the moved child rectangle');
+        // 第二次在子周期隐藏缠论。返回后续画普通折线，再显示缠论不应抢走选区。
+        showChan.click();
         back.click();
-        await waitFor(() => STATE.draw._loadedKey === symbol + ':1d' && back.hidden && ready(),
-          'return selects the original daily pen');
+        await waitFor(() => STATE.draw._loadedKey === symbol + ':1d' && back.hidden && drawMapper(),
+          'return to the daily chart with Chan hidden');
+        STATE.draw.draft = {tool:'poly',pts:[{idx:12,price:12},{idx:18,price:14}]};
+        finalizeDraft();
+        document.getElementById('dm-poly-continue').click();
+        const daily = drawMapper();
+        chartGesture(daily.x(24), daily.y(12));
+        const draft = STATE.draw.draft;
+        assert(draft?.drawingId === getSelected()?.id && draft.pts.length === 1, 'stage a continuation point');
+        showChan.click();
+        await waitFor(() => ChanDraw.tip(33), 'repaint the source line after the hidden return');
+        assert(!STATE.draw.chanSelected && getSelected()?.id === draft.drawingId && STATE.draw.draft === draft
+          && draft.pts.length === 1, 'showing Chan preserves the ordinary selection and continuation point');
+        cancelDraft();
+        drawUndo();
+        await waitFor(() => !status.hidden, 'remove the temporary ordinary polyline');
+        status.click();
+        await waitFor(() => !panel.hidden && !button('copy-pens').disabled, 'reopen the source line explicitly');
       }
     }
     try {
@@ -742,6 +766,18 @@ window.addEventListener('load', async () => {
         'single click creates and selects a Chan line');
       assert(button('new').getAttribute('aria-pressed') === 'true' && lines().options[0].text.includes(firstStart),
         'new pen rule and original starting candle');
+      assert(showChan.checked && ChanDraw.tip(33), 'Chan lines and their tooltip are on by default');
+      showChan.click();
+      await waitFor(() => panel.hidden && status.hidden && !STATE.draw.chanSelected && !drawPanLocked(),
+        'hiding Chan lines closes the inspector and releases pan');
+      assert(STATE.draw.visible && !ChanDraw.tip(33) && !ChanDraw.capture().length,
+        'only Chan overlays are hidden from the chart and review capture');
+      assert(readCfg(CFG_KEY).chanLines === false, 'remember the Chan visibility setting');
+      showChan.click();
+      await waitFor(() => !status.hidden && ChanDraw.capture()[0]?.start === firstStart && ChanDraw.tip(33),
+        'show the existing line and its tooltip again');
+      status.click();
+      await waitFor(() => !panel.hidden, 'reopen the Chan inspector');
       await checkChanTooltip();
       button('old').click();
       await waitFor(() => button('old')?.getAttribute('aria-pressed') === 'true', 'change rule on one line');
@@ -904,6 +940,19 @@ window.addEventListener('load', async () => {
       button('copy-pens').click();
       assert(getSelected()?.type === 'poly' && getSelected().points.length >= 3 && ChanDraw.capture().length === 1,
         'copy selects a separately editable ordinary polyline and preserves automatic analysis');
+      // 普通折线副本在先，新增缠论线在后。关闭图层不应让 Ctrl+Z 跳过最新操作。
+      const copiedId = getSelected().id;
+      place(9, 'mouse');
+      await waitFor(() => ChanDraw.capture().length === 2 && saves.at(-1)?.count === 2,
+        'save a new Chan line after the ordinary polyline');
+      showChan.click();
+      undo();
+      assert(STATE.draw.drawings.some(d => d.id === copiedId), 'undo preserves the earlier ordinary polyline');
+      await waitFor(() => !showChan.checked && saves.at(-1)?.count === 1,
+        'Ctrl+Z undoes the latest Chan addition while the layer stays hidden');
+      showChan.click();
+      await waitFor(() => ChanDraw.capture().length === 1 && ChanDraw.capture()[0].start === firstStart,
+        'showing the layer again restores only the original Chan line');
       flushPendingSave();
       await Promise.all(pendingDrawingWrites(symbol));
     } finally {

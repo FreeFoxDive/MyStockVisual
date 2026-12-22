@@ -463,9 +463,16 @@ const cases={
       assert.deepEqual(frozen.result.signals,[]);
       assert.deepEqual(ChanLines.snapshot(frozen),snap);
       const prefix=ChanLines.restore(snap).slice(0,12);
+      const quote={time:'10:32',x:200,price:14}, previews=[];
+      const ctx=Object.create(canvas);
+      ctx.setLineDash=dash=>{ctx.dash=dash;};
+      ctx.lineTo=(x,y)=>{if (x===quote.x && y===P.y(quote.price)) previews.push(ctx.dash);};
+      ChanOverlay.paint(ctx,P,ChanLines.view(l,prefix,period),{quote});
+      assert.deepEqual(previews,[],'no preview from a pen before the missing slot');
       rendered.length=0;
-      ChanOverlay.paint(canvas,P,ChanLines.view(l,prefix,period),{quote:{time:'10:32',x:200,price:14}});
-      assert.ok(!rendered.some(t=>t.includes('现价预览')),'no preview from a pen before the missing slot');
+      ChanOverlay.paint(ctx,P,read(),{quote});
+      assert.deepEqual(previews,[[2,4]],'draw a dashed line to the latest quote');
+      assert.ok(!rendered.some(t=>t.includes('现价预览')),'keep the latest bar clear of the quote label');
     }
     const all=sample(1,true),cfg=ChanLines.settings({start:all[1].time});
     const doc={...meta,chanMode:'source',chanLines:[cfg],warmup:all.slice(0,11),bars:all.slice(11)};
@@ -854,11 +861,15 @@ const cases={
     assert.equal(rectangle.chanSourceKey,'key');
     rectangle.points[0].t=child[2].date;
     el('back').onclick();await load;paint();
+    assert.equal(STATE.period,'1d');assert.ok(dr.chanSelected,'a visible return restores the source segment');
     run('drill');await new Promise(resolve=>setImmediate(resolve));await load;
     assert.equal(STATE.period,'30m');assert.equal(arrival.addedId,null);
     assert.equal(request[5],true);assert.deepEqual(request[4],[child[2].date,child[4].date]);
-    el('back').onclick();await load;paint();
-    assert.equal(STATE.period,'1d');assert.ok(STATE.draw.chanSelected);
+    // 已点返回，但父周期尚未加载完。此时隐藏缠论也应取消待恢复的选中态。
+    el('back').onclick();ChanDraw.setVisible(false);await load;paint();
+    ChanDraw.setVisible(true);paint();
+    assert.equal(STATE.period,'1d');
+    assert.ok(!dr.chanSelected && el('panel').hidden,'showing Chan must not replay a pending selection');
     assert.equal(el('back').hidden,true);
     assert.ok(ChanDraw.pick(pt,10));
     const start={px:P.x(1),py:P.y(bars[1].low)+12};

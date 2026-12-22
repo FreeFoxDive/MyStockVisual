@@ -19,9 +19,10 @@
   const basis=()=>ChanPanel.basis[adjust()];
   const last=()=>store?.lines.at(-1);
   const latest=()=>last()?.adjust===adjust() ? last() : null;
+  const visible=()=>STATE.draw.visible && STATE.draw.chanVisible!==false;
   function needsFuture() {
     const data=STATE.klineData;
-    if (!STATE.period.endsWith('m') || data.segment_window) return false;
+    if (STATE.draw.chanVisible===false || !STATE.period.endsWith('m') || data.segment_window) return false;
     const end=data.klines?.at(-1)?.date;
     // 暂停最新线的订阅不应同时收起其余冻结线的预判位置。
     return store.lines.some(l=>l.adjust===adjust() && !l.hidden &&
@@ -54,6 +55,24 @@
     if (!keepPreview) paused=null;
     else if (subscription && ready()) paused=freeze(latest());
     stop?.();stop=subscription=cache=frame=null;
+  }
+  function setVisible(show) {
+    const dr=STATE.draw;
+    if (dr.chanVisible===show) return;
+    dr.chanVisible=show;
+    dr.chanFuture=ready() && needsFuture();
+    if (show) return;
+    // 面板开关不改各条线的 hidden 和快照，重新勾选后仍按原设置显示。
+    if (dr.tool==='chan') setDrawTool('select');
+    if (selected) selectDrawing(null);
+    suspend();
+  }
+  function suspend() {
+    // 返回父周期的行情可能尚未加载完，重新显示时不能再抢走普通画线的选区。
+    restoreFrom=null;
+    hits=[];
+    deactivate(true);
+    panel();
   }
   function liveView(line,live,diff=false) {
     // 缺口导致预判无法接到主图时，与起点缺失一样保留原快照。
@@ -229,6 +248,7 @@
     } catch (e) { info(e.message); return false; }
   }
   function canUndo(op) {
+    // 图层显隐不改变同一复权下缠论与普通画线的撤销顺序。
     if (!ready() || nameOf(store)!==op.scope) return false;
     if (op.preferences) return !profile.conflict;
     return !store.conflict && (op.added || op.removed || op.changed)?.adjust===adjust();
@@ -280,7 +300,7 @@
     // 分钟帧属于当前账号、标的和周期。增删折线只改变行情的接收者，不清空预判或重复取数。
     const s=store;
     const eligible=()=>s===store && !s.conflict && ready() && !!latest() && !latest().hidden &&
-      STATE.draw.visible && !STATE.klineData.segment_window;
+      visible() && !STATE.klineData.segment_window;
     if (!eligible() || !['5m','15m','30m','60m'].includes(s.period)) {
       if (subscription) deactivate();
       return;
@@ -294,7 +314,7 @@
   async function fillHistory(s,line,data) {
     // 使用已有分页与复权接缝检查，不从首屏左端静默改起点。
     try {
-      while (ready() && s===store && latest()===line && data===STATE.klineData && !data.segment_window &&
+      while (ready() && visible() && s===store && latest()===line && data===STATE.klineData && !data.segment_window &&
              data.has_more && line.start<data.klines[0].date && ChanLines.indexOf(data.klines,line.start,s.period)<0) {
         const first=data.klines[0].date;
         await loadOlderKlines(false);
@@ -304,7 +324,7 @@
       if (s===store && latest()===line) info('历史补齐失败 · '+e.message);
     } finally {
       if (s===store && s.loading===line.id) {
-        if (latest()===line && data===STATE.klineData && ChanLines.indexOf(data.klines,line.start,s.period)<0) failedKey=line.id;
+        if (visible() && latest()===line && data===STATE.klineData && ChanLines.indexOf(data.klines,line.start,s.period)<0) failedKey=line.id;
         s.loading=null;dirty();redrawDrawings();
       }
     }
@@ -410,7 +430,7 @@
     button.hidden=true;
     const problem=profile?.conflict?'配置冲突 · 重新读取':profile?.saveError?'配置未保存 · 重试保存':
       store?.conflict?'同步冲突 · 重新读取':store?.saveError?'未保存 · 重试保存':'';
-    if (!STATE.draw.enabled || !STATE.draw.visible || (!store?.lines.length && !problem)) {el.hidden=true;return;}
+    if (!STATE.draw.enabled || !visible() || (!store?.lines.length && !problem)) {el.hidden=true;return;}
     if (!line || STATE.draw.tool!=='select') {
       el.hidden=true;
       if (STATE.draw.tool==='select'&&!STATE.draw.selectedId) {
@@ -443,7 +463,7 @@
   }
   function paint(c,P,ctx,snapshot=false,boxes=STATE.draw._hoverBoxes) {
     if (!snapshot) hits=[];
-    if (!ready() || !store.lines.length || !STATE.draw.visible) {
+    if (!ready() || !store.lines.length || !visible()) {
       if (!snapshot) panel();
       if (ready() && restoreFrom?.period===STATE.period && restoreFrom.symbol===STATE.symbol && !store.lines.length) {
         restoreFrom=null;info('原缠论线已删除，下级标注已保留');
@@ -539,7 +559,7 @@
     return saveLine(line,{start,snapshot:ChanLines.snapshot(changed)});
   }
   function pick(info,radius) {
-    return ready() && STATE.draw.visible && ChanOverlay.hit(hits,info.px,info.py,radius);
+    return ready() && visible() && ChanOverlay.hit(hits,info.px,info.py,radius);
   }
   function down(info,ordinary,radius) {
     const h=pick(info,radius);
@@ -755,13 +775,13 @@
   function back() {
     const entry=stack.pop();
     if (!entry || entry.owner!==store?.user_id || entry.symbol!==STATE.symbol || entry.child!==STATE.period) return;
-    restoreFrom=entry;
+    restoreFrom=visible()?entry:null;
     switchPeriod(entry.period,{data:entry.data,ownerId:entry.owner});
     if (Number.isInteger(entry.zoom?.startValue)) STATE.chart.dispatchAction({type:'dataZoom',...entry.zoom});
     if (!entry.data.segment_window) fetchData({silent:true,retainPanels:true});
   }
   function capture() {
-    if (!ready() || !STATE.draw.visible) return [];
+    if (!ready() || !visible()) return [];
     return store.lines.filter(l=>l.adjust===adjust()&&!l.hidden).map(l=>{
       const config=ChanLines.settings(ChanLines.effective(l,profile.preferences));
       if (STATE.draw.polyNumbers===false) config.show.numbers=false;
@@ -798,11 +818,11 @@
     });
   }
   function tip(idx) {
-    if (!ready() || !STATE.draw.visible || store.basis!==adjust()) return '';
+    if (!ready() || !visible() || store.basis!==adjust()) return '';
     return ChanTooltip.format(views.values(),idx);
   }
   function pivotMembers(id) {
-    if (!ready() || !STATE.draw.visible || store.basis!==adjust()) return [];
+    if (!ready() || !visible() || store.basis!==adjust()) return [];
     const rows=[];
     for (const v of views.values()) {
       const pens=v.pivotPens?.get(id);
@@ -811,6 +831,6 @@
     return rows;
   }
   root.ChanDraw={load,leave,deselect,cancel,dirty,paint,init,place,pick,down,move,up,remove,canUndo,undo,capture,tip,beforeAdjust,
-    pivotMembers,quoteChanged:()=>{if (last()&&STATE.draw.visible) redrawDrawings();},
-    suspend:()=>{deactivate(true);panel();}, hasSelection:()=>!!selected};
+    pivotMembers,setVisible,quoteChanged:()=>{if (last()&&visible()) redrawDrawings();},
+    suspend,hasSelection:()=>!!selected};
 })(globalThis);

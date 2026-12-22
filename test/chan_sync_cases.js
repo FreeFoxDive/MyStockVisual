@@ -197,6 +197,17 @@ const cases={
     send(6);
     STATE.draw.visible=true;ChanDraw.quoteChanged();
     assert.equal(price(paint()),18,'showing the drawing layer must not lose the last received preview');
+    const resumed=subscriptions.at(-1);
+    ChanDraw.setVisible(false);
+    assert.ok(resumed.stopped && STATE.draw.visible && !STATE.draw.chanFuture);
+    send(6,resumed);
+    redrawDrawings();
+    assert.equal(paint(),undefined,'the indicator switch suppresses the Chan overlay');
+    assert.deepEqual(ChanDraw.capture(),[]);
+    ChanDraw.setVisible(true);
+    ChanDraw.quoteChanged();
+    assert.ok(STATE.draw.chanFuture);
+    assert.equal(price(paint()),18,'toggling the indicator keeps the preview and ignores late frames');
     assert.equal(web.puts.length,0,'layer visibility is not an edit');
     send(2,subscriptions.at(-1));ChanDraw.place(1);await flush();
     assert.equal(web.remote.lines[0].snapshot.rows.at(-1)[1],18);

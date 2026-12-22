@@ -157,7 +157,6 @@
     if (a && a.i>=from && opts.quote && Number.isFinite(x(a.i))) {
       const q=opts.quote, endX=clamp(q.x,left,right-1);
       stroke(x(a.i),y(a.p),endX,y(q.price),color,1.3,[2,4]);
-      tag('现价预览 '+q.time,endX,y(q.price)-10,color);
     }
     // 几何图元先画完，防止高级别边框或后续线段穿过已排好的文字。
     for (const {text,ink,l,t,w,opacity} of labels) {

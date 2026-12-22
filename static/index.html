@@ -1283,6 +1283,7 @@ body {
   <span class="separator" style="height:18px;background:var(--border)"></span>
   <label id="lbl-impulse"><input type="checkbox" id="chk-impulse" onchange="onConfigChange()">动力系统</label>
   <label id="lbl-channel"><input type="checkbox" id="chk-channel" onchange="onConfigChange()">通道</label>
+  <label id="lbl-chan" title="显示已绘制的缠论折线及相关标记"><input type="checkbox" id="chk-chan" checked onchange="onConfigChange()">缠论折线</label>
   <label class="extra-ind" id="lbl-gap"><input type="checkbox" id="chk-gap" checked onchange="onConfigChange()">缺口</label>
   <span class="separator" style="height:18px;background:var(--border)"></span>
   <label title="MACD 平滑异同均线 (DIF/DEA + 柱状图)"><input type="checkbox" id="chk-macd" checked onchange="onConfigChange()">MACD</label>
@@ -1798,6 +1799,7 @@ const STATE = {
     magnet: true,        // 磁吸吸附 K 线开高低收
     autoLines: false,    // 自动建议支撑/压力趋势线
     visible: true,       // 画线可见性
+    chanVisible: true,   // 指标栏单独控制缠论图层
     polyNumbers: true,   // 图上显示折线段号
     drawings: [],        // 当前 symbol+period 的画线 (服务器同步)
     selectedId: null,
@@ -5903,7 +5905,7 @@ const CFG_KEY_PHONE = 'visual_chart_config_phone';
 const CFG_CHECK_KEYS = [
   'volume', 'macd', 'kdj', 'rsi', 'atr', 'obv', 'chip', 'info', 'depth',
   'tipRsi', 'tipKdj', 'tipAtr', 'impulse', 'channel', 'gap', 'boll', 'wr', 'cci',
-  'bias', 'dmi', 'cross', 'patterns', 'risk', 'logScale', 'annualMa',
+  'bias', 'dmi', 'cross', 'patterns', 'risk', 'logScale', 'annualMa', 'chanLines',
 ];
 
 /** 拆出勾选态与非勾选态 (纯函数, 便于测试)。 */
@@ -5928,9 +5930,9 @@ function readCfg(key) {
 }
 
 /** 勾选态的设备默认值: 手机首次使用默认折叠基本信息 (窄屏先把图面让出来);
- *  年线默认开启。手机的勾选写进手机专用键，优先于这些默认值。 */
+ *  年线、缠论折线默认开启。手机的勾选写进手机专用键，优先于这些默认值。 */
 function checkDefaults() {
-  return isPhoneUi() ? { info: false, annualMa: true } : {};
+  return isPhoneUi() ? { info: false, annualMa: true, chanLines: true } : {};
 }
 
 /** 当前设备该用哪份勾选态: 手机 = 手机专用键; 其他设备 = 共享键里的勾选部分。
@@ -5957,6 +5959,7 @@ function buildConfig() {
     themeAuto: STATE._themeAuto,
     impulse: document.getElementById('chk-impulse').checked,
     channel: document.getElementById('chk-channel').checked,
+    chanLines: document.getElementById('chk-chan').checked,
     gap: document.getElementById('chk-gap').checked,
     annualMa: document.getElementById('chk-annual-ma').checked,
     boll: document.getElementById('chk-boll').checked,
@@ -6052,6 +6055,8 @@ function applyConfig(cfg) {
   const chkChannel = document.getElementById('chk-channel');
   chkChannel.checked = !!cfg.channel;
   STATE.channelEnabled = !!cfg.channel;
+  document.getElementById('chk-chan').checked = cfg.chanLines !== false;
+  globalThis.ChanDraw?.setVisible(cfg.chanLines !== false);
   const chkGap = document.getElementById('chk-gap');
   // 缺省开启；仅当配置显式 false 时关闭
   chkGap.checked = cfg.gap !== false;
@@ -6598,6 +6603,7 @@ function renderIntraday(data, keepZoom = false) {
 function onConfigChange() {
   STATE.impulseEnabled = document.getElementById('chk-impulse').checked;
   STATE.channelEnabled = document.getElementById('chk-channel').checked;
+  globalThis.ChanDraw?.setVisible(document.getElementById('chk-chan').checked);
   const enableGaps = document.getElementById('chk-gap').checked;
   if (enableGaps && !STATE.gapEnabled) loadOlderKlines(true);
   STATE.gapEnabled = enableGaps;
@@ -8164,6 +8170,8 @@ function applyPeriodUI(period) {
   if (lblImpulse) lblImpulse.style.display = isElderPeriod(period) ? '' : 'none';
   const lblChannel = document.getElementById('lbl-channel');
   if (lblChannel) lblChannel.style.display = isElderPeriod(period) ? '' : 'none';
+  const lblChan = document.getElementById('lbl-chan');
+  if (lblChan) lblChan.style.display = isIntra ? 'none' : '';
   const lblAnnualMa = document.getElementById('lbl-annual-ma');
   if (lblAnnualMa) lblAnnualMa.style.display = period === '1d' ? '' : 'none';
   const lblGap = document.getElementById('lbl-gap');
@@ -11206,6 +11214,10 @@ function buildPalette() {
 }
 
 function setDrawTool(tool) {
+  if (tool === 'chan' && STATE.draw.chanVisible === false) {
+    showToast('请先在指标面板勾选「缠论折线」');
+    return;
+  }
   if (tool === 'macdEllipse' && !globalThis.MacdDraw?.prepare()) return;
   globalThis.ChanDraw?.cancel();
   if (STATE.draw._input) STATE.draw._input.cancel();
