@@ -1,7 +1,11 @@
 """CI 行情、通知均使用夹具；仅允许 Python 测试进程及其子进程访问本机。"""
 import ipaddress
+import os
 import socket
 import sys
+
+# 普通离线用例不启动常驻告警线程。通知专测会显式启用并手动消费各自的队列。
+os.environ.setdefault("ERROR_NOTIFY_DISABLED", "1")
 
 
 def _local_host(host):

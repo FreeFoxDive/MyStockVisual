@@ -33,7 +33,7 @@ class CalendarLiveTests(unittest.TestCase):
         self.enterContext(patch.object(hours, "now", side_effect=lambda: self.now))
         self.enterContext(patch.object(hours, "_paused_years", set()))
         self.enterContext(patch.object(hours, "_notified_pauses", set()))
-        self.enterContext(patch("error_notify.notify_alert", return_value=True))
+        self.notify_alert = self.enterContext(patch("error_notify.notify_alert", return_value=True))
         self.enterContext(patch.object(quote_snapshots, "current", return_value=None))
         self.enterContext(patch.object(stream, "_require_user", return_value={"id": 1}))
 
@@ -103,6 +103,21 @@ class CalendarLiveTests(unittest.TestCase):
         self.assertNotIn("quote", body)
         fetch.assert_not_called()
         quote.assert_not_called()
+
+    def test_segment_after_unverified_year_keeps_bars_and_alerts_once(self):
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.),
+                             index=pd.to_datetime(["2027-12-31", "2028-01-03"]))
+        url = "/api/kline?symbol=588200.SH&period=1d&segment_after=2027-12-31&anchor_close=11"
+        with patch.object(kline, "_segment_page_frame", return_value=(frame, False)):
+            for _ in range(2):
+                response = self.client.get(url)
+                self.assertEqual(response.status_code, 200, response.get_json())
+                page = response.get_json()
+                self.assertEqual([row[0] for row in page["rows"]], ["2028-01-03"])
+                self.assertTrue(page["meta"]["calendar_paused"])
+                self.assertIsNone(page["meta"]["period_close"])
+        self.notify_alert.assert_called_once()
+        self.assertEqual(self.notify_alert.call_args.args[0], "calendar-paused")
 
     def test_weekly_chart_does_not_need_next_years_weekend(self):
         self.assertEqual(kline._period_close("cn", "1w", "2027-12-31"), "2027-12-31 15:00")

@@ -62,14 +62,15 @@ class ChartTransportTest(unittest.TestCase):
 
     def test_segment_pages_on_both_sides_of_the_loaded_window(self):
         for period, dates in (
-            ("1d", pd.bdate_range("2026-01-05", periods=700)),
+            # 700 根日线的两侧页尾都应落在已核验的交易日历内。
+            ("1d", pd.bdate_range("2024-01-05", periods=700)),
             ("1w", pd.date_range("2010-01-08", periods=700, freq="W-FRI")),
             ("1M", pd.date_range("1950-01-31", periods=700, freq="ME")),
             ("30m", pd.date_range("2026-01-05 10:00", periods=700, freq="30min")),
             ("5m", pd.date_range("2026-01-05 09:35", periods=700, freq="5min")),
             ("1m", pd.date_range("2026-01-05 09:31", periods=700, freq="min")),
         ):
-            with self.subTest(period=period):
+            with self.subTest(period=period), patch("error_notify.notify_alert", return_value=True) as notify_alert:
                 frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.),
                                      index=dates)
                 cursor = dates[350]
@@ -105,6 +106,7 @@ class ChartTransportTest(unittest.TestCase):
                 self.assertEqual([row[0] for row in after.get_json()["rows"]], dates[351:651].strftime(fmt).tolist())
                 self.assertTrue(before.get_json()["has_more"])
                 self.assertTrue(after.get_json()["has_more"])
+                notify_alert.assert_not_called()
 
     def test_segment_return_resolves_parent_dates_and_aggregate_buckets(self):
         cases = [

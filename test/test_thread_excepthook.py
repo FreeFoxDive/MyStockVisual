@@ -56,6 +56,7 @@ class ThreadExcepthookTest(unittest.TestCase):
         t = threading.Thread(target=boom, name="boom-thread")
         t.start()
         t.join(timeout=5)
+        self.assertFalse(t.is_alive(), "异常线程未在超时前退出")
 
         self.assertEqual(error_notify.drain_once(), 1)
         self.send.assert_called_once()
