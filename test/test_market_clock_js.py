@@ -37,7 +37,7 @@ class MarketClockScopeTest(unittest.TestCase):
             self.assertNotIn(banned, self.js, f'{banned}: 必须走 options/doc 注入')
 
     def test_declares_the_contract_the_pages_rely_on(self):
-        for name in ('MarketClock', 'localSessionFallback', 'countdownText',
+        for name in ('MarketClock', 'streamAllowed', 'countdownText',
                      'openHintText', 'countdownTargetSec', 'wakeMs', 'safetyMs'):
             self.assertIn(name, self.js)
 

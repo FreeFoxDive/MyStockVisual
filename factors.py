@@ -242,12 +242,7 @@ def last_closed_trading_day(now=None):
 def _prev_trading_day(now):
     """今天之前最近的交易日 (不含今天)。"""
     import market_hours
-    probe = now - timedelta(days=1)
-    for _ in range(30):
-        if market_hours.is_trading_day(probe):
-            return probe.date().isoformat()
-        probe -= timedelta(days=1)
-    return now.date().isoformat()
+    return market_hours.last_trading_day(now - timedelta(days=1)).date().isoformat()
 
 
 def due_day(now=None):
@@ -1172,11 +1167,12 @@ def _check_day(day):
     if not text:
         return "日期格式应为 YYYY-MM-DD"
     import market_hours
-    if not market_hours.is_trading_day(text):
-        return f"{text} 不是交易日"
     latest = last_closed_trading_day()
+    # 先排除未来日期，输入超远年份不是当前任务的日历故障。
     if text > latest:
         return f"{text} 晚于最近已收盘交易日 {latest}"
+    if not market_hours.is_trading_day(text):
+        return f"{text} 不是交易日"
     return None
 
 

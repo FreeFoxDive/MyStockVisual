@@ -91,7 +91,7 @@ function status(over) {
     next_live_in_sec: 1500.0,
     next_stream_at: '2026-09-17 09:00:00',
     next_stream_in_sec: 600.0,
-    calendar_source: 'xshg',
+    calendar_source: 'sse',
   }, over);
 }
 
@@ -121,16 +121,7 @@ function newClock(over) {
   assert.equal(MC.wakeMs(171000), 600000, '钳上界: 不会比安全网更晚');
   assert.equal(MC.wakeMs(null), null);
 
-  // 浏览器时钟兜底与后端 is_live 同口径: 09:15 起算, 含午休排除
   const at = (y, mo, d, h, mi) => new Date(y, mo - 1, d, h, mi).getTime();
-  assert.equal(MC.localSessionFallback(at(2026, 9, 17, 9, 14)), false);
-  assert.equal(MC.localSessionFallback(at(2026, 9, 17, 9, 15)), true, '集合竞价算活跃');
-  assert.equal(MC.localSessionFallback(at(2026, 9, 17, 11, 30)), true);
-  assert.equal(MC.localSessionFallback(at(2026, 9, 17, 11, 31)), false);
-  assert.equal(MC.localSessionFallback(at(2026, 9, 17, 13, 0)), true);
-  assert.equal(MC.localSessionFallback(at(2026, 9, 17, 15, 0)), true);
-  assert.equal(MC.localSessionFallback(at(2026, 9, 17, 15, 1)), false);
-  assert.equal(MC.localSessionFallback(at(2026, 9, 19, 10, 0)), false, '周六');
 
   // ── 侧栏「下一开盘」行 (不重复相位名, 「状态」行已经写了相位) ──
   const st = (over) => Object.assign({ today: '2026-09-17', phase: 'pre' }, over);
@@ -359,7 +350,7 @@ function newClock(over) {
   c7.applyMarketFrame({
     session_phase: 'auction', time: '2026-09-17 09:15:00', quote_live: true, in_session: false,
     is_trading_day: true, next_open_at: '2026-09-17 09:30:00', next_open_in_sec: 900,
-    next_live_at: null, next_live_in_sec: null, calendar_source: 'xshg',
+    next_live_at: null, next_live_in_sec: null, calendar_source: 'sse',
   });
   assert.deepEqual(changes, ['auction:change']);
   assert.equal(c7.live(), true);
@@ -372,7 +363,7 @@ function newClock(over) {
   c7.applyMarketFrame({
     session_phase: 'auction', time: '2026-09-17 09:16:00', quote_live: true, in_session: false,
     is_trading_day: true, next_open_at: '2026-09-17 09:30:00', next_open_in_sec: 840,
-    next_live_at: null, next_live_in_sec: null, calendar_source: 'xshg',
+    next_live_at: null, next_live_in_sec: null, calendar_source: 'sse',
   });
   assert.deepEqual(changes, [], '相位没变不重复回调');
   // 兼容别名: 老帧可能用 phase
@@ -387,11 +378,40 @@ function newClock(over) {
   await answer(0, status({ calendar_source: 'weekday' }));
   assert.equal(c8.degraded(), true, '缺日历包时前端要能提示');
 
-  // ── 从未同步成功时用浏览器时钟兜底 ──────────────────────
+  assert.equal(c8.live(), false);
+  c8.applyMarketFrame(status({calendar_source: 'local', quote_live: true, is_trading_day: true, stream_allowed: true}));
+  assert.equal(c8.live(), true);
+  assert.equal(c8.streamAllowed(), true);
+  c8.applyMarketFrame({calendar_source:'unavailable',is_trading_day:null});
+  assert.equal(c8.live(), false);
+  assert.equal(c8.streamAllowed(), false);
+  assert.equal(c8.state.isTradingDay, null);
+  assert.equal(MC.openHintText(c8.state), '日历不可用');
+  c8.applyMarketFrame(status({calendar_source:'sse', quote_live:true, is_trading_day:true}));
+  assert.equal(c8.live(), true);
+  assert.equal(c8.degraded(), false);
+
+  // 暂停/恢复事件之后，旧探测请求或迟到的行情流帧不能逆转状态。
+  reset();
+  const race = newClock({ onChange() {} });
+  race.start();
+  race.applyMarketFrame(status({server_ms: 3000, calendar_source: 'unavailable'}));
+  await answer(0, status({server_ms: 1000, quote_live: true, stream_allowed: true}));
+  assert.equal(race.live(), false);
+  assert.equal(race.streamAllowed(), false);
+  race.sync('resume', true);
+  race.applyMarketFrame(status({server_ms: 4000, calendar_source: 'local', quote_live: true}));
+  await answer(1, status({server_ms: 4000, calendar_source: 'unavailable'}));
+  race.applyMarketFrame(status({server_ms: 3000, calendar_source: 'unavailable'}));
+  assert.equal(race.live(), true);
+  race.dispose();
+
+  // 从未同步成功时不能仅凭浏览器时钟开始取数
   reset();
   clockNow = at(2026, 9, 17, 9, 20);
   const c9 = newClock({ onChange() {} });
-  assert.equal(c9.live(), true, '09:20 集合竞价: 兜底也应判活跃');
+  assert.equal(c9.live(), false, '未核验日历，不能按工作日估算');
+  assert.equal(c9.streamAllowed(), false);
   clockNow = at(2026, 9, 17, 12, 0);
   assert.equal(c9.live(), false, '午休不算活跃');
 

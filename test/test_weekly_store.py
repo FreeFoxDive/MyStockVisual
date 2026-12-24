@@ -55,6 +55,20 @@ class WeeklyStoreTest(unittest.TestCase):
         store.apply_results(self.uid, payload)
         return payload
 
+    def test_new_year_screen_checks_real_next_open_before_writing(self):
+        with patch.object(trades, "_now", return_value=datetime(2026, 12, 31, 17)):
+            payload = self.results("2026-12-31", dict(orders=[]))
+            self.assertEqual(payload["next_open"], "2027-01-04")
+            with self.assertRaises(store.ValidationError) as invalid:
+                store.apply_results(self.uid, dict(payload, next_open="2027-01-01"))
+            self.assertEqual(invalid.exception.reason, store.Reason.INVALID_NEXT_OPEN)
+            with patch.object(store.market_hours, "next_trading_day",
+                              side_effect=store.market_hours.CalendarUnavailable("unknown")):
+                with self.assertRaises(store.market_hours.CalendarUnavailable):
+                    store.apply_results(self.uid, payload)
+            self.assertFalse(self.account()["plans"])
+            self.assertTrue(store.apply_results(self.uid, payload)["ok"])
+
     def test_seed_and_user_isolation(self):
         self.assertEqual(self.account()["initial_capital"], 200000)
         self.assertEqual(self.account()["max_position_weight"], .1)

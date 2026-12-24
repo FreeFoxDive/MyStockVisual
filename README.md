@@ -52,7 +52,7 @@ venv/Scripts/python.exe -u visual/server.py
 | 实时刷新 | 交易时段每30秒自动拉取快照 |
 | 数据缩放 | 鼠标滚轮 + 滑块，底部可拖动 |
 | 周期切换 | 固定单行周期条，默认约显示 5 项，可触摸横滑或用左右箭头滚至两端；切周期保留当前图表、基本信息和五档，收到新周期数据后原子替换，避免工具栏换行与白屏跳闪 |
-| 周期标注 | 主图左上角常显「周期 · 日期」（`日K · 2026-09-18` / `5分 · 2026-09-18 10:05` / `分时 · 2026-09-18`），13px 加粗，比下面那行 MA5/MA10 图例（11px）大一档；导出截图后也能看出周期。日期取**当前可见末根 bar**（与 MA/BOLL 图例数值同一根，缩放/平移跟着走；`visibleBarIndex` 一处取数，走 `chartModel()` 不逐帧深拷贝整份 option），分时的日期段由 `/api/intraday` 随响应给。**日期以本地时钟为准的窄条件**（`titleDateWithLocalClock`）：正在看最新一根 + 服务器没说今天休市 + 本地当天已走到数据前面（当日 bar 还没从数据源补上来，日K 常见）→ 用本地当天，否则标题会比工具栏实时行情慢一天；拖缩放看历史区间时仍用那根 bar 的日期（不然与旁边 MA 数值对不上），周末/节假日也仍用 bar 日期（那天没有 bar，写上去是假日期）。主图窄于 200px 时整段去掉年份（`5分 · 09-18 10:05`），不做宽度截断（免得切成 `2026-09-…`）。行位由 `mainRowOffsets` 统一算：标题行压在 MA 图例**上一行**（5px 空隙，永不同行），并钳在图表顶部 dataZoom 滑块（2..18px）下沿之下 —— K线主图网格顶只有 2%，矮屏上网格顶到滑块下沿不足一行，不钳就会被滑块压住；底衬盒高按字号推导（`labelFontSize`），标题带半透明底衬，压在蜡烛上也清晰 |
+| 周期标注 | 主图左上角常显「周期 · 日期」（`日K · 2026-09-18` / `5分 · 2026-09-18 10:05` / `分时 · 2026-09-18`），13px 加粗，比下面那行 MA5/MA10 图例（11px）大一档；导出截图后也能看出周期。日期取**当前可见末根 bar**（与 MA/BOLL 图例数值同一根，缩放/平移跟着走；`visibleBarIndex` 一处取数，走 `chartModel()` 不逐帧深拷贝整份 option），分时的日期段由 `/api/intraday` 随响应给。**日期以本地时钟为准的窄条件**（`titleDateWithLocalClock`）：正在看最新一根 + 服务器未标记休市或日历暂停 + 本地当天已走到数据前面（当日 bar 还没从数据源补上来，日K 常见）→ 用本地当天，否则标题会比工具栏实时行情慢一天；拖缩放看历史区间时仍用那根 bar 的日期（不然与旁边 MA 数值对不上），周末、节假日和日历暂停时也保留实际末柱日期。主图窄于 200px 时整段去掉年份（`5分 · 09-18 10:05`），不做宽度截断（免得切成 `2026-09-…`）。行位由 `mainRowOffsets` 统一算：标题行压在 MA 图例**上一行**（5px 空隙，永不同行），并钳在图表顶部 dataZoom 滑块（2..18px）下沿之下 —— K线主图网格顶只有 2%，矮屏上网格顶到滑块下沿不足一行，不钳就会被滑块压住；底衬盒高按字号推导（`labelFontSize`），标题带半透明底衬，压在蜡烛上也清晰 |
 | 请求频率限制 | 服务端令牌桶 120次/分钟 |
 | 安全 | CSP、同源 Cookie 会话、CSRF 双提交、登录爆破锁定；SQL 参数化；日志密钥脱敏 |
 | 交易记录 | 多账户登录，买卖记录增删改查；录入校验日期/日K振幅/成交量；按周/月/年统计盈亏与胜率（默认周，详见 [docs/trades.md](docs/trades.md)） |
@@ -172,7 +172,7 @@ visual/
 | `GET /api/cn/float-holders?symbol=` | 十大流通股东（麦蕊 `/hscp/ltgd`，6h 缓存） |
 | `GET /api/cn/unlock?symbol=` | 解禁限售（麦蕊 `/hscp/jjxs`，12h 缓存；附 解禁市值(亿)、解禁均价(元)=市值÷数量、占流通股% = 解禁数量÷流通股本） |
 | `GET /api/search?q=茅台` | 模糊搜索 (全量A股+ETF，内存+磁盘双层缓存，24h刷新；最多返回 50 条，排序 股票>ETF>指数) |
-| `GET /api/ping` | 市场状态快照（公开免登录）。**不是**高频轮询端点：盘中相位由 SSE 的 `event: market` 推送，它只服务冷启动、兜底心跳、标签页回到前台三处。字段：`is_trading_day` / `in_session`(连续竞价) / `session_phase`(`non_trading\|pre\|auction\|trading\|break\|closed`) / `is_auction` / `quote_live`(含竞价) / `stream_allowed` / `next_open_at` / `next_open_in_sec` / `next_live_at` / `next_live_in_sec` / `next_stream_at` / `next_stream_in_sec` / `calendar_source`(`xshg\|weekday`) / `server_ms` / `time`。前端只用**相对秒数**唤醒，不跟本地时钟比绝对时刻 |
+| `GET /api/ping` | 市场状态快照（公开免登录）。**不是**高频轮询端点：盘中相位由 SSE 的 `event: market` 推送，它只服务冷启动、兜底心跳、标签页回到前台三处。字段：`is_trading_day` / `in_session`(连续竞价) / `session_phase`(`non_trading\|pre\|auction\|trading\|break\|closed\|unavailable`) / `is_auction` / `quote_live`(含竞价) / `stream_allowed` / `next_open_at` / `next_open_in_sec` / `next_live_at` / `next_live_in_sec` / `next_stream_at` / `next_stream_in_sec` / `calendar_source`(`sse\|local\|unavailable`) / `calendar_paused` / `calendar_range` / `calendar_warnings` / `server_ms` / `time`。前端只用**相对秒数**唤醒，不跟本地时钟比绝对时刻 |
 | `POST /api/auth/login` | 登录，返回 `Set-Cookie: session` |
 | `POST /api/auth/logout` | 登出（需登录） |
 | `GET /api/auth/me` | 当前用户，返回 `{username,is_admin,monitor_enabled}`（未登录 401） |
@@ -348,6 +348,38 @@ DINGDING_BOT_SIGN=...
 
 - `LOG_LEVEL`：DEBUG / INFO / WARNING / ERROR，默认 INFO
 - `LOG_FILE`：设了则额外写本地文件（RotatingFileHandler，5MB×3 轮转），便于非 Docker 持久化
+
+### 交易日历
+
+A 股日期由 `cn_calendar.py` 提供。它按年核对 `pandas_market_calendars==5.7.2` 内置 SSE 的完整交易日序列。若主库缺失或日期有误，改用随代码发布的 `cn_holidays.txt`。两者都要匹配独立保存的年度摘要。当前核验到 2027 年底，不把推算年份当成已公布日历。港美股仍使用原来的交易所日历。
+
+在 Visual 独立目录选择对应的部署方式。应用升级需要重新安装依赖并重启进程，Docker 部署须重建镜像。自检不访问网络或行情服务。
+
+```bash
+# 虚拟环境
+./venv/bin/python -m pip install -r requirements.txt
+./venv/bin/python check_calendar.py 2027
+
+# Docker Compose
+docker compose up -d --build stock-visual
+docker compose exec -T stock-visual python check_calendar.py 2027
+```
+
+自检分别检查主库、备用表和服务入口。2027 年的预期摘要为 `ddbb5cbee26eb837`，全年 243 个交易日，首日为 1 月 4 日。任一来源缺失、校验不符或仍有日期差异时自检返回非零。部署后再查 `/api/ping`，确认正在服务的进程已加载新版本。
+
+| `calendar_source` | 运行状态 |
+| --- | --- |
+| `sse` | 使用已核验的主库日期 |
+| `local` | 使用已核验的本地日期，正常运行，约 5 分钟后重试主库 |
+| `unavailable` | 暂停受影响的任务并告警，保留已有数据查询和状态探测。表损坏等故障会在后续请求中重试 |
+
+当日无法核验时，`/api/ping` 返回 `calendar_paused=true` 和 `is_trading_day=null`。下一开盘日尚未公布时，已核验的当日仍有效，缺失字段留空，见 `calendar_warnings`。正常休市返回 `non_trading`，不会触发日历异常告警。
+
+暂停期间，历史盯市仍可查询已核验的区间。A 股历史缓存未命中时，批量查询截止到所需末日收盘，不拼入今日快照。港美股成交可凭对应日期的未复权日 K 校验，缺少有效成交量或价格超出当日范围时拒绝录入。
+
+暂停和恢复通知按年去重。队列满或入队异常时，下次检查同一年会重试。若暂停通知尚未入队就已恢复，取消待发通知，避免只收到恢复消息。
+
+**年度维护。** [上交所发布休市通知](https://www.sse.com.cn/disclosure/dealinstruc/closed/list/)后，按公告在 `cn_holidays.txt` 追加当年休市工作日并注明链接，周六、周日调休上班也不开市。两端更新到收录该年度的库版本。在写入新摘要之前运行 `check_calendar.py 年份`，预期报告未核验。独立核对公告、全年休市日期、各节后首日和两份结果后，才把摘要登记到 `cn_calendar.py` 的 `_VERIFIED`，同步更新年度测试。切勿用推算结果直接生成核验基准。两端重新运行自检和跨年回归。
 
 ### 盘中监控取数
 

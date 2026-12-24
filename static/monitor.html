@@ -435,7 +435,8 @@ function condBadges(p, last) {
   if (p.has_hold_expire) {
     const left = p.hold_days_left;
     const expired = left != null && left <= 0;
-    const text = expired ? "已到期" : left == null ? "到期" : "到期·剩" + left + "日";
+    const text = p.hold_calendar_unavailable ? "到期·日历缺失"
+      : expired ? "已到期" : left == null ? "到期" : "到期·剩" + left + "日";
     out.push(`<span class="badge ${expired ? "expired" : ""}" title="持有满 ${p.hold_days} 个交易日到期推送, 剩余 ${left ?? "—"} 个交易日">${text}</span>`);
   }
   out.push('<span class="badge" title="30 分钟窗口量价加速度异动自动告警">加速</span>');

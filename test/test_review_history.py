@@ -116,10 +116,9 @@ class TestReviewHistory(unittest.TestCase):
         h.publish(1,key)
         self.assertIsNone(h.read(1, key, {})["bars"][0]["amount"])
 
-    def test_fixed_calendar_private_cached_and_fallback(self):
+    def test_fixed_calendar_private_and_verified(self):
         from flask import Flask, g
         from api import api_bp
-        from api.review_history import _calendar_snapshot
 
         app = Flask(__name__)
         app.register_blueprint(api_bp)
@@ -131,30 +130,47 @@ class TestReviewHistory(unittest.TestCase):
 
         client = app.test_client()
         path = "/api/review-history/calendar"
-        _calendar_snapshot.cache_clear()
-        self.addCleanup(_calendar_snapshot.cache_clear)
         self.assertEqual(client.get(path).status_code, 401)
         user["id"] = 1
-        with patch.object(h.market_hours, "_xshg_sorted",
-                          wraps=h.market_hours._xshg_sorted) as compute:
+        result = client.get(path).get_json()
+        self.assertIn(result["source"], ("sse", "local", "mixed"))
+        self.assertEqual((result["start"], result["end"]), h.cn_calendar.coverage())
+        self.assertEqual([day for day in result["days"] if DAY <= day <= META["end"]],
+                         ["2007-06-14", "2007-06-15", "2007-06-18",
+                          "2007-06-19", "2007-06-20", "2007-06-21"])
+        self.assertNotIn("2007-10-01", result["days"])
+        self.assertNotIn("2027-01-01", result["days"])
+        self.assertIn("2027-01-04", result["days"])
+        self.assertEqual(result["years"]["2027"]["count"], 243)
+        self.assertEqual(result["days"], sorted(set(result["days"])))
+        self.assertTrue(all(result["start"] <= d <= result["end"] for d in result["days"]))
+        user["id"] = 2
+        self.assertEqual(client.get(path, headers={"X-Review-User": "1"}).status_code, 403)
+        self.assertEqual(client.get(path).get_json(), result)
+
+    def test_incomplete_year_is_never_treated_as_closed_or_cached(self):
+        client = self._private_client()
+        path = "/api/review-history/calendar"
+        source = h.cn_calendar.source
+        with patch.object(h.cn_calendar, "source", side_effect=lambda d: (
+                "unavailable" if d.year == 2007 else source(d))):
             result = client.get(path).get_json()
-            self.assertEqual(result["source"], "XSHG")
-            self.assertLessEqual(result["start"], DAY)
-            self.assertGreaterEqual(result["end"], META["end"])
-            self.assertEqual([day for day in result["days"] if DAY <= day <= META["end"]],
-                             ["2007-06-14", "2007-06-15", "2007-06-18",
-                              "2007-06-19", "2007-06-20", "2007-06-21"])
-            self.assertNotIn("2007-10-01", result["days"])
-            self.assertEqual(result["days"], sorted(set(result["days"])))
-            self.assertTrue(all(result["start"] <= d <= result["end"] for d in result["days"]))
-            user["id"] = 2
-            self.assertEqual(client.get(path, headers={"X-Review-User": "1"}).status_code, 403)
-            self.assertEqual(client.get(path).get_json(), result)
-            compute.assert_called_once()
-        _calendar_snapshot.cache_clear()
-        with patch.object(h.market_hours, "_xshg_sorted", side_effect=ImportError):
-            self.assertEqual(client.get(path).get_json(),
-                             dict(source="weekday", start=None, end=None, days=[]))
+            self.assertNotIn("2007", result["years"])
+            self.assertNotIn(DAY, result["days"])
+            self.assertIn("2027-01-04", result["days"])
+        self.assertIn(DAY, client.get(path).get_json()["days"])
+        with patch.object(h.cn_calendar, "source", return_value="unavailable"):
+            self.assertEqual(client.get(path).status_code, 503)
+        with patch.object(h.cn_calendar, "days", side_effect=h.cn_calendar.CalendarUnavailable("internal")):
+            response = client.get(path + "?start=" + DAY + "&end=" + DAY)
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.get_json()["code"], "CALENDAR_UNAVAILABLE")
+            self.assertNotIn("internal", response.get_json()["error"])
+            with self.assertRaises(h.cn_calendar.CalendarUnavailable):
+                h.create(1, META)
+            self.assertFalse(h._history_path().exists())
+        self.assertEqual(h.calendar("2027-01-01", "2027-01-03")["days"], [])
+        self.assertEqual(h.calendar("2026-12-31", "2027-01-04")["days"], ["2026-12-31", "2027-01-04"])
 
     def _private_client(self):
         from flask import Flask, g
@@ -298,7 +314,7 @@ class TestReviewHistory(unittest.TestCase):
     def test_local_scan(self):
         folder = ROOT.parent / "data/kline_history/raw/cn/1m/qm1/2007"
         calendar = h.calendar("2007-01-04","2007-12-28")
-        self.assertEqual(calendar["source"],"XSHG")
+        self.assertIn(calendar["source"], ("sse", "local"))
         subprocess.run(["node","--max-old-space-size=64",str(ROOT/"test/review_history_worker.js"),str(folder)],
                        input=json.dumps(calendar["days"]).encode(),check=True,timeout=240)
 

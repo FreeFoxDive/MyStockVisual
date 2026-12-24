@@ -158,8 +158,27 @@ class MonitorApiTest(unittest.TestCase):
             self.assertEqual(row["hold_days"], 10)
             self.assertIsNotNone(row["hold_end_date"], "应预计算到期日")
             self.assertIsInstance(row["hold_days_left"], int)
+            import cn_calendar
+            with mock.patch("market_hours.nth_trading_day", side_effect=cn_calendar.CalendarUnavailable("missing")):
+                data = c.get("/api/monitor/overview").get_json()
+            row = next(p for p in data["positions"] if p["symbol"] == self.HOLD_SYM)
+            self.assertTrue(row["hold_calendar_unavailable"])
+            self.assertIsNone(row["hold_end_date"])
+            self.assertIsNone(row["hold_days_left"])
         finally:
             trades.delete_model(mid)
+
+    def test_trading_days_remaining_check_only_the_requested_range(self):
+        import cn_calendar
+        from api.monitor import _trading_days_between
+
+        self.assertEqual(_trading_days_between("2026-12-31", "2027-01-04"), 2)
+        self.assertEqual(_trading_days_between("2027-02-05", "2027-02-14"), 0)
+        self.assertEqual(_trading_days_between("2027-12-31", "2027-12-31"), 1)
+        with mock.patch.object(cn_calendar, "days", side_effect=cn_calendar.CalendarUnavailable("missing")):
+            self.assertEqual(_trading_days_between("2027-01-04", "2026-12-31"), 0)
+            with self.assertRaises(cn_calendar.CalendarUnavailable):
+                _trading_days_between("2027-01-01", "2027-01-04")
 
     def test_self_toggle_enabled(self):
         c = self._client("bob")

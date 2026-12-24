@@ -126,6 +126,7 @@ def _market_frame() -> str:
         "next_live_at": st["next_live_at"],
         "next_live_in_sec": st["next_live_in_sec"],
         "calendar_source": st["calendar_source"],
+        "calendar_paused": st["calendar_paused"],
         "server_ms": st["server_ms"],
     }
     return "event: market\ndata: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
@@ -298,6 +299,9 @@ def stream_quotes():
                     worker.wait(last_revision if active or phase == "break" else worker.revision, QUOTE_SSE_TICK)
                 else:
                     time.sleep(QUOTE_SSE_TICK)
+        except market_hours.CalendarUnavailable:
+            # 建流后日历失效，先通知浏览器停止轮询，然后正常释放连接。
+            yield _market_frame()
         finally:
             market.unregister_quote_interest(token)
             release_slot()
@@ -344,10 +348,12 @@ def stream_status():
     if not user:
         return _error("未登录", 401)
     st = market_hours.market_status()
-    allowed = market_hours.can_connect_stream()
+    allowed = st["stream_allowed"]
     return _json({
         "ok": True,
         "sse_allowed": allowed,
+        "calendar_source": st["calendar_source"],
+        "calendar_paused": st["calendar_paused"],
         "in_session": st["in_session"],
         "session_phase": st["session_phase"],
         "quote_live": st["quote_live"],

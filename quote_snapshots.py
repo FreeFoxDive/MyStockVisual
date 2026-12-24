@@ -93,7 +93,11 @@ class SnapshotWorker:
         quote = next((pools[pool][symbol] for pool in POOLS if symbol in pools[pool]), None)
         if not quote:
             return None, True
-        phase = market_hours.session_phase(now)
+        try:
+            phase = market_hours.session_phase(now)
+        except market_hours.CalendarUnavailable:
+            # 只读最后一份快照，不让缺失的交易日历触发实时补抓。
+            return {**quote, "quote_status": "last_quote"}, False
         day = now.date().isoformat()
         recently_observed = now.replace(tzinfo=CST).timestamp() - quote["snapshot_received_at"] <= MAX_LIVE_AGE
         fresh = quote["quote_trade_date"] == day and recently_observed
@@ -312,11 +316,15 @@ class SnapshotWorker:
         self._restore()
         while True:
             started = time.monotonic()
+            interval = 10
             try:
                 now = market_hours.now()
                 day = now.date().isoformat()
+                # 主库和已核验的备用表都允许采集。日历不可用时 session_phase
+                # 抛出 CalendarUnavailable，连盘后恢复也不能用猜测的日期执行。
                 phase = market_hours.session_phase(now)
-                if phase in market_hours.LIVE_PHASES and market_hours.calendar_source() == "xshg":
+                if phase in market_hours.LIVE_PHASES:
+                    interval = INTERVAL
                     for pool in POOLS:
                         if market_hours.is_live():
                             self._fetch(pool, day)
@@ -324,9 +332,9 @@ class SnapshotWorker:
                     self.rounds += 1
                     if perf.ENABLED and self.rounds % 20 == 0:
                         self._report_rounds()
-                elif phase == "break" and market_hours.calendar_source() == "xshg":
+                elif phase == "break":
                     self._recover_midday(day)
-                elif phase in ("closed", "pre", "non_trading") and market_hours.calendar_source() == "xshg":
+                elif phase in ("closed", "pre", "non_trading"):
                     # A restart during a weekend or pre-open can recover a missing close.
                     recent = market_hours.last_trading_day(now if phase != "pre" else now.date() - timedelta(days=1))
                     if recent:
@@ -338,8 +346,10 @@ class SnapshotWorker:
                         if self.archive_dirty:
                             self._save()
                             self.archive_dirty = False
+            except market_hours.CalendarUnavailable:
+                # 日历层负责聚合告警。保留线程，下一轮重新检查。
+                interval = 10
             except Exception as exc:
                 log.warning("快照采集轮次失败: %s", sanitize_error(exc))
-            interval = INTERVAL if market_hours.is_live() else 10
             elapsed = time.monotonic() - started
             time.sleep(interval - elapsed % interval)

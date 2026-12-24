@@ -1,14 +1,16 @@
-"""A 股交易日历与时段 (visual 自包含)。
-
-优先 pandas_market_calendars 的 XSHG 日历; 包缺失时降级为周一~周五 + 固定时段,
-并打一条警告, 不阻止服务启动。
-"""
+"""A 股交易日历与时段。无法核验的日期显式暂停，不能误作开市或休市。"""
 from __future__ import annotations
 
-from bisect import bisect_left
 from datetime import date, datetime, time as wall_time, timedelta, timezone
-from functools import lru_cache
 import logging
+import threading
+
+if __package__:
+    from . import cn_calendar
+else:
+    import cn_calendar
+
+CalendarUnavailable = cn_calendar.CalendarUnavailable
 
 log = logging.getLogger("market_hours")
 
@@ -44,72 +46,90 @@ def _now():
     """模块内部取当前北京时间 (避开与形参 now 的重名)。"""
     return now()
 
-_warned_fallback = False
+
+# 日历状态与最后一次成功入队的状态分别记录。两者不同才需要通知。
+_paused_years = set()
+_notified_pauses = set()
+_alert_lock = threading.Lock()
 
 
-@lru_cache(maxsize=16)
-def _xshg_days(start_year: int, end_year: int):
-    import pandas_market_calendars as mcal
+def _calendar_event(year, paused):
+    with _alert_lock:
+        changed = (year in _paused_years) != paused
+        needs_notice = (year in _notified_pauses) != paused
+        if not changed and not needs_notice:
+            return
+        title = "交易日历不可用" if paused else "交易日历已恢复"
+        text = (f"{year} 年 A 股交易日无法核验，已暂停依赖该日期的任务，请检查日历版本和年度表。"
+                if paused else f"{year} 年 A 股交易日已通过核验，按原计划运行。")
+        if changed:
+            if paused:
+                _paused_years.add(year)
+            else:
+                _paused_years.discard(year)
+            log.warning("%s: %s", title, text)
+        if not needs_notice:
+            # 暂停未入队就已恢复，无需单独发送恢复。
+            return
+        # 锁内只做非阻塞入队，避免并发检查重复通知。失败时由下次检查重试。
+        try:
+            if __package__:
+                from . import error_notify
+            else:
+                import error_notify
+            queued = error_notify.notify_alert("calendar-paused" if paused else "calendar-restored", title, text)
+        except Exception:
+            queued = False
+        if not queued:
+            if changed:
+                log.warning("%s 年日历状态通知未入队，将在下次检查时重试", year)
+            return
+        if paused:
+            _notified_pauses.add(year)
+        else:
+            _notified_pauses.discard(year)
 
-    calendar = mcal.get_calendar("XSHG")
-    schedule = calendar.schedule(
-        start_date=f"{start_year}-01-01",
-        end_date=f"{end_year}-12-31",
-    )
-    return frozenset(schedule.index.strftime("%Y-%m-%d"))
+
+def _needs_recovery_check(year):
+    return year in _paused_years or year in _notified_pauses
 
 
-@lru_cache(maxsize=16)
-def _xshg_sorted(start_year: int, end_year: int):
-    """交易日按日期升序 (YYYY-MM-DD 字典序即时间序), 供二分找「下一个交易日」。
-
-    原来的逐日 is_trading_day 扫描带 10 天上限, 长假 (春节/国庆叠加周末) 超限
-    就静默放弃; 这里对缓存日历做二分, 没有天数上限。
-    """
-    return tuple(sorted(_xshg_days(start_year, end_year)))
-
-
-def calendar_source() -> str:
-    """交易日历来源: "xshg" (pandas_market_calendars) 或 "weekday" (降级)。
-
-    降级时节假日会被当交易日 (抓到陈旧快照), 接口透出这个字段让前端能提示,
-    不再只在日志里 warning。
-    """
-    y = _now().year
+def _checked(fn, day, **kwargs):
     try:
-        _xshg_days(y - 1, y + 1)
-        return "xshg"
-    except Exception:
-        return "weekday"
+        result = fn(day, **kwargs)
+    except CalendarUnavailable as exc:
+        _calendar_event(exc.year or day.year, True)
+        raise
+    # 跨年顺延可能只读取结果年。不能凭一次成功查询推断起算年已恢复。
+    if _paused_years or _notified_pauses:
+        years = {day.year}
+        if isinstance(result, str):
+            years.add(int(result[:4]))
+        for year in years:
+            if _needs_recovery_check(year) and cn_calendar.source(date(year, 1, 1)) != "unavailable":
+                _calendar_event(year, False)
+    return result
 
 
-def _weekday_fallback(day: str) -> bool:
-    global _warned_fallback
-    if not _warned_fallback:
-        log.warning("未安装 pandas_market_calendars, 交易日降级为周一~周五")
-        _warned_fallback = True
-    try:
-        dt = datetime.strptime(day, "%Y-%m-%d")
-    except ValueError:
-        return False
-    return dt.weekday() < 5
+def calendar_source(day=None) -> str:
+    """sse 和 local 均已逐日核验。unavailable 不表示休市。"""
+    day = _as_date(day) or _now().date()
+    origin = cn_calendar.source(day)
+    if origin == "unavailable" or _needs_recovery_check(day.year):
+        _calendar_event(day.year, origin == "unavailable")
+    return origin
+
+
+def calendar_available(day=None) -> bool:
+    return calendar_source(day) != "unavailable"
 
 
 def is_trading_day(value=None) -> bool:
-    """value 为 datetime 或 YYYY-MM-DD; 默认今天。"""
-    now = value if isinstance(value, datetime) else None
-    if now is None and value is None:
-        now = _now()
-    if now is not None:
-        day = now.strftime("%Y-%m-%d")
-        year = now.year
-    else:
-        day = str(value)[:10]
-        year = int(day[:4])
-    try:
-        return day in _xshg_days(year - 1, year + 1)
-    except Exception:
-        return _weekday_fallback(day)
+    """value 为 datetime、date 或 YYYY-MM-DD，默认北京时间今天。"""
+    day = _now().date() if value is None else _as_date(value)
+    if day is None:
+        return False
+    return _checked(cn_calendar.is_trading_day, day)
 
 
 def _mins(h, m):
@@ -259,7 +279,7 @@ def _as_date(value):
     if value is None:
         return None
     if isinstance(value, datetime):
-        return value.date()
+        return value.astimezone(_CST).date() if value.tzinfo else value.date()
     if isinstance(value, date):
         return value
     try:
@@ -268,53 +288,16 @@ def _as_date(value):
         return None
 
 
-def next_trading_day(day=None, inclusive: bool = False) -> datetime | None:
-    """day 当天 (inclusive) 或之后第一个交易日 (00:00 时刻); 找不到返回 None。
-
-    走缓存日历二分, 没有长假天数上限 (旧实现逐日扫 10 天就放弃)。
-    """
+def next_trading_day(day=None, inclusive: bool = False) -> datetime:
+    """下一个交易日零点，inclusive 时允许当天。"""
     base = _as_date(day) or _now().date()
-    if not inclusive:
-        base += timedelta(days=1)
-    try:
-        days = _xshg_sorted(base.year - 1, base.year + 1)
-    except Exception:
-        # 日历包缺失: 退化为周一~周五, 与 is_trading_day 的降级口径一致
-        for _ in range(400):
-            if _weekday_fallback(base.isoformat()):
-                return datetime(base.year, base.month, base.day)
-            base += timedelta(days=1)
-        return None
-    i = bisect_left(days, base.isoformat())
-    if i >= len(days):
-        return None
-    return datetime.strptime(days[i], "%Y-%m-%d")
+    return datetime.fromisoformat(_checked(cn_calendar.next_day, base, inclusive=inclusive))
 
 
-def last_trading_day(day=None) -> datetime | None:
-    """day 当天 (含) 或之前最近的交易日 (00:00 时刻); 找不到返回 None。
-
-    与 next_trading_day 对称, 同样走缓存日历二分 (长假无天数上限)。用途: 非交易日要给
-    「当天最后一份盘口」找一个归属交易日 —— 周末/假期回源取到的还是上一个交易日那份,
-    落档时得挂在那个交易日上 (market._depth_snapshot_key), 否则连 key 都拼不出来,
-    那份刷新结果既不落盘也不进内存, 每次查看都要重新回源。
-    """
+def last_trading_day(day=None) -> datetime:
+    """当天或之前最近的交易日零点，供盘口等历史快照确定归属。"""
     base = _as_date(day) or _now().date()
-    try:
-        days = _xshg_sorted(base.year - 1, base.year + 1)
-    except Exception:
-        # 日历包缺失: 退化为周一~周五, 与 is_trading_day 的降级口径一致
-        for _ in range(400):
-            if _weekday_fallback(base.isoformat()):
-                return datetime(base.year, base.month, base.day)
-            base -= timedelta(days=1)
-        return None
-    i = bisect_left(days, base.isoformat())
-    if i >= len(days) or days[i] != base.isoformat():
-        i -= 1                      # 二分落到的是"之后第一个", 当天不是交易日就往回退一格
-    if i < 0:
-        return None
-    return datetime.strptime(days[i], "%Y-%m-%d")
+    return datetime.fromisoformat(_checked(cn_calendar.previous_day, base, inclusive=True))
 
 
 def _at(day: datetime | None, hm) -> datetime | None:
@@ -443,19 +426,33 @@ def market_status(now: datetime | None = None) -> dict:
     .timestamp() 会在 UTC 容器里被当成 UTC, 整体差 8 小时。
     """
     now = now or _now()
-    phase = session_phase(now)
+    origin = calendar_source(now)
+    available = origin != "unavailable"
+    phase = session_phase(now) if available else "unavailable"
     live = phase in LIVE_PHASES
-    stream_ok = can_connect_stream(now)
-    nxt_live = None if live else next_live_at(now)
-    nxt_open = next_session_open(now)
-    nxt_stream = None if stream_ok else next_stream_at(now)
+    stream_ok = available and can_connect_stream(now)
+    missing = set()
+
+    def target(fn):
+        # 比如已能确定今天收盘、却还不知道明年的开盘日。只省略缺失字段。
+        if available:
+            try:
+                return fn(now)
+            except CalendarUnavailable as exc:
+                missing.add(str(exc))
+        return None
+
+    nxt_live = None if live else target(next_live_at)
+    nxt_open = target(next_session_open)
+    nxt_stream = None if stream_ok else target(next_stream_at)
+    chart_target = target(minute_chart_target)
     return {
         "time": str(now),
         "server_ms": int(now.replace(tzinfo=_CST).timestamp() * 1000),
-        "is_trading_day": is_trading_day(now),
-        "in_session": in_session(now),
+        "is_trading_day": is_trading_day(now) if available else None,
+        "in_session": available and in_session(now),
         "session_phase": phase,
-        "minute_chart_target": _fmt_dt(minute_chart_target(now)),
+        "minute_chart_target": _fmt_dt(chart_target),
         "is_auction": phase == "auction",
         "quote_live": live,
         "stream_allowed": stream_ok,
@@ -465,7 +462,10 @@ def market_status(now: datetime | None = None) -> dict:
         "next_live_in_sec": _secs_until(nxt_live, now),
         "next_stream_at": _fmt_dt(nxt_stream),
         "next_stream_in_sec": _secs_until(nxt_stream, now),
-        "calendar_source": calendar_source(),
+        "calendar_source": origin,
+        "calendar_paused": not available,
+        "calendar_range": cn_calendar.coverage(),
+        "calendar_warnings": sorted(missing),
     }
 
 
@@ -473,7 +473,7 @@ def nth_trading_day(start_day: str, n: int):
     """推荐持仓周期的第 n 个交易日 (含起算日)。
 
     start_day 当天若是交易日则计为第 1 日, 否则从其后第一个交易日起算。
-    n < 1 或日期无效返回 None; 一年内找不到也返回 None。
+    n < 1 或日期无效返回 None，超出核验范围则暂停该计算。
     """
     try:
         n = int(n)

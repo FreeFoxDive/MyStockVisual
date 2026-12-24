@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, closing, ExitStack
-from datetime import date, timedelta, datetime, timezone
+from datetime import date, datetime, timezone
 from enum import StrEnum
 import hashlib
 import itertools
@@ -22,9 +22,9 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 if __package__:
-    from . import market_hours, memguard, trades
+    from . import cn_calendar, memguard, trades
 else:
-    import market_hours
+    import cn_calendar
     import memguard
     import trades
 
@@ -177,16 +177,38 @@ def _time(t):
     return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M")
 
 
+def _calendar_source(sources):
+    sources = set(sources)
+    if not sources or not sources <= {"sse", "local"}:
+        raise cn_calendar.CalendarUnavailable("所选区间的交易日历不完整，请调整日期或更新日历后重试")
+    return sources.pop() if len(sources) == 1 else "mixed"
+
+
 def calendar(start, end):
     first, last = _bounds(start, end)
-    try:
-        dates = market_hours._xshg_days(first.year, last.year)
-        return dict(source="XSHG", days=sorted(d for d in dates if start <= d <= end))
-    except Exception:
-        return dict(source="weekday", days=[
-            (first + timedelta(days=i)).isoformat() for i in range((last-first).days + 1)
-            if (first.weekday() + i) % 7 < 5
-        ])
+    dates = cn_calendar.days(first, last)
+    source = _calendar_source(cn_calendar.source(date(year, 1, 1))
+                              for year in range(first.year, last.year + 1))
+    return dict(source=source, days=list(dates))
+
+
+def calendar_snapshot():
+    """统一下发已核实的年份，浏览器无需上传本机文件的日期范围。"""
+    start, end = cn_calendar.coverage()
+    years, days = {}, []
+    for year in range(int(start[:4]), int(end[:4]) + 1):
+        try:
+            source = cn_calendar.source(date(year, 1, 1))
+            if source == "unavailable":
+                continue
+            dates = cn_calendar.trading_days(year, year)
+        except cn_calendar.CalendarUnavailable:
+            continue
+        if dates:
+            years[year] = dict(source=source, count=len(dates))
+            days.extend(dates)
+    source = _calendar_source(info["source"] for info in years.values())
+    return dict(source=source, start=start, end=end, years=years, days=days)
 
 
 def _get(con, owner, key):
@@ -213,7 +235,7 @@ def create(owner, data):
             or vol not in ("手", "股", "原始") or amt not in ("元", "千元", "原始")
             or not 1 <= len(key) <= 8192):
         raise Problem("标的、文件或单位设置有误")
-    _bounds(start, end)
+    calendar(start, end)  # 校验日历后再创建暂存版本。
     fingerprint = hashlib.sha256(json.dumps(values).encode()).hexdigest()
     now = int(time.time())
     with import_slot(), db(writable=True) as con:
@@ -540,7 +562,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         result = import_qm1(**vars(args))
-    except (Problem, OSError, sqlite3.Error, UnicodeError) as exc:
+    except (Problem, cn_calendar.CalendarUnavailable, OSError, sqlite3.Error, UnicodeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False))
 

@@ -1072,7 +1072,6 @@ class SnapshotWorkerTest(unittest.TestCase):
             worker = quote_snapshots.SnapshotWorker(Mock(), archive)
             now = datetime(2026, 11, 25, 10)
             with patch.object(quote_snapshots.market_hours, "now", return_value=now), \
-                 patch.object(quote_snapshots.market_hours, "calendar_source", return_value="xshg"), \
                  patch.object(quote_snapshots.time, "sleep", side_effect=InterruptedError), \
                  patch.object(worker, "_fetch") as fetch, self.assertRaises(InterruptedError):
                 worker.run()

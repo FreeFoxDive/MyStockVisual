@@ -1865,9 +1865,12 @@ def _validate_price_on_bar(symbol, date_str, price, side_label, leg_prefix=""):
     当天优先由实时快照生成 OHLC；历史日期也必须有日 K，避免把非交易日
     或错价静默写入。
     """
+    from market_hours import CalendarUnavailable
     try:
         from market import get_daily_bar
         bar = get_daily_bar(symbol, date_str)
+    except CalendarUnavailable:
+        raise
     except Exception:
         bar = None
     return _validate_price_against_bar(bar, date_str, price, side_label, leg_prefix)
@@ -1877,12 +1880,11 @@ def _repo_maturity(entry_date, tenor_days):
     """逆回购到期日 = 买入日 + 期限 (自然日); 落在非交易日则顺延到下一交易日。"""
     try:
         d = date.fromisoformat(str(entry_date)[:10]) + timedelta(days=int(tenor_days))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
     import market_hours
-    while not market_hours.is_trading_day(d.strftime("%Y-%m-%d")):
-        d += timedelta(days=1)
-    return d.isoformat()
+    maturity = market_hours.next_trading_day(d, inclusive=True)
+    return maturity.date().isoformat() if maturity else None
 
 
 def _repo_net_income(principal, rate_pct, days, commission_rate):
@@ -2213,9 +2215,12 @@ def _clean_batch(data, existing=None, *, weekly=False):
         if warning:
             return None, warning
 
+    from market_hours import CalendarUnavailable
     try:
         from market import get_daily_bars
         bars = get_daily_bars(symbol, [leg["date"] for leg in legs])
+    except CalendarUnavailable:
+        raise
     except Exception:
         bars = {}
     for leg in legs:

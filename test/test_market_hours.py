@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import queue
 import sys
 import unittest
 from datetime import datetime, timezone
@@ -151,23 +152,23 @@ class LastTradingDayTest(unittest.TestCase):
     """最近一个已收盘的交易日 —— 非交易日给"当天最后一份盘口"找归属交易日用。"""
 
     def test_inclusive_and_walks_back(self):
-        days = ("2026-09-11", "2026-09-14", "2026-09-15")   # 周五 / 周一 / 周二
-        with mock.patch.object(market_hours, "_xshg_sorted", return_value=days):
-            # 当天是交易日 → 就是它自己 (含当天)
-            self.assertEqual(market_hours.last_trading_day(datetime(2026, 9, 15, 10, 0)),
-                             datetime(2026, 9, 15))
-            # 周六/周日 → 退到周五 (跨周末)
-            self.assertEqual(market_hours.last_trading_day(datetime(2026, 9, 12, 10, 0)),
-                             datetime(2026, 9, 11))
-            self.assertEqual(market_hours.last_trading_day("2026-09-13"), datetime(2026, 9, 11))
-            # 假期 (日历里整天缺档) → 继续往前退
-            self.assertEqual(market_hours.last_trading_day(datetime(2026, 9, 14, 7, 0)),
-                             datetime(2026, 9, 14))
+        # 当天是交易日 → 就是它自己 (含当天)
+        self.assertEqual(market_hours.last_trading_day(datetime(2026, 9, 15, 10, 0)),
+                         datetime(2026, 9, 15))
+        # 周六/周日 → 退到周五 (跨周末)
+        self.assertEqual(market_hours.last_trading_day(datetime(2026, 9, 12, 10, 0)),
+                         datetime(2026, 9, 11))
+        self.assertEqual(market_hours.last_trading_day("2026-09-13"), datetime(2026, 9, 11))
+        # 假期 (日历里整天缺档) → 继续往前退
+        self.assertEqual(market_hours.last_trading_day(datetime(2026, 9, 14, 7, 0)),
+                         datetime(2026, 9, 14))
 
-    def test_weekday_fallback_when_calendar_missing(self):
-        with mock.patch.object(market_hours, "_xshg_sorted", side_effect=RuntimeError("no cal")):
-            self.assertEqual(market_hours.last_trading_day(datetime(2026, 9, 12, 10, 0)),
-                             datetime(2026, 9, 11))
+    def test_verified_backup_when_calendar_missing(self):
+        with mock.patch.dict(market_hours.cn_calendar._cache, clear=True), \
+                mock.patch.object(market_hours.cn_calendar, "_sse_days", side_effect=ImportError):
+            self.assertEqual(market_hours.last_trading_day("2027-01-01"), datetime(2026, 12, 31))
+            self.assertEqual(market_hours.next_trading_day("2026-12-31"), datetime(2027, 1, 4))
+            self.assertEqual(market_hours.calendar_source("2027-01-01"), "local")
 
 
 class NextOpenTest(unittest.TestCase):
@@ -238,6 +239,10 @@ class NextOpenTest(unittest.TestCase):
 class MarketStatusTest(unittest.TestCase):
     """接口透传的统一快照: 字段口径与 server_ms 时区。"""
 
+    def setUp(self):
+        self.enterContext(mock.patch.object(market_hours, "_paused_years", set()))
+        self.enterContext(mock.patch.object(market_hours, "_notified_pauses", set()))
+
     def _status(self, when: str):
         dt = datetime.strptime(when, "%Y-%m-%d %H:%M:%S")
         with mock.patch.object(market_hours, "is_trading_day", return_value=True):
@@ -260,7 +265,7 @@ class MarketStatusTest(unittest.TestCase):
         self.assertFalse(st["quote_live"])
         self.assertEqual(st["next_live_at"], "2026-09-18 09:15:00")
         self.assertEqual(st["next_live_in_sec"], 63900.0)
-        self.assertEqual(st["calendar_source"], "xshg")
+        self.assertIn(st["calendar_source"], ("sse", "local"))
 
     def test_server_ms_is_beijing_epoch(self):
         """now 是 naive 北京时间: 直接 .timestamp() 会在 UTC 容器里差 8 小时。"""
@@ -269,20 +274,132 @@ class MarketStatusTest(unittest.TestCase):
                                 tzinfo=timezone.utc).timestamp() * 1000)
         self.assertEqual(st["server_ms"], expected)
 
-    def test_calendar_source_reports_degradation(self):
-        with mock.patch.object(market_hours, "_xshg_days",
-                               side_effect=ImportError("no pandas_market_calendars")):
-            self.assertEqual(market_hours.calendar_source(), "weekday")
-        self.assertEqual(market_hours.calendar_source(), "xshg")
+    def test_new_year_transitions(self):
+        self.assertFalse(market_hours.is_trading_day("2027-01-01"))
+        self.assertEqual(market_hours.next_trading_day("2026-12-31"), datetime(2027, 1, 4))
+        self.assertEqual(market_hours.nth_trading_day("2026-12-31", 2), "2027-01-04")
+        holiday = market_hours.market_status(datetime(2027, 1, 1, 10))
+        self.assertEqual(holiday["session_phase"], "non_trading")
+        for key in ("is_trading_day", "in_session", "quote_live", "stream_allowed", "calendar_paused"):
+            self.assertFalse(holiday[key])
+        self.assertEqual(holiday["next_stream_at"], "2027-01-04 09:00:00")
+        self.assertEqual(holiday["next_live_at"], "2027-01-04 09:15:00")
+        self.assertEqual(holiday["next_open_at"], "2027-01-04 09:30:00")
+        for hour, minute, expected in [(9, 0, (True, False, False)), (9, 15, (True, True, False)),
+                                        (9, 30, (True, True, True)), (12, 0, (True, False, False)),
+                                        (15, 1, (False, False, False))]:
+            st = market_hours.market_status(datetime(2027, 1, 4, hour, minute))
+            self.assertEqual((st["stream_allowed"], st["quote_live"], st["in_session"]), expected)
 
-    def test_weekday_fallback_still_finds_next_day(self):
-        """日历包缺失时退化为周一~周五, 但"下一个交易日"不能变成 None。"""
-        with mock.patch.object(market_hours, "_xshg_days",
-                               side_effect=ImportError("no calendar")):
-            with mock.patch.object(market_hours, "_xshg_sorted",
-                                   side_effect=ImportError("no calendar")):
-                nxt = market_hours.next_trading_day(datetime(2026, 9, 17))
-        self.assertEqual(nxt, datetime(2026, 9, 18))
+    def test_unavailable_is_not_closed_and_recovers_without_restart(self):
+        cal = market_hours.cn_calendar
+        day = datetime(2027, 1, 4, 10)
+        with mock.patch.dict(cal._cache, clear=True), \
+                mock.patch("error_notify.notify_alert", return_value=True) as notify, \
+                mock.patch.object(cal, "monotonic", return_value=1) as clock:
+            with mock.patch.object(cal, "_sse_days", side_effect=ImportError), \
+                    mock.patch.object(cal, "_local_days", return_value=()):
+                self.assertFalse(market_hours.calendar_available(day))
+                with self.assertRaises(market_hours.CalendarUnavailable):
+                    market_hours.nth_trading_day("2027-01-04", 1)
+                st = market_hours.market_status(day)
+                self.assertEqual(st["session_phase"], "unavailable")
+                self.assertTrue(st["calendar_paused"])
+                self.assertIsNone(st["is_trading_day"])
+                self.assertFalse(st["stream_allowed"] or st["quote_live"] or st["in_session"])
+                self.assertIsNone(st["next_open_at"])
+                self.assertEqual(notify.call_count, 1)
+            clock.return_value = 32
+            self.assertTrue(market_hours.market_status(day)["quote_live"])
+            self.assertEqual([call.args[0] for call in notify.call_args_list],
+                             ["calendar-paused", "calendar-restored"])
+
+    def test_full_queue_retries_pause_and_recovery_without_duplicates(self):
+        import error_notify
+
+        cal = market_hours.cn_calendar
+        day = "2027-01-04"
+        alerts = queue.Queue(maxsize=1)
+        alerts.put_nowait("busy")
+        with mock.patch.dict(cal._cache, {2027: (float("inf"), "unavailable", ())}, clear=True), \
+                mock.patch.object(error_notify, "_q", alerts), \
+                mock.patch.object(error_notify, "_dropped", 0), \
+                mock.patch.object(error_notify, "_start_worker"), \
+                mock.patch.object(error_notify, "_disabled", return_value=False):
+            self.assertFalse(market_hours.calendar_available(day))
+            self.assertEqual(alerts.get_nowait(), "busy")
+            with self.assertRaises(market_hours.CalendarUnavailable):
+                market_hours.is_trading_day(day)
+            self.assertEqual(alerts.get_nowait()["source"], "calendar-paused")
+            self.assertFalse(market_hours.calendar_available(day))
+            self.assertTrue(alerts.empty())
+
+            alerts.put_nowait("busy")
+            cal._cache.clear()
+            self.assertTrue(market_hours.is_trading_day(day))
+            self.assertEqual(alerts.get_nowait(), "busy")
+            self.assertTrue(market_hours.calendar_available(day))
+            self.assertEqual(alerts.get_nowait()["source"], "calendar-restored")
+            self.assertTrue(market_hours.is_trading_day(day))
+            self.assertTrue(alerts.empty())
+            self.assertEqual(error_notify.stats()["dropped"], 2)
+
+    def test_alert_exception_does_not_hide_calendar_state_or_consume_transition(self):
+        cal = market_hours.cn_calendar
+        with mock.patch.dict(cal._cache, {2027: (float("inf"), "unavailable", ())}, clear=True), \
+                mock.patch("error_notify.notify_alert", side_effect=[RuntimeError("busy"), True]) as send:
+            for _ in range(3):
+                self.assertTrue(market_hours.market_status(datetime(2027, 1, 4, 10))["calendar_paused"])
+            self.assertEqual([c.args[0] for c in send.call_args_list], ["calendar-paused"] * 2)
+
+    def test_no_orphan_recovery_if_pause_was_never_queued(self):
+        cal = market_hours.cn_calendar
+        with mock.patch.dict(cal._cache, {2027: (float("inf"), "unavailable", ())}, clear=True), \
+                mock.patch("error_notify.notify_alert", return_value=False) as send:
+            self.assertFalse(market_hours.calendar_available("2027-01-04"))
+            cal._cache.clear()
+            self.assertTrue(market_hours.is_trading_day("2027-01-04"))
+            send.assert_called_once()
+
+    def test_recovery_stays_visible_to_other_checks_during_enqueue(self):
+        cal = market_hours.cn_calendar
+        seen = []
+
+        def enqueue(source, *_):
+            if source == "calendar-paused":
+                return True
+            # 与另一线程调用 calendar_source 时的无锁检查相同。
+            seen.append(market_hours._needs_recovery_check(2027))
+            return len(seen) > 1
+
+        with mock.patch("error_notify.notify_alert", side_effect=enqueue):
+            with mock.patch.dict(cal._cache, {2027: (float("inf"), "unavailable", ())}):
+                self.assertFalse(market_hours.calendar_available("2027-01-04"))
+            for _ in range(3):
+                self.assertTrue(market_hours.calendar_available("2027-01-04"))
+            self.assertEqual(seen, [True, True])
+            self.assertFalse(market_hours._needs_recovery_check(2027))
+
+    def test_unknown_next_year_does_not_cancel_today(self):
+        with mock.patch("error_notify.notify_alert", return_value=True):
+            st = market_hours.market_status(datetime(2027, 12, 31, 16))
+            self.assertEqual(st["session_phase"], "closed")
+            self.assertTrue(st["is_trading_day"])
+            self.assertIsNone(st["next_live_at"])
+            self.assertTrue(st["calendar_warnings"])
+            with self.assertRaises(market_hours.CalendarUnavailable):
+                market_hours.nth_trading_day("2027-12-31", 2)
+
+    def test_cross_year_recovery_checks_each_year(self):
+        cal = market_hours.cn_calendar
+        market_hours._paused_years.update((2026, 2027))
+        market_hours._notified_pauses.update((2026, 2027))
+        with mock.patch.dict(cal._cache, {2026: (float("inf"), "unavailable", ())}, clear=True), \
+                mock.patch("error_notify.notify_alert", return_value=True) as notify:
+            self.assertEqual(market_hours.next_trading_day("2026-12-31"), datetime(2027, 1, 4))
+            self.assertEqual(market_hours._paused_years, {2026})
+            notify.assert_called_once()
+            self.assertIn("2027", notify.call_args.args[2])
 
 
 if __name__ == "__main__":

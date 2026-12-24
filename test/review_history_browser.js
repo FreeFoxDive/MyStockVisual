@@ -162,7 +162,25 @@ async function exercise() {
   ui('files').files=dt.files;
   ui('files').dispatchEvent(new page.Event('change'));
   await wait(()=>!ui('scan').disabled && ui('catalog').textContent,'catalog');
-  ui('scan').click();
+  // An interrupted download, a missing year and a truncated year must all
+  // stop the scan without sending file dates or caching the failure.
+  const fetchPage=page.fetch;
+  try {
+    for (const years of [null, {}, {2007:{source:'sse',count:242}}]) {
+      let requested;
+      page.fetch=async (url,opts)=>{
+        requested=url;
+        if (years===null) throw new TypeError('offline');
+        return page.Response.json({source:'sse',start:'2006-01-01',end:'2008-12-31',
+          years,days:['2007-06-14']});
+      };
+      await ui('scan').onclick();
+      if (requested!=='/api/review-history/calendar' || !ui('report').hidden ||
+          ui('retry').hidden || !ui('status').textContent.includes('交易日历'))
+        throw Error('incomplete calendar allowed local scan');
+    }
+  } finally { page.fetch=fetchPage; }
+  await ui('retry').onclick();
   await wait(()=>ui('summary').textContent.includes('480') && !ui('preview').disabled,'coverage');
   ui('end').value='2007-06-14';
   ui('preview').click();

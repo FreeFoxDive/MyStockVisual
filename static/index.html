@@ -1911,17 +1911,19 @@ function localStampStr(now) {
 }
 
 /** 标题里的日期以本地时钟为准的情形: **正在看最新一根** (没有拖进历史区间) +
- *  服务器没说过今天是休市 + 本地当天已经走到数据前面 —— 当日 bar 还没从数据源补上来
+ *  服务端未标记休市或暂停 + 本地当天已经走到数据前面 —— 当日 bar 还没从数据源补上来
  *  时 (日K 常见, 实测 09-18 盘中标题还写着 09-17), 用本地当天, 否则标题比工具栏的
  *  实时行情慢一天。其余情况一律用 bar 自带的日期:
  *    * 拖缩放看历史区间 (atLatest=false): 本地当天不是这张图在画的那天;
  *    * 周末/节假日 (isTradingDay=false): 那天根本没有 bar, 写上去是假日期。
+ *    * 日历暂停时 isTradingDay 为 null，保留只读历史柱的日期。旧数据缺字段时保持原显示。
  *  rawDate 是 "YYYY-MM-DD" (日/周/月K) 或 "YYYY-MM-DD HH:MM" (分钟K), 只换日期段。
  *  today 只给测试注入用, 运行时不传 (取本地时钟)。 */
 function titleDateWithLocalClock(rawDate, atLatest, today) {
   if (!rawDate || !atLatest) return rawDate;
   const st = (typeof marketClock !== 'undefined' && marketClock) ? marketClock.state : null;
-  if (st && st.isTradingDay === false) return rawDate;
+  if (st?.isTradingDay === false || st?.phase === 'unavailable'
+      || st?.calendar === 'unavailable' || st?.calendar === 'weekday') return rawDate;
   const day = today || localDayStr();
   return day > rawDate.slice(0, 10) ? day + rawDate.slice(10) : rawDate;
 }
@@ -2056,7 +2058,8 @@ function chartTitleText() {
   const iDate = intraday && STATE.intradayData ? STATE.intradayData.date : '';
   const raw = intraday ? (iDate || '') : ((bar && bar.date) || '');
   if (!raw) return label;
-  const shown = titleDateWithLocalClock(raw, atLatest);
+  // K 线响应可能先于首次市场时钟同步到达，此时也要尊重只读标记。
+  const shown = STATE.klineData?.meta?.calendar_paused ? raw : titleDateWithLocalClock(raw, atLatest);
   const g = STATE._gridRects && STATE._gridRects[0];
   const narrow = g ? (g.right - g.left) < TITLE_NARROW_GRID_PX : false;
   return `${label} · ${(narrow && shown.length > 5) ? shown.slice(5) : shown}`;
@@ -2086,6 +2089,7 @@ const marketClock = new VisualMarketClock.MarketClock({
   onChange: (state, kind) => {
     if (kind === 'change') {
       renderMarketHint();
+      if (STATE.klineData && STATE.period !== 'intraday') redrawDrawings();
       if (state.phase === 'trading') STATE._lastChipsAt = 0;
       const symbol = STATE.symbol;
       if (STATE._marketLoadedSymbol === symbol && ['break', 'closed', 'pre', 'non_trading'].includes(state.phase)) {
@@ -2269,7 +2273,9 @@ function marketCountdownSec() {
  *  连续竞价开盘"), 日历降级时改说降级 —— 降级不能只留在日志里。 */
 function marketHintTitle() {
   if (marketClock.degraded()) {
-    return '交易日历降级为周一~周五 (缺 pandas_market_calendars), 节假日可能误判';
+    return marketClock.state.calendar === 'local'
+      ? '正在使用已核验的本地交易日历'
+      : '交易日历不可用，自动刷新已暂停，恢复后将自动重试';
   }
   return VisualMarketClock.openHintDetail(marketClock.state)
     || '市场时段自动刷新: 盘中分时/分钟K 定时, 快照/五档 实时推送';
@@ -5197,6 +5203,7 @@ function applyServerBars(bars, frame) {
   if (!klines.length) return false;
   const meta = (frame && frame.meta) || {};
   const adjust = (STATE.klineData.meta && STATE.klineData.meta.adjust) || STATE.adjust;
+  const wasPaused = !!STATE.klineData.meta?.calendar_paused;
   const stitched = Array.isArray(STATE.klineData.history_warmup);
   let changed = false;
   for (const bar of bars) {
@@ -5233,7 +5240,7 @@ function applyServerBars(bars, frame) {
   }
   // 指标尾帧可晚于同一收盘价的快照，不能继续用快照时缓存的均线和布林带。
   if (STATE.klineData.meta && bars.at(-1)?.date === klines.at(-1)?.date) {
-    for (const field of ['period_close','server_time','bars_asof']) {
+    for (const field of ['period_close','server_time','bars_asof','calendar_paused']) {
       if (meta[field] != null) STATE.klineData.meta[field] = meta[field];
     }
     globalThis.ChanDraw?.dirty();
@@ -5244,7 +5251,8 @@ function applyServerBars(bars, frame) {
   const p = STATE.premium, last = klines[klines.length - 1];
   if (changed && p && p.symbol === STATE.symbol && p.period === STATE.period
       && !Object.prototype.hasOwnProperty.call(p.map, String(last.date).slice(0, 10))) resumePremium();
-  return changed;
+  // 只读状态解除时，即使价格未变也要重画标题日期。
+  return changed || wasPaused !== !!STATE.klineData.meta?.calendar_paused;
 }
 
 /** 拉取后端权威末 N 根日K (含指标) 并增量应用; 非交易日/盘前后端不拼当日 bar。 */

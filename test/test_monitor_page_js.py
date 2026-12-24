@@ -382,6 +382,9 @@ for (const [last_price, expected] of [[95,'-5.0%'], [100,'0.0%'], [105,'+5.0%'],
   assert.match(tbody.innerHTML, />已到期<\/span>/);
 }
 assert.match(condBadges({...p, hold_days_left:2}, 95), />到期·剩2日<\/span>/);
+const missing = condBadges({...p, hold_days_left:null, hold_calendar_unavailable:true}, 95);
+assert.match(missing, /到期·日历缺失/);
+assert.doesNotMatch(missing, /已到期/);
 """
         subprocess.run(["node", "-e", script], check=True)
 

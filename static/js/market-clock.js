@@ -39,16 +39,6 @@
     return Number.isFinite(n) ? n : null;
   }
 
-  /** 浏览器时钟兜底 (仅在从未拿到服务端状态时使用)。
-   *  周末 + 09:15-11:30 / 13:00-15:00 —— 与后端 is_live 同口径, 集合竞价也算。 */
-  function localSessionFallback(nowMs) {
-    var d = new Date(nowMs == null ? Date.now() : nowMs);
-    var wd = d.getDay();
-    if (wd === 0 || wd === 6) return false;
-    var t = d.getHours() * 60 + d.getMinutes();
-    return (t >= 9 * 60 + 15 && t <= 11 * 60 + 30) || (t >= 13 * 60 && t <= 15 * 60);
-  }
-
   /** 倒计时文本: 409 → "06:49", 5025 → "1:23:45"。 */
   function countdownText(sec) {
     var s = Math.max(0, Math.round(num(sec) || 0));
@@ -100,6 +90,7 @@
   /** 侧栏「下一开盘」行的值: `时刻 [余 倒计时]`; 盘中给占位符。
    *  最长 "13:00 余 1:23:45" ≈ 113px, 值区 129px (test 里有宽度断言兜着)。 */
   function openHintText(state, remainingSec) {
+    if (state && state.phase === 'unavailable') return '日历不可用';
     if (!state || !state.phase || state.phase === 'trading') return '—';
     var stamp = _hintStamp(state);
     var text = _clockAt(stamp, state.today);
@@ -214,6 +205,8 @@
   MarketClock.prototype._apply = function (d, source) {
     if (!d || typeof d !== 'object') return false;
     var prev = this.state;
+    var serverMs = num(d.server_ms);
+    if (serverMs != null && prev.serverMs != null && serverMs < prev.serverMs) return false;
     var live = typeof d.quote_live === 'boolean' ? d.quote_live
       : (typeof d.in_session === 'boolean' ? d.in_session : prev.live);
     var next = {
@@ -231,9 +224,17 @@
       calendar: typeof d.calendar_source === 'string' ? d.calendar_source : prev.calendar,
       today: typeof d.time === 'string' ? d.time.slice(0, 10) : prev.today,
       minuteChartTarget: d.minute_chart_target || null,
+      serverMs: serverMs,
       at: this.now(),          // 同步时刻: 倒计时以它为基准按本地已过时间递减
       source: source || null,
     };
+    // 日历未核验时清除之前的开市状态，包括旧版服务端的工作日估算。
+    if (next.calendar === 'unavailable' || next.calendar === 'weekday') {
+      next.phase = 'unavailable';
+      next.isTradingDay = null;
+      next.live = next.inSession = next.streamAllowed = false;
+      next.nextLiveAt = next.nextLiveInSec = next.nextOpenAt = next.nextOpenInSec = null;
+    }
     var changed = next.phase !== prev.phase || next.live !== prev.live
       || next.isTradingDay !== prev.isTradingDay || next.calendar !== prev.calendar;
     this.state = next;
@@ -278,12 +279,15 @@
     if (this._syncing) { this._syncAgain = true; return Promise.resolve(this.state); }
     this._syncing = true;
     this._lastSyncAt = now;
+    var before = this.state;
     return this._fetch('/api/ping', { cache: 'no-store' }).then(function (r) {
       if (!r || !r.ok) throw new Error('ping ' + (r && r.status));
       return r.json();
     }).then(function (d) {
       self.failures = 0;
       if (self.unreachable) { self.unreachable = false; self._emit('reachable'); }
+      // 请求途中收到行情流状态，服务端时钟同秒或缺失时优先保留推送。
+      if (before !== self.state && !(num(d.server_ms) > self.state.serverMs)) return;
       self._apply(d, 'ping');
     }).catch(function () {
       // 失败**不清空**已有状态: 一次网络抖动不该让页面判成休市
@@ -314,7 +318,7 @@
     if (this._isHidden()) return;
     var self = this;
     // 失败期间固定用下界重试: 服务端抖动时恰恰需要活性, 不该放宽
-    var ms = this.failures > 0 ? FAILED_RETRY_MS : safetyMs();
+    var ms = this.failures > 0 || this.state.phase === 'unavailable' ? FAILED_RETRY_MS : safetyMs();
     this._beatMs = ms;
     this._beatTimer = this.timers.setTimeout(function () { self._beat(); }, ms);
     // 精确唤醒: 只在比安全网更早时挂 (晚于它就没有意义, 白多一个定时器)
@@ -339,28 +343,17 @@
     this.sync('heartbeat');
   };
 
-  /** 该不该自动刷新行情。服务端状态优先, 从未同步成功才退回浏览器时钟。 */
+  /** 初次同步前只探测服务状态。客户端无法根据星期几推断节假日。 */
   MarketClock.prototype.live = function () {
-    if (this.state.live === null || this.state.live === undefined) {
-      return localSessionFallback(this.now());
-    }
     return !!this.state.live && this.state.isTradingDay !== false;
   };
 
-  /** 该不该维持行情流: 服务端允许提前建连 (交易日 09:00 起, 只保活不取数),
-   *  比 live() 宽 —— 提前连上换来开盘第一帧零握手延迟。
-   *  从未同步成功时的兜底用 localSessionFallback (09:15 起): 保守一档 —— 丢掉
-   *  那 15 分钟预热, 但绝不会在盘外去连流。 */
   MarketClock.prototype.streamAllowed = function () {
-    if (this.state.streamAllowed === null || this.state.streamAllowed === undefined) {
-      return localSessionFallback(this.now());
-    }
     return !!this.state.streamAllowed;
   };
 
-  /** 交易日历降级 (缺 pandas_market_calendars → 周一~周五, 节假日会误判)。 */
   MarketClock.prototype.degraded = function () {
-    return this.state.calendar === 'weekday';
+    return this.state.phase === 'unavailable' || this.state.calendar === 'local';
   };
 
   MarketClock.prototype.dispose = function () {
@@ -381,7 +374,6 @@
   global.VisualMarketClock = {
     MarketClock: MarketClock,
     shanghaiDay: shanghaiDay,
-    localSessionFallback: localSessionFallback,
     countdownText: countdownText,
     safetyMs: safetyMs,
     wakeMs: wakeMs,

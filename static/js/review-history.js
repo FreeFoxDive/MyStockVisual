@@ -127,28 +127,34 @@
     ReviewIO.assertOwner(uid);
     return data;
   }
+  const calendarLabels = {sse:'SSE', local:'本地核验日历', mixed:'SSE 与本地核验日历'};
   async function calendar(start,end,signal) {
     const lo=Date.parse(start+'T00:00Z'),hi=Date.parse(end+'T00:00Z');
     requireThat(hi>=lo && hi-lo<=366*5*86400000, '请检查日期，每次最多五年');
-    if (!calendarCache) {
-      try {
-        // Fixed request, independent of symbol, filenames and selected dates.
-        calendarCache=await get('/calendar',signal);
-      } catch (err) {
-        signal.throwIfAborted();
-        if ([401,403,409].includes(err.status)) throw err;
-        ReviewIO.assertOwner(owner);
-        calendarCache={source:'weekday'};
-      }
+    let snapshot=calendarCache;
+    try {
+      // Fixed request, independent of symbol, filenames and selected dates.
+      if (!snapshot) snapshot=await get('/calendar',signal);
+    } catch (err) {
+      signal.throwIfAborted();
+      if ([401,403,409].includes(err.status)) throw err;
+      throw Error('交易日历加载失败，已暂停校验。请稍后重试');
     }
-    if (calendarCache.source==='XSHG' && start>=calendarCache.start && end<=calendarCache.end)
-      return {source:calendarCache.source,days:calendarCache.days.filter(d=>d>=start && d<=end)};
-    const days=[];
-    for (let t=lo;t<=hi;t+=86400000) {
-      const date=new Date(t);
-      if (date.getUTCDay()%6) days.push(date.toISOString().slice(0,10));
+    // Never reuse a failed snapshot on retry. A missing year is not a closed market.
+    calendarCache=null;
+    requireThat(Array.isArray(snapshot?.days) && snapshot.years && start>=snapshot.start && end<=snapshot.end,
+      '交易日历未覆盖所选区间，请调整日期或更新日历后重试');
+    const days=[], sources=new Set();
+    for (let year=Number(start.slice(0,4));year<=Number(end.slice(0,4));year++) {
+      const info=snapshot.years[year];
+      const annual=snapshot.days.filter(d=>d.startsWith(year+'-'));
+      requireThat(['sse','local'].includes(info?.source) && annual.length && annual.length===info.count,
+        year+' 年交易日历不完整，请调整日期或更新日历后重试');
+      sources.add(info.source);
+      days.push(...annual.filter(d=>d>=start && d<=end));
     }
-    return {source:'weekday',days};
+    calendarCache=snapshot;
+    return {source:sources.size===1 ? [...sources][0] : 'mixed',days};
   }
   const busy = active => {
     for (const input of dialog.querySelectorAll('.rh-body input,.rh-body select,.rh-body button'))
@@ -525,7 +531,7 @@
     report = await work({kind:'scan', days:plan.days}, signal);
     ui.report.hidden = ui.export.hidden = false;
     const alerts = report.items.filter(x => x.errors || x.order || x.short).length;
-    ui.summary.textContent = (plan.source === 'weekday' ? '仅按工作日估算，可能含节假日。' : '交易日历 XSHG · ')
+    ui.summary.textContent = '交易日历 ' + calendarLabels[plan.source] + ' · '
       + start + ' 至 ' + end + ' · ' + report.items.length + ' 个标的（含 ' + report.items.filter(x=>x.type==='A 股').length
       + ' 个 A 股代码） · ' + report.rows.toLocaleString()
       + ' 根 · 覆盖 ' + report.covered + ' 日 · ' + alerts + ' 个标的需核查。整包缺日 '
@@ -537,7 +543,7 @@
 
   function explain(c) {
     return c.bars.toLocaleString() + ' 根 · ' + c.first + ' 至 ' + c.last + ' · ' + c.days + ' 日'
-      + (c.calendar === 'weekday' ? ' · 按工作日估算' : '')
+      + (calendarLabels[c.calendar] ? ' · ' + calendarLabels[c.calendar] : '')
       + (c.missing.length ? ' · 缺 ' + c.missing.length + ' 日（停牌或原因待核）' + c.missing.slice(0,4).join('、') : '')
       + (c.short.length ? ' · 分钟不齐 ' + c.short.length + ' 日' : '')
       + (c.extra.length ? ' · 日历外 ' + c.extra.length + ' 日' : '')
@@ -550,6 +556,8 @@
     const q = query(), qm = format === 'QM1';
     const entry = catalog.find(c => c.symbol === q.symbol);
     requireThat(!qm || entry, '原包未找到 ' + q.symbol);
+    const plan=await calendar(q.start,q.end,signal);
+    signal.throwIfAborted();
     const sourcePeriod = qm ? '1m' : ui.native.value;
     const cfg = {encoding:ui.encoding.value, columns:ui.fields.value,
       startClock:ui.clock.value === 'start', cumulative:ui.cumulative.value === '1'};
@@ -567,7 +575,6 @@
     };
     const job = qm ? {...q, kind:'extract'} : {...q, ...cfg, period:sourcePeriod, kind:'text', files};
     await work(job, signal, savePart);
-    const plan=await calendar(q.start,q.end,signal);
     signal.throwIfAborted();
     staged = await db.confirm(item.id,n,plan);
     const existing = staged.state === 'published';

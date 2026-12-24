@@ -5,6 +5,7 @@ import logging
 
 from flask import current_app, request
 
+import cn_calendar
 import quant_analysis
 import trades
 from api import api_bp
@@ -47,6 +48,8 @@ def analysis_quant():
         )
     except quant_analysis.AnalysisError as exc:
         return _error(_VALIDATION_MESSAGES.get(exc.message, "分析参数无效"), 400)
+    except cn_calendar.CalendarUnavailable:
+        raise
     except Exception as exc:
         log.warning("量化分析失败 uid=%s: %s", user["id"], _sanitize_error(exc))
         return _error("分析失败", 500)
@@ -65,6 +68,8 @@ def model_position_stats():
         )
     except quant_analysis.AnalysisError as exc:
         return _error(_VALIDATION_MESSAGES.get(exc.message, "分析参数无效"), 400)
+    except cn_calendar.CalendarUnavailable:
+        raise
     except Exception as exc:
         log.warning("仓位模型统计失败 uid=%s: %s", user["id"], _sanitize_error(exc))
         return _error("模型统计失败", 500)

@@ -1089,13 +1089,20 @@ def _build_hold_message(fired, now_dt):
 def _check_hold_expire(now_dt=None, persist=True, notify=True):
     """到期日 10:00 / 14:00 窗口内推送平仓提醒。不拉行情。返回 fired 列表。"""
     now_dt = now_dt or market_hours.now()
+    if not market_hours.is_trading_day(now_dt):
+        return []
     positions = trades.list_hold_expire_positions()
     if not positions:
         return []
     today = now_dt.strftime("%Y-%m-%d")
     fired = []
     for pos in positions:
-        for a in evaluate_hold_exit(pos, now_dt=now_dt):
+        try:
+            alerts = evaluate_hold_exit(pos, now_dt=now_dt)
+        except market_hours.CalendarUnavailable:
+            # 单笔持仓到期日可能超出已核验年份，不能中断其余提醒或行情监控。
+            continue
+        for a in alerts:
             if not should_fire(
                 pos["user_id"], pos["symbol"], a["alert_type"],
                 now_dt=now_dt, trade_id=pos["id"],
@@ -1211,6 +1218,8 @@ def _risk_reminder_loop():
                     and _risk_reminder_due(now):
                 check_risk_missing(now_dt=now)
                 fired_day = day
+        except market_hours.CalendarUnavailable:
+            pass  # 日历层已告警，保留下一轮重试
         except Exception as e:
             log.warning(f"未设风控价提醒失败: {e}")
             error_notify.notify_exception("risk-reminder", e)
@@ -2324,6 +2333,11 @@ def _loop(get_af, fallback_quotes):
     while True:
         try:
             now = market_hours.now()
+            # 吊灯补算和收盘核对也可能回源，先确认今天的日历可用。
+            if not market_hours.calendar_available(now):
+                subscription = None
+                time.sleep(30)
+                continue
             try:
                 check_chandelier_morning(now)
             except Exception as e:
@@ -2352,6 +2366,9 @@ def _loop(get_af, fallback_quotes):
             _set_status(in_backoff=_feed.in_backoff())
             _prune_alerts_daily(now)
             _wait_for_updates(_feed, subscription)
+        except market_hours.CalendarUnavailable:
+            subscription = None
+            time.sleep(30)
         except Exception as e:
             _set_status(last_error=str(e))
             log.warning(f"循环异常: {e}")
@@ -2705,6 +2722,8 @@ def main():
     if args.once:
         f = feed_mod.RestFeed(_get_af)
         now = market_hours.now()
+        if not market_hours.calendar_available(now):
+            raise SystemExit("交易日历不可用，已暂停本轮监控")
         check_chandelier_morning(now)
         catch_up_chandelier(now)
         final = check_chandelier_final(now)

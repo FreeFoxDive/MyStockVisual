@@ -88,7 +88,7 @@ class TestMarketHours(unittest.TestCase):
 
     def test_weekday_morning_session(self):
         fri = datetime(2026, 8, 21, 10, 0)
-        # 若 XSHG 日历缺包则降级周一~周五, 8-21 是周五
+        # 8-21 是已核验的交易日。
         self.assertTrue(market_hours.in_session(fri))
         elapsed = market_hours.session_elapsed_minutes(fri)
         self.assertGreater(elapsed, 20)

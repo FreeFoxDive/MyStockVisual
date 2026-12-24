@@ -418,7 +418,47 @@ process.stdout.write(JSON.stringify([closed, open, unknown]));
 """))
         self.assertEqual(out[0], ["2026-09-17", "2026-09-17 10:05"], "休市日不该被改成本地当天")
         self.assertEqual(out[1], "2026-09-18", "交易日+数据落后 → 本地当天")
-        self.assertEqual(out[2], "2026-09-18", "交易日未知时按可交易处理 (与 marketClock.live 同口径)")
+        self.assertEqual(out[2], "2026-09-18", "旧数据未提供日历状态时保留原有标题行为")
+
+    def test_paused_calendar_keeps_last_historical_bar_date(self):
+        """日历暂停时保留只读末柱日期，时钟先到、K 线先到两种顺序都覆盖。"""
+        js = "\n".join([
+            _extract_const_obj(self.src, "PERIOD_LABELS"),
+            _extract_const_line(self.src, "TITLE_NARROW_GRID_PX"),
+            *(_extract_fn(self.src, name) for name in (
+                "periodLabel", "titleDateWithLocalClock", "chartModel", "visibleBarIndex",
+                "intradaySlotCount", "chartTitleText")),
+        ])
+        out = json.loads(run_node(CHART_STUB_JS + js + """
+require(process.argv[1]);
+const marketClock = new VisualMarketClock.MarketClock();
+const STATE = { chart: mkChart(null) };
+let day = '2028-01-01';
+function localDayStr() { return day; }
+function title(period, meta, stamp = '2027-12-31') {
+  STATE.period = period;
+  STATE.klineData = { klines: [{ date: stamp }], meta };
+  STATE.intradayData = { date: stamp, bars: [{ time: '15:00' }] };
+  return chartTitleText();
+}
+const early = title('1d', { calendar_paused: true, calendar_source: 'unavailable' });
+marketClock.applyMarketFrame({ calendar_source: 'unavailable', session_phase: 'unavailable',
+  is_trading_day: null, quote_live: false, stream_allowed: false });
+const paused = ['1d', '1w', '1M', 'intraday'].map(period => title(period));
+const minute = title('5m', {}, '2027-12-31 15:00');
+marketClock.applyMarketFrame({ calendar_source: 'weekday', is_trading_day: true });
+const estimated = title('1d');
+day = '2027-01-04';
+marketClock.applyMarketFrame({ calendar_source: 'local', session_phase: 'trading',
+  is_trading_day: true, quote_live: true, stream_allowed: true });
+const recovered = title('1d', {}, '2026-12-31');
+process.stdout.write(JSON.stringify({ early, paused, minute, estimated, recovered }));
+""", str(_VISUAL_DIR / "static/js/market-clock.js")))
+        self.assertEqual(out["paused"], [f"{label} · 2027-12-31" for label in ("日", "周", "月", "分时")])
+        self.assertEqual(out["minute"], "5m · 2027-12-31 15:00")
+        self.assertEqual(out["early"], "日 · 2027-12-31")
+        self.assertEqual(out["estimated"], "日 · 2027-12-31")
+        self.assertEqual(out["recovered"], "日 · 2027-01-04")
 
     def test_local_day_str_is_local_not_utc(self):
         """localDayStr 必须按本地时区拼: toISOString 是 UTC, 北京 08:00 前会串到前一天。"""

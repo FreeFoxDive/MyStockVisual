@@ -1490,7 +1490,7 @@ def _hfq_daily_ttl(symbol, count, adj, chain_tag, now, live):
 
 
 def _serve_chart_store(symbol, period, count, adj, timing, quote_fresh, append_today,
-                       quote_wait_budget):
+                       quote_wait_budget, *, read_only=False):
     """前复权日/周/月优先读 visual 自管日K仓。未命中返回 None，调用方走原缓存/源链。
 
     当日 bar 仍由快照拼。周/月由日K重采样，采样前先并入当日 bar。
@@ -1507,7 +1507,9 @@ def _serve_chart_store(symbol, period, count, adj, timing, quote_fresh, append_t
     try:
         import daily_chart_store as chart_store
         with perf.Span(timing, "chart_read_ms"):
-            daily = chart_store.daily_frame(symbol, min_as_of=chart_store.required_as_of())
+            # 日历暂停时仅网页可展示已发布的历史仓，不拼行情，不向上游回源。
+            min_day = None if read_only else chart_store.required_as_of()
+            daily = chart_store.daily_frame(symbol, min_as_of=min_day)
     except Exception as exc:
         log.warning("图表日K仓读取失败 %s: %s", symbol, _sanitize_error(exc))
         return None
@@ -1518,7 +1520,7 @@ def _serve_chart_store(symbol, period, count, adj, timing, quote_fresh, append_t
     daily = _normalize(daily)
     if daily is None:
         return None
-    if period == "1d" and truncated and len(daily) < count:
+    if not read_only and period == "1d" and truncated and len(daily) < count:
         return None
     try:
         anchor = chart_store.anchor_close(daily, market_hours.now().date())
@@ -1526,7 +1528,7 @@ def _serve_chart_store(symbol, period, count, adj, timing, quote_fresh, append_t
         anchor = None
 
     def _with_today(frame):
-        if not append_today:
+        if read_only or not append_today:
             return frame
         # 收盘后全量仓已含当日终值 bar：再去抢快照只会让首屏多等一次网络，
         # 体感跟没预热差不多。盘中/午休仍要快照刷新未完成的当日 bar。
@@ -1566,7 +1568,7 @@ def _serve_chart_store(symbol, period, count, adj, timing, quote_fresh, append_t
     if timing is not None:
         timing["disk"] = "chart"
         timing["source"] = "daily_chart"
-    return out, _lookup_name(symbol), "daily_chart"
+    return out, symbol if read_only else _lookup_name(symbol), "daily_chart"
 
 
 def fetch_kline_ex(symbol, period, count, adjust="forward", timing=None,
@@ -1598,7 +1600,8 @@ def fetch_kline_ex(symbol, period, count, adjust="forward", timing=None,
         ct += "-hfq2"
     # 检查磁盘缓存 (周月K 600s; 分钟 活跃时段 60s/其余 300s; 日K 见 KLINE_DISK_TTL_*)
     now = market_hours.now()
-    live = market_hours.is_live(now)
+    # 港美股有独立日历，A 股日历失效时仍可按短 TTL 读取。
+    live = (category in ("hk", "us") and not market_hours.calendar_available(now)) or market_hours.is_live(now)
     if period in MINUTE_PERIODS:
         # 分钟 bar 不拼快照, TTL 必须短, 否则图表会滞后于实时行情
         ttl = 60 if live else 300
@@ -1882,6 +1885,15 @@ def publish_quote_snapshot(symbol, quote):
     quote_snapshot_cache.set(sym, std)
 
 
+def _quote_off_session(symbols):
+    try:
+        return not market_hours.is_live()
+    except market_hours.CalendarUnavailable:
+        if any(_symbol_market(symbol) == "cn" for symbol in symbols):
+            raise
+        return False  # 仅港美股请求，使用短 TTL
+
+
 def fetch_quotes(symbols, fresh=False, wait_for_lock=0.0, for_trade=False,
                   wait_for_budget=False, only_requested=False):
     """批量获取实时快照。
@@ -1903,7 +1915,7 @@ def fetch_quotes(symbols, fresh=False, wait_for_lock=0.0, for_trade=False,
     # 非活跃时段 (盘前/午休/盘后) 读长 TTL 最后快照, 避免撞上预算/抓取锁时返回 {}
     # (页面跳转忽快忽慢)。集合竞价必须走实时路径 —— 否则 12h 快照会命中并短路
     # 掉上游抓取, 页面看到的是昨收而不是竞价撮合价。
-    off_session = not market_hours.is_live()
+    off_session = _quote_off_session(symbols)
     # A concurrent HTTP fallback cannot start a second fetch or overwrite its result.
     if wait_for_lock:
         acquired = _quote_fetch_lock.acquire(timeout=float(wait_for_lock))
@@ -1987,7 +1999,7 @@ def _fetch_quotes_locked(symbols, fresh=False, budget_deadline=None):
         return {}
 
     # 非活跃时段 miss 回退长 TTL 最后快照 (活跃时段 off_session=False, 行为不变)
-    off_session = not market_hours.is_live()
+    off_session = _quote_off_session(symbols)
     result = {}
     if not fresh:
         # 缓存优先：命中直接返回，只抓缺失的
@@ -2125,7 +2137,7 @@ def display_quote_cache(symbols, *, live_info=True):
 
 def merge_display_quotes(result, legacy):
     """Use a newer legacy quote during a pool outage without regressing its exchange time."""
-    phase = market_hours.session_phase()
+    phase = market_hours.session_phase() if market_hours.calendar_available() else "unavailable"
     day = market_hours.now().date().isoformat()
     for symbol, quote in legacy.items():
         previous = result.get(symbol)
@@ -2480,12 +2492,14 @@ def _fetch_depth_locked(symbol):
     cached = _depth_cache.get(symbol)
     if cached is not None:
         return cached
-    trade_date = _depth_trade_date()
+    # 无法确定 A 股归档日时，仍可展示港美股实时请求，但不写 A 股日档。
+    can_archive = _symbol_market(symbol) == "cn" or market_hours.calendar_available()
+    trade_date = _depth_trade_date() if can_archive else None
     day_cached = None
     refresh = False
     # 非活跃时段 (盘前/午休/收盘) 不再请求供应商，展示当天最后一份五档;
     # 集合竞价期五档仍有意义 (虚拟撮合队列), 要走实时拉取。
-    if not market_hours.is_live():
+    if can_archive and not market_hours.is_live():
         day_cached = _depth_day_get(symbol)
         # 手里那份可能只是"你早上看它时"的盘口 (写入是请求驱动的)。实测盘后上游给的正是
         # 当天最后一份连续竞价盘口, 而"差多少"跟钟点无关 (14:52 那份差 17 tick、10:33 那份
@@ -2517,7 +2531,7 @@ def _fetch_depth_locked(symbol):
                 # 留档口径见 market_hours.depth_book_replayable: 盘中 + 午休/盘后/非交易日
                 # 都留 (盘后那份正是回放要的), 只有两个集合竞价窗口与盘前不留 —— 那三段给的
                 # 不是五档 (盘前那份甚至还是上一个交易日的)。
-                if market_hours.depth_book_replayable():
+                if can_archive and market_hours.depth_book_replayable():
                     _depth_day_set(symbol, _depth_snapshot_key(trade_date), out)
                 return out
         except Exception as e:
@@ -2554,7 +2568,7 @@ def _fetch_depth_locked(symbol):
     }
     _depth_cache.set(symbol, out)
     # 同上: 留档口径见 market_hours.depth_book_replayable
-    if market_hours.depth_book_replayable():
+    if can_archive and market_hours.depth_book_replayable():
         _depth_day_set(symbol, _depth_snapshot_key(trade_date), out)
     return out
 
@@ -3295,6 +3309,9 @@ def _daily_bar_from_quote(symbol, target, timing=None, fresh=True, for_trade=Fal
     today = market_hours.now().date()
     if target != today:
         return None
+    if _symbol_market(symbol) != "cn" and not market_hours.calendar_available(today):
+        # 港美股成交校验仍可按交易所日期匹配未复权日 K，不能用残留快照作凭据。
+        return None
     if not market_hours.is_trading_day(today.strftime("%Y-%m-%d")):
         return unavailable("非交易日")
     phase = market_hours.session_phase()
@@ -3437,6 +3454,8 @@ def get_daily_bar(symbol, date_str):
     try:
         # 成交校验必须未复权真实价 (拆分前 OHLC 不能被 ÷N)
         df, _ = fetch_kline(symbol, "1d", count, adjust="none")
+    except market_hours.CalendarUnavailable:
+        raise
     except Exception as e:
         log.warning(f"get_daily_bar 失败 {symbol} {date_str}: {e}")
 
@@ -3489,6 +3508,8 @@ def get_daily_bars(symbol, dates):
         df, _, _ = fetch_kline_ex(
             symbol, "1d", count, adjust="none", append_today=False,
         )
+    except market_hours.CalendarUnavailable:
+        raise
     except Exception as e:
         log.warning(f"get_daily_bars 失败 {symbol}: {e}")
     for iso, bar in _index_daily_bars(df, set(missing)).items():
@@ -3609,7 +3630,8 @@ def _daily_none_cache_key(symbol):
 
 def _daily_none_ttl():
     now = market_hours.now()
-    if market_hours.is_live(now):
+    # 盯市的历史日期已经过核验。今日时段未知时保守使用短 TTL。
+    if not market_hours.calendar_available(now) or market_hours.is_live(now):
         return KLINE_DISK_TTL_SEC
     return KLINE_DISK_TTL_OFF_SEC
 
@@ -3689,16 +3711,26 @@ def _wait_daily_kline_token(deadline):
 
 
 def _mtm_daily_batch(chunk, count, deadline):
+    params = {}
+    now = market_hours.now()
+    if not market_hours.calendar_available(now):
+        # 仅回源至请求的历史末日，不获取或缓存未经核验的今日行情。
+        last = max(day for _, _, dates in chunk for day in dates)
+        if last >= now.date():
+            raise market_hours.CalendarUnavailable("交易日历不可用，已暂停当日盯市")
+        end = dt_mod.datetime.combine(last, dt_mod.time(15), tzinfo=kline_source.exchange_zone("cn"))
+        params["end_time"] = int(end.timestamp() * 1000)
     if not _wait_daily_kline_token(deadline):
         raise TimeoutError("盯市日K额度等待已截止")
     symbols = [symbol for _, symbol, _ in chunk]
     frames = get_af().klines.batch(symbols, period="1d", count=count,
-                                  adjust=_af_adjust("none"), to_dataframe=True) or {}
+                                  adjust=_af_adjust("none"), to_dataframe=True, **params) or {}
     result = {}
     for own_count, symbol, _ in chunk:
         df = _normalize(frames.get(symbol), prefer_time=False)
         if df is not None:
-            _write_daily_none_cache(symbol, own_count, df)
+            if "end_time" not in params:  # 截短的历史不能覆盖同一 count 的最新行情缓存。
+                _write_daily_none_cache(symbol, own_count, df)
             result[symbol] = df
     return result
 
@@ -3776,6 +3808,8 @@ def get_daily_bars_many(symbol_dates, *, deadline=None):
         frames = {}
         try:
             frames = _mtm_read_before(deadline, _mtm_daily_batch, chunk, count, deadline) or {}
+        except market_hours.CalendarUnavailable:
+            raise
         except TimeoutError:
             log.warning("盯市日K额度或上游等待结束，保留已取得的价格")
             break
@@ -4317,6 +4351,8 @@ def _live_atr(quote, prev_close, tr_sum, period):
 
 def _live_info_for_quote(symbol, quote):
     """Update quote-dependent info without refetching instruments/history per tick."""
+    if _symbol_market(symbol) != "cn" and not market_hours.calendar_available():
+        return {}
     code, label = _trade_status(quote)
     out = {"trade_status": code, "trade_status_text": label}
     # Mairui fund/stock snapshots may already carry lb (量比); preserve it when
@@ -4484,6 +4520,8 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
 
     market = _symbol_market(symbol)
     is_cn = market == "cn"
+    if is_cn and not market_hours.calendar_available():
+        raise market_hours.CalendarUnavailable("交易日历不可用，已暂停刷新行情")
     code = symbol.split(".")[0]
     quote = None
     try:
@@ -4528,7 +4566,7 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
         "pb_source": valuation.get("pb_source"),
         "pe_date": valuation.get("pe_date"),
         "pb_date": valuation.get("pb_date"),
-        "vol_ratio": _volume_ratio_from_df(df),
+        "vol_ratio": _volume_ratio_from_df(df) if is_cn or market_hours.calendar_available() else None,
         "chg_3d": _n_day_change(closes, 3),
         "chg_5d": _n_day_change(closes, 5),
         "chg_10d": _n_day_change(closes, 10),

@@ -18,9 +18,10 @@ import logging
 import math
 import time
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from enum import StrEnum
 
+import cn_calendar
 import market_hours
 import trades
 
@@ -124,6 +125,8 @@ def compute_quant_analysis(
                 quote_deadline = time.monotonic() + market.MTM_QUOTE_WAIT_SEC
             try:
                 books = market.get_daily_bars_many(missing, deadline=quote_deadline)
+            except cn_calendar.CalendarUnavailable:
+                raise
             except Exception as exc:
                 # The market batch path owns bounded fallback. Keep missing dates
                 # in the request snapshot so a comparison cannot retry indefinitely.
@@ -134,6 +137,8 @@ def compute_quant_analysis(
             for symbol, dates in missing.items():
                 try:
                     books[symbol] = fetcher(symbol, dates) or {}
+                except cn_calendar.CalendarUnavailable:
+                    raise
                 except Exception as exc:
                     log.warning("盯市日K不可用 %s: %s", symbol, type(exc).__name__)
         for symbol, dates in missing.items():
@@ -503,7 +508,7 @@ def _realized_curve(preps, days, capital):
 def _mtm_curve(preps, days, capital, fetcher, warnings, *, batch_closes=False):
     if not days:
         return [], [], [], 0.0
-    prev = _previous_trading_day(date.fromisoformat(days[0]))
+    prev = None
     spans = defaultdict(set)
     schedules = []
     for prep in preps:
@@ -514,7 +519,10 @@ def _mtm_curve(preps, days, capital, fetcher, warnings, *, batch_closes=False):
         first = prep.fills[0]["date"]
         last = days[-1] if prep.raw.get("status") == "open" else prep.fills[-1]["date"]
         wanted = spans[prep.raw["symbol"]]
-        if prev and first < days[0]:
+        if first < days[0]:
+            # 只有跨期底仓需要上一交易日。区间首日建仓不依赖更早的日历。
+            if prev is None:
+                prev = cn_calendar.previous_day(days[0])
             wanted.add(prev)
         wanted.update(day for day in days if first <= day <= last)
     closes = {}
@@ -648,6 +656,8 @@ def _apply_fill(fill, held, cost, buy_fee):
 def _load_closes(symbol, dates, fetcher, warnings, warned):
     try:
         raw = fetcher(symbol, dates) or {}
+    except cn_calendar.CalendarUnavailable:
+        raise
     except Exception as exc:
         log.warning("量化分析日K失败 symbol=%s: %s", symbol, type(exc).__name__)
         raw = {}
@@ -1227,7 +1237,7 @@ def _overlaps(prep, start_s, end_s):
 # ── 日历与参数 ──
 
 def _axis(start_d, end_d, preps):
-    days = set(_trading_days(start_d, end_d))
+    days = set(cn_calendar.days(start_d, end_d))
     start_s, end_s = start_d.isoformat(), end_d.isoformat()
     for prep in preps:
         for fill in prep.fills:
@@ -1237,34 +1247,6 @@ def _axis(start_d, end_d, preps):
             if start_s <= day <= end_s:
                 days.add(day)
     return sorted(days)
-
-
-def _trading_days(start_d, end_d):
-    start_s, end_s = start_d.isoformat(), end_d.isoformat()
-    try:
-        cached = market_hours._xshg_sorted(start_d.year - 1, end_d.year + 1)
-        return [day for day in cached if start_s <= day <= end_s]
-    except Exception:
-        out = []
-        cur = start_d
-        while cur <= end_d:
-            if cur.weekday() < 5:
-                out.append(cur.isoformat())
-            cur += timedelta(days=1)
-        return out
-
-
-def _previous_trading_day(day):
-    try:
-        prev = market_hours.last_trading_day(day - timedelta(days=1))
-        return prev.strftime("%Y-%m-%d") if prev else None
-    except Exception:
-        cur = day - timedelta(days=1)
-        for _ in range(40):
-            if cur.weekday() < 5:
-                return cur.isoformat()
-            cur -= timedelta(days=1)
-        return None
 
 
 def _resolve_range(rows, model_key, start_d, end_d, today_d):

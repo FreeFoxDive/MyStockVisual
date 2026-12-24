@@ -35,29 +35,11 @@ def route(path):
     return decorate
 
 
-@functools.lru_cache(maxsize=1)
-def _calendar_snapshot():
-    """One shared calendar so browser-local scans never disclose their date range."""
-    try:
-        # Outside the precomputed holiday bounds pandas_market_calendars can
-        # silently include holidays as trading days. Let clients estimate there.
-        from exchange_calendars.exchange_calendar_xshg import XSHGExchangeCalendar
-        first = XSHGExchangeCalendar.bound_min().date()
-        last = XSHGExchangeCalendar.bound_max().date()
-        days = history.market_hours._xshg_sorted(first.year, last.year)
-        start, end = first.isoformat(), last.isoformat()
-        return dict(source="XSHG", start=start, end=end,
-                    days=[day for day in days if start <= day <= end])
-    except Exception:
-        # Without an exchange calendar the client supplies its own weekdays.
-        return dict(source="weekday", start=None, end=None, days=[])
-
-
 @route("/calendar")
 def review_calendar(owner):
     if "start" in request.args or "end" in request.args:
         return history.calendar(request.args.get("start"), request.args.get("end"))
-    return _calendar_snapshot()
+    return history.calendar_snapshot()
 
 
 @route("/datasets")

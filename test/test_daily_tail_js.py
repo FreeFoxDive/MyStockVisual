@@ -107,6 +107,26 @@ class DailyTailJsTest(unittest.TestCase):
                 out = self._run_apply([{"date": last, "close": 10}], bars, period=period)
                 self.assertEqual(out["klines"], bars)
 
+    def test_recovered_tail_clears_calendar_pause_only_for_current_bar(self):
+        src = self._deps() + self._extract("applyServerBars") + """
+const STATE = {};
+const result = ['1d', '1w', '1M'].map(period => {
+  const meta = { calendar_paused: true };
+  const last = { date: '2027-12-31', close: 10 };
+  STATE.period = period;
+  STATE.klineData = { klines: [last], meta };
+  const recovered = { meta: { calendar_paused: false } };
+  applyServerBars([{ date: '2027-12-30' }], recovered);
+  const afterStale = meta.calendar_paused;
+  applyServerBars([last], { meta: {} });
+  const afterLegacy = meta.calendar_paused;
+  const repaint = applyServerBars([last], recovered);
+  return [afterStale, afterLegacy, meta.calendar_paused, repaint];
+});
+process.stdout.write(JSON.stringify(result));
+"""
+        self.assertEqual(json.loads(run_node(src)), [[True, True, False, True]] * 3)
+
     def test_off_session_recovery_polls_tail_when_same_day_snapshot_arrives(self):
         names = ("refreshSessionKline", "refreshHeldQuote", "sessionKlineQuoteTime", "extractBarQuoteStamp",
                  "isSnapshotNewerThanTail", "quoteStampFromQuote")

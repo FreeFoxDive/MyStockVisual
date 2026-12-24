@@ -41,6 +41,7 @@ from market import (
     _is_index_symbol,
     _safe_float,
     _safe_int,
+    _serve_chart_store,
     _symbol_market,
     fetch_af_history,
     fetch_kline_ex,
@@ -276,6 +277,8 @@ def _session_meta(now=None):
     st = market_hours.market_status(now)
     return {
         "server_time": st["time"],
+        "calendar_source": st["calendar_source"],
+        "calendar_paused": st["calendar_paused"],
         "is_trading_day": st["is_trading_day"],
         "session_phase": st["session_phase"],
         "is_auction": st["is_auction"],
@@ -401,6 +404,8 @@ def _history_response(symbol, period, adjust, cursor, anchor_close, limit, warmu
                 del _history_pending[key]
     try:
         return _json(pending.result(timeout=10), compact=True)
+    except market_hours.CalendarUnavailable:
+        raise
     except Exception as exc:
         if isinstance(exc, kline_source.SourceBusy) or getattr(exc, "status_code", None) == 429:
             return _error("AlphaFeed 行情额度暂忙，请稍后重试", 429)
@@ -527,8 +532,9 @@ def _period_close(market, period, stamp):
     try:
         first = day = date.fromisoformat(stamp[:10])
         if period == "1w":
-            day += timedelta(days=6 - day.weekday())
-            first = day - timedelta(days=6)
+            first = day - timedelta(days=day.weekday())
+            # A 股周线只需核验至周五，不能因周末迈入尚未公布的下一年而失效。
+            day = first + timedelta(days=4 if market == "cn" else 6)
         if period == "1M":
             day = day.replace(day=calendar.monthrange(day.year, day.month)[1])
             first = day.replace(day=1)
@@ -672,10 +678,13 @@ def _segment_clock(symbol, period):
 
 def _segment_tail_meta(symbol, period, stamp, now):
     # 与主图一致，行情取样时间用北京时间，收盘时间用交易所当地时间。
-    return {
-        "bars_asof": now.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S"),
-        "period_close": _period_close(_symbol_market(symbol), period, _bar_date(stamp, period)),
-    }
+    meta = {"bars_asof": now.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")}
+    try:
+        meta["period_close"] = _period_close(_symbol_market(symbol), period, _bar_date(stamp, period))
+    except market_hours.CalendarUnavailable:
+        # 已有的历史柱仍可展示，无法判断的收盘时间不能用工作日猜测。
+        meta.update(period_close=None, calendar_paused=True, calendar_source="unavailable")
+    return meta
 
 
 def _review_tail_incomplete(symbol, period, stamp, now, phases):
@@ -951,6 +960,8 @@ def _segment_page_response(symbol, period, adjust):
                       if before else []}, compact=True)
     except kline_source.SourceBusy:
         return _error("AlphaFeed 行情额度暂忙，请稍后重试", 429)
+    except market_hours.CalendarUnavailable:
+        raise
     except Exception as exc:
         log.warning("下钻窗口补页失败 %s %s: %s", symbol, period, _sanitize_error(exc))
         if getattr(exc, "status_code", None) == 429:
@@ -1140,6 +1151,8 @@ def _segment_kline_response(symbol, period, adjust):
         }, compact=True)
     except kline_source.SourceBusy:
         return _error("AlphaFeed 行情额度暂忙，请稍后重试", 429)
+    except market_hours.CalendarUnavailable:
+        raise
     except Exception as exc:
         log.warning("线段下钻行情加载失败 %s %s: %s", symbol, period, _sanitize_error(exc))
         if getattr(exc, "status_code", None) == 429:
@@ -1227,9 +1240,9 @@ def _kline_body(timing):
             cache_key += f":minute_history:{minute_anchor_close}"
         if history_cursor:
             cache_key += f":history:{history}:{anchor_close}"
-    trading_day = period in HISTORY_PERIODS and market_hours.is_trading_day(
-        market_hours.now().date().isoformat()
-    )
+    available = market_hours.calendar_available()
+    paused = not available and _symbol_market(symbol) == "cn"
+    trading_day = period in HISTORY_PERIODS and available and market_hours.is_trading_day()
     skip_1d_cache = trading_day and period == "1d"
     # 本地周/月K由实时日K聚合，主图不能在行情补齐后继续返回旧聚合。
     live_aggregate = trading_day and period in ("1w", "1M") and not before
@@ -1256,10 +1269,19 @@ def _kline_body(timing):
 
     bars_asof = market_hours.now()
     try:
-        df, name, source = fetch_kline_ex(symbol, period, count, adjust=adjust,
-                                         timing=timing, quote_fresh=TODAY_BAR_QUOTE_FRESH,
-                                         quote_wait_budget=not TODAY_BAR_QUOTE_FRESH,
-                                         **({"append_today": False} if cursor else {}))
+        if paused:
+            chart = _serve_chart_store(symbol, period, count, adjust, timing, quote_fresh=False,
+                                       append_today=False, quote_wait_budget=False, read_only=True)
+            if chart is None:
+                raise market_hours.CalendarUnavailable("交易日历不可用，无法刷新日 K")
+            df, name, source = chart
+        else:
+            df, name, source = fetch_kline_ex(symbol, period, count, adjust=adjust,
+                                             timing=timing, quote_fresh=TODAY_BAR_QUOTE_FRESH,
+                                             quote_wait_budget=not TODAY_BAR_QUOTE_FRESH,
+                                             **({"append_today": False} if cursor else {}))
+    except market_hours.CalendarUnavailable:
+        raise
     except Exception as e:
         log.warning("获取K线失败 %s %s: %s", symbol, period, _sanitize_error(e))
         return _error("获取K线失败，请稍后重试", 500)
@@ -1307,7 +1329,7 @@ def _kline_body(timing):
     deferred = []
     # 溢价依赖 akshare 净值 (无缓存无超时), 原内联在此处会拖慢每次 ETF 切换。
     # 改为只预热后台计算, 立即返回; 客户端用 /api/kline/deferred 取回 (见 premium.py)。
-    if is_etf and period not in MINUTE_PERIODS:
+    if not paused and is_etf and period not in MINUTE_PERIODS:
         premium.request(symbol, period, count, df=df)
         deferred.append("premium")
 
@@ -1338,7 +1360,7 @@ def _kline_body(timing):
         "count": len(klines),
         "_revision": revision,
         "is_etf": is_etf,
-        "is_index": _instrument_is_index(symbol),
+        "is_index": _instrument_is_index(symbol) if not paused else None,
         "float_shares": inst_meta.get("float_shares"),
         "total_shares": inst_meta.get("total_shares"),
         "instrument_type": inst_meta.get("type"),
@@ -1351,7 +1373,7 @@ def _kline_body(timing):
             "last_trade_date": last_date,
             # 缓存命中只刷新时钟。不能把上一分钟取到的未收盘柱误认为已经校准。
             "bars_asof": str(bars_asof),
-            "period_close": _period_close(_symbol_market(symbol), period, last_date),
+            "period_close": None if paused else _period_close(_symbol_market(symbol), period, last_date),
             "source": source,
             "adjust": adjust,
             "adjust_fallback": adjust_fallback,
@@ -1403,7 +1425,7 @@ def _kline_body(timing):
     # 让后续命中拿到最长 TTL 前的旧快照。改为存副本 (不含 quote), 每次返回前现挂。
     with perf.Span(timing, "attach_quote_ms"):
         _attach_quote(resp, symbol)
-    if not (skip_1d_cache or adjust_fallback or (live_aggregate and source == "daily_chart")):
+    if not (paused or skip_1d_cache or adjust_fallback or (live_aggregate and source == "daily_chart")):
         # 分钟视图的重试以请求开始计时，回源耗时不能延长旧柱的缓存周期。
         fetched_at = revision / 1_000_000 if cache is kline_cache_minute else None
         cache.set(cache_key, {k: v for k, v in resp.items() if k != "quote"}, fetched_at=fetched_at)
@@ -1446,6 +1468,8 @@ def kline_tail():
     except LookupError:
         # LookupError 的文本可能包含上游响应或内部路径，不应直接返回给客户端。
         return _error("无法获取K线数据", 404)
+    except market_hours.CalendarUnavailable:
+        raise
     except Exception:
         return _error("指标更新失败", 500)
 
@@ -1453,7 +1477,8 @@ def kline_tail():
 def build_kline_tail(symbol, period, count, adjust, n=2, quote_fresh=True):
     # n 不进 key: 缓存末 _TAIL_CACHE_BARS 根, 不同 n / 多客户端共用一次计算。
     # legacy 模式的 HTTP tail 可强刷，SSE 继续复用短缓存。全池按快照版本共享指标。
-    phase = market_hours.session_phase()
+    phase = ("overseas" if _symbol_market(symbol) != "cn" and not market_hours.calendar_available()
+             else market_hours.session_phase())
     cache_key = f"{symbol}:{period}:{count}:{kline_source.adjust_tag(adjust)}:{phase}"
     if quote_snapshots.current() and period == "1d" and adjust != kline_source.ADJUST_HFQ:
         quotes, missing = display_quote_cache([symbol], live_info=False)
@@ -1489,6 +1514,8 @@ def _build_kline_tail(symbol, period, count, adjust, n, quote_fresh, cache_key, 
     try:
         df, name, source = fetch_kline_ex(symbol, period, count, adjust=adjust,
                                            quote_fresh=quote_fresh)
+    except market_hours.CalendarUnavailable:
+        raise
     except Exception as e:
         log.warning("获取K线失败(tail) %s %s: %s", symbol, period, _sanitize_error(e))
         raise RuntimeError("获取K线失败") from e
@@ -1621,6 +1648,8 @@ def intraday():
         # 注意不能挂到 "minute" 类别 —— 那是跨天分钟K历史视图 (1m 要 1200 根),
         # 换成只回当日的接口会把 1m/5m/15m/30m/60m 视图打坏。
         market = _symbol_market(symbol)
+        if market == "cn" and not market_hours.calendar_available():
+            raise market_hours.CalendarUnavailable("交易日历不可用，已暂停刷新分时")
         session_minutes = {"cn": 240, "hk": 330, "us": 390}[market]
         fetch_count = count
         if period in MINUTE_PERIODS:
@@ -1701,6 +1730,8 @@ def intraday():
             "date": last_day.strftime("%Y-%m-%d"),
             "bars": bars,
         })
+    except market_hours.CalendarUnavailable:
+        raise
     except Exception as e:
         log.warning("获取分钟线失败 %s %s: %s", symbol, period, _sanitize_error(e))
         return _error("获取分钟线失败，请稍后重试", 500)

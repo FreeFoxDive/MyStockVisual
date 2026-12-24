@@ -138,6 +138,32 @@ class TestModelPositionStats(AnalysisTestCase):
 
 
 class TestRealizedCurve(AnalysisTestCase):
+    def test_new_year_axis_and_missing_calendar(self):
+        uid = self._user()
+        window = dict(start="2026-12-31", end="2027-01-04", today="2027-01-04")
+        out = self._run(uid, **window)
+        self.assertEqual(out["curve"]["dates"], ["2026-12-31", "2027-01-04"])
+        self._closed(uid, status="open", exit_price=None, exit_date=None, exit_reason=None)
+        calendar = quant_analysis.cn_calendar
+        fetch = mock.Mock()
+        for function in ("days", "previous_day"):
+            with self.subTest(function=function), mock.patch.object(
+                calendar, function, side_effect=calendar.CalendarUnavailable("missing year"),
+            ), self.assertRaises(calendar.CalendarUnavailable):
+                self._run(uid, mode="mtm", bar_fetcher=fetch, **window)
+            fetch.assert_not_called()
+
+    def test_mtm_previous_day_only_needed_for_existing_positions(self):
+        uid = self._user()
+        self._closed(uid, status="open", exit_price=None, exit_date=None, exit_reason=None)
+        calendar = quant_analysis.cn_calendar
+        with mock.patch.object(calendar, "previous_day", side_effect=calendar.CalendarUnavailable("missing year")):
+            self._run(uid, start="2026-01-05", end="2026-01-06", mode="mtm", bar_fetcher=_bars)
+        fetch = mock.Mock(return_value={})
+        self._run(uid, start="2027-01-01", end="2027-01-04", today="2027-01-04",
+                  mode="mtm", bar_fetcher=fetch)
+        fetch.assert_called_once_with("000001.SZ", ["2026-12-31", "2027-01-04"])
+
     def test_later_sales_are_excluded_from_historical_summary_curve_and_details(self):
         uid = self._user()
         self._batch(uid, [
@@ -1062,6 +1088,15 @@ class TestAnalysisApi(unittest.TestCase):
                 response = self.client.get(path)
                 self.assertEqual(response.status_code, 400)
                 self.assertEqual(response.get_json(), {"error": "分析参数无效"})
+
+    def test_unavailable_calendar_reports_service_error(self):
+        calendar = quant_analysis.cn_calendar
+        with mock.patch.object(calendar, "days", side_effect=calendar.CalendarUnavailable("internal-db-path")):
+            response = self.client.get("/api/analysis/quant?from=2026-01-05&to=2026-01-09")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()["code"], "CALENDAR_UNAVAILABLE")
+        self.assertIn("交易日历", response.get_json()["error"])
+        self.assertNotIn("internal-db-path", response.get_json()["error"])
 
     def test_returns_curve_for_account(self):
         created = self.client.post(

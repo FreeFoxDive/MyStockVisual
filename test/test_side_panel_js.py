@@ -870,9 +870,10 @@ class InfoPanelRowsBehaviorTest(unittest.TestCase):
                               f"{market['phase']} 的悬停说明 → {rows['下一开盘']['title']!r}")
 
     def test_next_open_row_explains_calendar_degradation(self):
-        """日历降级 (缺 pandas_market_calendars) 要在界面上说, 不能只在日志里 warning。"""
-        rows = {r["label"]: r for r in self._rows(self.STOCK, degraded=True)["rows"]}
-        self.assertIn("降级", rows["下一开盘"]["title"])
+        for origin, phase, expected in (("local", "trading", "已核验"), ("unavailable", "unavailable", "已暂停")):
+            state = {"calendar": origin, "phase": phase}
+            rows = {r["label"]: r for r in self._rows(self.STOCK, market=state, degraded=True)["rows"]}
+            self.assertIn(expected, rows["下一开盘"]["title"])
 
     def test_next_open_row_hidden_while_halted(self):
         """停牌时不显示「下一开盘」: 这只票当日就不交易, 给"13:00 开盘"是误导。

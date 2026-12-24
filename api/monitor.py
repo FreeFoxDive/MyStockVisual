@@ -5,6 +5,7 @@ import logging
 
 from flask import request
 
+import cn_calendar
 import market_hours
 import monitor
 import trades
@@ -62,6 +63,8 @@ def _merge_positions(user):
                 if end:
                     today = market_hours.now().strftime("%Y-%m-%d")
                     p["hold_days_left"] = _trading_days_between(today, end)
+            except cn_calendar.CalendarUnavailable:
+                p["hold_calendar_unavailable"] = True
             except Exception:
                 log.warning("计算持仓到期日失败: %s", p.get("symbol"), exc_info=True)
         p.pop("is_admin", None)
@@ -72,14 +75,9 @@ def _merge_positions(user):
 
 def _trading_days_between(start_day, end_day):
     """start_day(含) 到 end_day(含) 之间的交易日个数; start>end 返回 0 (已到期)。"""
-    try:
-        y0, y1 = int(str(start_day)[:4]), int(str(end_day)[:4])
-        days = market_hours._xshg_days(y0 - 1, y1 + 1)
-        if end_day < start_day:
-            return 0
-        return sum(1 for d in days if start_day <= d <= end_day)
-    except Exception:
-        return None
+    if end_day < start_day:
+        return 0
+    return len(cn_calendar.days(start_day, end_day))
 
 
 @api_bp.route("/api/monitor/overview", methods=["GET"])

@@ -28,6 +28,13 @@ from market import (
 log = logging.getLogger("api")
 
 
+@api_bp.errorhandler(market_hours.CalendarUnavailable)
+def _calendar_unavailable(_exc=None):
+    """日历无可靠覆盖与正常休市是两个状态，不能将暂停写入误报成参数错误。"""
+    return _json({"error": "交易日历不可用，相关操作已暂停", "code": "CALENDAR_UNAVAILABLE",
+                  "calendar_source": "unavailable"}, 503)
+
+
 @api_bp.route("/api/ping", methods=["GET"])
 def ping():
     """市场状态 (公开, 免登录): 时段 + 下一次开盘/开始取数的相对秒数。
@@ -97,8 +104,11 @@ def health():
     now = market_hours.now()
     db_ok = _db_ok_cached()
     mon = _monitor_health()
-    ok = bool(db_ok and mon.get("running") and not _monitor_stalled(mon, now))
-    payload = {"ok": ok, "time": str(now)}
+    source = market_hours.calendar_source(now)
+    paused = source == "unavailable"
+    # 暂停期间不产生轮询心跳，不能误判为监控线程卡死并反复重启容器。
+    ok = bool(db_ok and mon.get("running") and (paused or not _monitor_stalled(mon, now)))
+    payload = {"ok": ok, "time": str(now), "calendar_source": source, "calendar_paused": paused}
     if _require_admin():
         import memguard
         import watchdog
@@ -134,6 +144,29 @@ def search():
     return _json({"results": results, "catalog": _search_catalog_status()})
 
 
+def _paused_quotes(symbols, *, single=False, cache_only=False):
+    """A 股暂停期间只返回明确标注的存量快照，禁止据此刷新当日 K 线。"""
+    symbols = list(dict.fromkeys(normalize_symbol(s) for s in symbols))
+    quotes, missing = market.display_quote_cache(symbols, live_info=False)
+    overseas = []
+    for symbol in missing:
+        if not cache_only and market._symbol_market(symbol) != "cn":
+            overseas.append(symbol)
+        elif cached := market._quote_cache_lookup(symbol, True):
+            quotes[symbol] = cached
+    rows = {}
+    for symbol, quote in quotes.items():
+        row = {**quote, "is_trading_day": None, "calendar_source": "unavailable",
+               "session_phase": "unavailable", "quote_status": "last_quote"}
+        row.pop("_live_info", None)  # 陈旧快照中的“交易中”和量比已不可用
+        rows[symbol] = row
+    if overseas:
+        rows.update(fetch_quotes(overseas, only_requested=True))
+    if not rows:
+        return _calendar_unavailable()
+    return _json(rows[symbols[0]] if single else rows)
+
+
 @api_bp.route("/api/quote", methods=["GET"])
 def quote():
     symbol_raw = request.args.get("symbol")
@@ -141,16 +174,18 @@ def quote():
         return _error("缺少 symbol 参数")
     symbol = normalize_symbol(symbol_raw)
     try:
+        trading = market_hours.is_trading_day()
         q = (market.fetch_display_quotes([symbol]).get(symbol)
              if quote_snapshots.current() else fetch_quote(symbol))
         if q is None:
             return _error(f"无法获取 {symbol} 的快照", 404)
         # fetch_quote 返回 quote_cache 共享条目, 复制后再挂标志避免污染缓存;
         # 前端据此拦截非交易日用残留快照补当日 bar。
-        now = market_hours.now()
         resp = dict(q)
-        resp["is_trading_day"] = market_hours.is_trading_day(now)
+        resp["is_trading_day"] = trading
         return _json(resp)
+    except market_hours.CalendarUnavailable:
+        return _paused_quotes([symbol], single=True)
     except Exception as e:
         log.warning("获取快照失败 %s: %s", symbol, _sanitize_error(e))
         return _error("获取快照失败，请稍后重试", 500)
@@ -164,6 +199,7 @@ def quotes():
         return _error("缺少 symbols 参数")
     fresh = (request.args.get("fresh") or "0").lower() in ("1", "true", "yes")
     try:
+        td = market_hours.is_trading_day()
         if request.args.get("cache_only") == "1":
             quotes, missing = market.display_quote_cache(symbols)
             cached = {s: q for s in missing if (q := market._quote_cache_lookup(s, True)) is not None}
@@ -176,8 +212,9 @@ def quotes():
         else:
             quotes = fetch_quotes(symbols, fresh=fresh)
         # 与 /api/quote、SSE 口径一致: 每条快照带交易日标志 (不改写共享缓存条目)
-        td = market_hours.is_trading_day(market_hours.now())
         return _json({s: {**q, "is_trading_day": td} for s, q in quotes.items()})
+    except market_hours.CalendarUnavailable:
+        return _paused_quotes(symbols, cache_only=request.args.get("cache_only") == "1")
     except Exception as e:
         log.warning("批量快照失败: %s", _sanitize_error(e))
         return _error("获取快照失败，请稍后重试", 500)
@@ -192,6 +229,8 @@ def depth():
     symbol = normalize_symbol(symbol_raw)
     try:
         d = fetch_depth(symbol)
+    except market_hours.CalendarUnavailable:
+        raise
     except Exception as e:
         log.warning("获取五档异常 %s: %s", symbol, _sanitize_error(e))
         return _error("获取五档失败", 500)
@@ -218,6 +257,8 @@ def stock_info():
                 data["pledge_ratio"] = (pledge or {}).get(symbol.split(".")[0], {}).get("ratio")
             return _json(data, compact=True)
         return _json(fetch_stock_info(symbol, include_enrichment=not core_only))
+    except market_hours.CalendarUnavailable:
+        raise
     except Exception as e:
         log.warning("获取基本信息失败 %s: %s", symbol, _sanitize_error(e))
         return _error("获取基本信息失败，请稍后重试", 500)

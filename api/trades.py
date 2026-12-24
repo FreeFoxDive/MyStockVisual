@@ -138,7 +138,7 @@ def trade_reasons():
 def repo_maturity():
     """逆回购到期日预览。
 
-    与 create_trade 入库口径完全一致 (自然日 + XSHG 交易日历顺延, 含节假日),
+    与 create_trade 入库口径完全一致 (自然日 + 已核验交易日历顺延, 含节假日),
     前端不再自行用"只跳周末"的近似逻辑。
     """
     if not _require_user():
