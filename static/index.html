@@ -2484,7 +2484,7 @@ function adjustedCloseState(data) {
   const asof = data.meta?.bars_asof;
   const last = data.klines?.at(-1);
   if (!asof || !last || last.partial || data.tail_incomplete) return null;
-  if (!ChanLive.merge(data).forming) return 'period';
+  if (globalThis.ChanLive?.merge(data).forming === false) return 'period';
   // 周、月柱还在形成，但当天收盘后不能再用尾盘旧快照覆盖它。
   if (data.period !== '1d' && /\.(SH|SZ|BJ)$/.test(data.symbol)
       && asof.slice(0, 16).replace('T', ' ') >= last.date.slice(0, 10) + ' 15:00') return 'day';

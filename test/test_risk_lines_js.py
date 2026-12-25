@@ -723,7 +723,7 @@ for (const period of ['1d', '1w', '1M']) {
     @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
     def test_hfq_closed_bar_rejects_stale_snapshot_and_keeps_exact_close(self):
         functions = ("chartQuoteDay", "adjustedCloseState", "chartPriceSnapshot", "chartQuoteScale", "sessionKlineQuoteTime")
-        script = "const ChanLive = require(" + json.dumps(str(INDEX_HTML.parent / "js/chan-live.js")) + ");\n"
+        script = "globalThis.ChanLive = require(" + json.dumps(str(INDEX_HTML.parent / "js/chan-live.js")) + ");\n"
         script += "\n".join(_extract_fn(self.src, name) for name in functions) + """
 const assert = require('node:assert/strict');
 const symbol = '600000.SH', day = '2026-12-25';

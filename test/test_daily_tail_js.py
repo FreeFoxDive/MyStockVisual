@@ -374,8 +374,17 @@ const fetch = async url => {
 })().catch(e=>{ console.error(e); process.exitCode=1; });
 """)
 
+    def test_hfq_missing_chan_live_does_not_mark_intraday_bar_closed(self):
+        run_node(self._extract("adjustedCloseState") + """
+const assert = require('node:assert/strict');
+const date = '2026-12-25';
+const data = {symbol:'600000.SH', period:'1d', klines:[{date,close:49.5}],
+  meta:{adjust:'hfq', bars_asof:date+' 14:59:59', period_close:date+' 15:00'}};
+assert.equal(adjustedCloseState(data), null);
+""")
+
     def test_hfq_close_metadata_alone_triggers_redraw(self):
-        script = "const ChanLive = require(" + json.dumps(str(INDEX_HTML.parent / "js/chan-live.js")) + ");\n"
+        script = "globalThis.ChanLive = require(" + json.dumps(str(INDEX_HTML.parent / "js/chan-live.js")) + ");\n"
         script += self._deps() + "\n".join(self._extract(name) for name in (
             "adjustedCloseState", "applyServerBars", "klineRenderKey",
         ))
