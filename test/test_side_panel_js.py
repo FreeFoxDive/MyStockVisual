@@ -817,6 +817,14 @@ class InfoPanelRowsBehaviorTest(unittest.TestCase):
         fresh = self._rows(dict(etf, premium_stale=False))
         self.assertEqual({r["label"]: r for r in fresh["rows"]}["溢价"]["text"], "-0.37%")
 
+    def test_588200_limit_missing_then_recovers_at_three_decimals(self):
+        symbol = "588200.SH"
+        for value, text in ((None, "—"), (1.015, "1.015")):
+            etf = dict(symbol=symbol, is_etf=True, limit_up=value, limit_down=0.677)
+            rows = {row["label"]: row for row in self._rows(etf, symbol=symbol)["rows"]}
+            self.assertEqual(rows["涨停价"]["text"], text)
+            self.assertEqual(rows["跌停价"]["text"], "0.677")
+
     def test_index_shows_none_of_the_three(self):
         idx = dict(self.STOCK, is_index=True, float_shares=1.2e10)
         out = self._rows(idx)

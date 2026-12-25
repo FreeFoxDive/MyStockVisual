@@ -2479,6 +2479,18 @@ function chartQuoteDay(quote) {
   return ms ? new Date(ms + 8 * 3600000).toISOString().slice(0, 10) : null;
 }
 
+/** 缓存命中会刷新 server_time，判断收盘只能用 K 线实际采样时间。 */
+function adjustedCloseState(data) {
+  const asof = data.meta?.bars_asof;
+  const last = data.klines?.at(-1);
+  if (!asof || !last || last.partial || data.tail_incomplete) return null;
+  if (!ChanLive.merge(data).forming) return 'period';
+  // 周、月柱还在形成，但当天收盘后不能再用尾盘旧快照覆盖它。
+  if (data.period !== '1d' && /\.(SH|SZ|BJ)$/.test(data.symbol)
+      && asof.slice(0, 16).replace('T', ' ') >= last.date.slice(0, 10) + ' 15:00') return 'day';
+  return null;
+}
+
 /** 现价和昨收必须取同一标的、同一交易日，分时的上一分钟不能用作昨收。 */
 function chartPriceSnapshot(bars, quote = marketStore.quotes[STATE.symbol]) {
   const last = bars?.at(-1);
@@ -2489,9 +2501,15 @@ function chartPriceSnapshot(bars, quote = marketStore.quotes[STATE.symbol]) {
   if (day && quoteDay && quoteDay < day) quote = null;
   const daily = STATE.klineData;
   const adjustedBars = STATE.period !== 'intraday' && daily?.meta?.adjust === 'hfq';
+  const closed = adjustedBars && quote && quoteDay === day && adjustedCloseState(daily);
+  if (closed && quote.quote_status !== 'close_confirmed'
+      && (closed === 'period' || quote.quote_status === 'last_quote'
+          || sessionKlineQuoteTime(quote, day).slice(11) < '15:00')) quote = null;
   const quotePrice = quote?.last_price;
   const useQuotePrice = quotePrice > 0;
-  const price = adjustedBars || !useQuotePrice ? last.close : quotePrice;
+  // 收盘柱已有精确的后复权收盘价，不再用四舍五入过的开盘价反推。
+  const scale = useQuotePrice && closed !== 'period' ? chartQuoteScale(bars, quote) : null;
+  const price = scale ? quotePrice * scale : last.close;
   if (!(price > 0)) return null;
   if (useQuotePrice && quote.prev_close > 0) {
     return { price, change: quotePrice - quote.prev_close };
@@ -2688,28 +2706,29 @@ function setTrades(list, sessionsByDay = {}) {
   syncPosition();
 }
 
-/** 风控线的 markLine data 项 (只取填了值的档位): 与现价线同款虚线+标签, 独立配色
- *  并带上名称; 标签挂在线下方 (insideStartBottom) 避让现价签, 实际位置由签位槽给定。
- *  价格不在当前可见区间时 ECharts 本就不渲染该线 (markLine 也不参与主轴范围计算)。 */
-function chartRiskScale(bars, quote) {
+/** 将快照和风控价换算到主图价格轴。后复权使用同标的、同日、同源的日K。 */
+function chartQuoteScale(bars, quote, anchor = STATE._adjustedDaily) {
   const data = STATE.klineData;
   if (STATE.period === 'intraday' || data?.meta?.adjust !== 'hfq') return 1;
   if (data.symbol !== STATE.symbol) return null;
   quote = quote || marketStore.quotes[STATE.symbol] || data.quote;
   const day = chartQuoteDay(quote);
-  const daily = STATE.period === '1d' ? (bars || data.klines)?.at(-1) : STATE._riskDaily?.bar;
-  if (!day || daily?.date !== day || (STATE.period !== '1d' && STATE._riskDaily?.symbol !== STATE.symbol)) return null;
+  const daily = STATE.period === '1d' ? (bars || data.klines)?.at(-1)
+    : (anchor?.symbol === STATE.symbol && anchor.source === data.meta.source ? anchor.bar : null);
+  if (!day || daily?.date !== day) return null;
   // 同日开盘价在盘中不再变化。末价/末根收盘价可能来自不同采样时刻。
-  if (daily.open > 0 && quote.open > 0) return daily.open / quote.open;
+  if (Number.isFinite(daily.open) && daily.open > 0 && Number.isFinite(quote.open) && quote.open > 0)
+    return daily.open / quote.open;
   if (quote.quote_status === 'close_confirmed' && quote.last_price > 0 && daily.close > 0
       && daily.volume > 0 && daily.volume === quote.volume) return daily.close / quote.last_price;
   return null;
 }
 
+/** 风控线只画已设置且落在当前价格轴范围内的档位，标签与现价签同列避让。 */
 function buildRiskLineItems(bars, quote) {
   const risk = STATE.risk;
   if (!riskOn() || !risk) return [];
-  const scale = chartRiskScale(bars, quote);
+  const scale = chartQuoteScale(bars, quote);
   if (!scale) return [];
   const items = (STATE.riskItems && STATE.riskItems.length) ? STATE.riskItems : RISK_ITEMS;
   return items.filter(it => risk[it.key] != null).map(it => {
@@ -2725,13 +2744,14 @@ function buildRiskLineItems(bars, quote) {
 function buildKlineMarkLines(bars, quote) {
   const risk = buildRiskLineItems(bars, quote);
   const last = buildLastPriceLine(bars, quote);
-  if (!risk.length) return last;
-  const data = risk.slice();
-  if (last) data.push(last.data[0]);
+  if (!last && !risk.length) return undefined;
   const base = last || risk[0];
   return {
     silent: true, symbol: 'none', animation: false,
-    lineStyle: base.lineStyle, label: base.label, data,
+    // ECharts 默认将标线坐标舍入到两位小数，ETF 的千分位跳价会落在同一个位置。
+    precision: -1,
+    lineStyle: base.lineStyle, label: base.label,
+    data: last ? [...risk, last.data[0]] : risk,
   };
 }
 
@@ -2848,7 +2868,7 @@ function layoutPriceTagSlots(bars, quote) {
   // 面板栏「风控线」关掉时不出线, 也就不该占位 —— 否则画线层的框签会被看不见的签推开。
   const riskPriority = { stop_loss: 1, breakeven: 2, take_profit: 3, close_line: 2 };
   const riskItems = (STATE.riskItems && STATE.riskItems.length) ? STATE.riskItems : RISK_ITEMS;
-  const scale = riskOn() && STATE.risk ? chartRiskScale(src, quote) : null;
+  const scale = riskOn() && STATE.risk ? chartQuoteScale(src, quote) : null;
   if (scale) riskItems.forEach(it => {
     const price = STATE.risk ? STATE.risk[it.key] : null;
     if (price == null) return;
@@ -2944,6 +2964,7 @@ function onSystemThemeChange() {
 /** K 线窗口的复权、收盘确认和预热数据也会影响绘图。bar 与已画窗口逐字段比较。 */
 function klineRenderKey(data) {
   return JSON.stringify([data.symbol, data.period, STATE.adjust, data.meta?.adjust,
+    data.meta?.adjust === 'hfq' && [data.meta.source, adjustedCloseState(data)],
     data._closeBarQuoteKey, data.warmup_closes, data.history_warmup]);
 }
 
@@ -3000,6 +3021,13 @@ function chartWarmup(data, startIndex) {
 }
 
 function mergeKlineWindows(previous, data, count) {
+  // 跨源后复权因子可能不同，即使接缝收盘价相同也要重新加载旧窗口。
+  if (data.meta?.adjust === 'hfq' && chartWindowKey(previous) === chartWindowKey(data)
+      && previous.meta?.source !== data.meta.source) {
+    // 仅用户补过历史时才需要恢复旧窗口，首屏可直接换成新源提供的范围。
+    if (previous.history_extended || previous.history_warmup) return false;
+    return;
+  }
   if (data.history_cursor && previous?.history_cursor && chartWindowKey(previous) === chartWindowKey(data)) {
     const first = data.klines[0];
     if (!first || !previous.klines.length || previous.klines[0].date > first.date) return;
@@ -3072,7 +3100,9 @@ async function readOlderKlinePage(current, full, signal) {
 }
 
 function prependOlderKlinePage(current, data, full) {
-  if (chartWindowKey(data) !== chartWindowKey(current)) throw new Error('补页行情与当前图表无法对齐');
+  if (chartWindowKey(data) !== chartWindowKey(current)
+      || (current.meta?.adjust === 'hfq' && current.meta.source !== data.meta?.source))
+    throw new Error('补页行情与当前图表无法对齐');
   const older = unpackChartRows(data);
   if (!older || typeof data.has_more !== 'boolean') throw new Error('历史行情格式无效');
   const anchor = current.klines[0];
@@ -3767,7 +3797,8 @@ async function fetchData(opts) {
 
   const adjParam = MINUTE_PERIODS.includes(period) ? '' : `&adjust=${STATE.adjust}`;
   const gapParam = gapsEnabledForPeriod() ? '&gaps=1' : '';
-  const url = `/api/kline?symbol=${encodeURIComponent(symbol)}&period=${period}&count=${count}${adjParam}&format=rows&limit=300&warmup=249${gapParam}&history=1`;
+  const sourceParam = opts?.tailSource ? '&tail_source=' + encodeURIComponent(opts.tailSource) : '';
+  const url = `/api/kline?symbol=${encodeURIComponent(symbol)}&period=${period}&count=${count}${adjParam}&format=rows&limit=300&warmup=249${gapParam}&history=1${sourceParam}`;
   const sameView = STATE.klineData && STATE.klineData.period === period && STATE.klineData.symbol === symbol;
   // 换股/切周期取消浏览器在途请求，减少废弃响应的接收与解析。
   // 不会自动终止 Flask 执行；后端另有实际工作数上限。
@@ -3784,6 +3815,10 @@ async function fetchData(opts) {
     const data = await fetchKlineWithRetry(
       url, STATE._klineAbort ? STATE._klineAbort.signal : null, fetchTs);
     if (STATE._fetchTs !== fetchTs || STATE.period !== period || STATE.symbol !== symbol) return;
+    // 切源期间保留旧整图。迟到、回退前复权或来源再次变化的响应不能接管视图。
+    const sourceMatches = () => !opts?.tailSource || (data.meta?.adjust === 'hfq'
+      && data.meta.source === opts.tailSource && liveQuotes.get(symbol, 'bars')?.meta?.source === opts.tailSource);
+    if (!sourceMatches()) return;
     const packed = unpackChartRows(data);
     if (packed) {
       data.klines = packed;
@@ -3797,7 +3832,7 @@ async function fetchData(opts) {
     const earliest = previousBars?.[0]?.date;
     const refreshIsCurrent = () => STATE._fetchTs === fetchTs && STATE.period === period
       && STATE.symbol === symbol && STATE.klineData === previous && previous?.klines === previousBars
-      && !STATE._historyPending;
+      && !STATE._historyPending && sourceMatches();
     try {
       if (data.meta?.adjust_fallback && previous?.history_warmup && previous.symbol === symbol
           && previous.period === period && previous.meta.adjust === STATE.adjust) {
@@ -3877,6 +3912,10 @@ async function fetchData(opts) {
     }
     if (!silent) showToast('行情数据加载失败: ' + e.message, { type: 'err', actionLabel: '重试', onAction: () => loadCurrent() });
   } finally {
+    if (opts?.tailSource && STATE._fetchTs === fetchTs && STATE.klineData?.meta?.source !== opts.tailSource) {
+      // 切源未完成，恢复请求开始时暂停的原图溢价任务。
+      fetchPremium(symbol, period, count, fetchTs);
+    }
     // 仅当前请求负责收尾: 被取代的请求不得清掉新请求刚显示的加载态
     if (!silent && STATE._fetchTs === fetchTs) {
       STATE._foregroundLoading = false;
@@ -3921,27 +3960,59 @@ function refreshChandelierSnapshot() {
   loadTrades(STATE.symbol);
 }
 
-// 后复权周/月 K 的开盘是整周/整月开盘，须取同标的当日日 K 来换算风控线。
-async function refreshRiskDailyAnchor() {
+// onBars 返回后 LiveMarket 才会保存尾帧。在下一轮刷新时按最新来源补拉，避免重放旧帧触发循环。
+async function refreshAdjustedChart() {
+  const { symbol, period, klineData: data } = STATE;
+  if (STATE.adjust !== 'hfq' || document.hidden || STATE._foregroundLoading || STATE._historyPending
+      || data?.symbol !== symbol || data.period !== period || data.meta?.adjust !== 'hfq'
+      || data.segment_window || data.meta.calendar_paused) return;
+  const tail = liveQuotes.get(symbol, 'bars');
+  const source = tail?.meta?.source;
+  const tailDate = tail?.bars?.at(-1)?.date;
+  if (!source || source === data.meta.source || tail.period !== period || tail.meta.adjust !== 'hfq'
+      || !tailDate || tailDate < data.klines?.at(-1)?.date) {
+    return refreshAdjustedDailyAnchor();
+  }
+  const key = chartWindowKey(data) + ':' + source;
+  const previous = STATE._adjustedSourceRequest;
+  if (previous?.key === key && (previous.pending || Date.now() - previous.at < 60000)) return;
+  const request = { key, at: Date.now(), pending: true };
+  STATE._adjustedSourceRequest = request;
+  try {
+    await fetchData({ silent: true, tailSource: source });
+  } finally {
+    request.pending = false;
+  }
+}
+
+// 后复权周/月 K 须用当日日 K 开盘价换算现价线和风控线。
+async function refreshAdjustedDailyAnchor() {
   const { symbol, period, klineData } = STATE;
-  if (document.hidden || !STATE.risk || !['1w', '1M'].includes(period)
-      || klineData?.symbol !== symbol || klineData.meta?.adjust !== 'hfq') return;
+  if (document.hidden || !['1w', '1M'].includes(period) || klineData?.symbol !== symbol
+      || klineData.period !== period || klineData.meta?.adjust !== 'hfq' || klineData.meta.calendar_paused) return;
+  const { source } = klineData.meta;
   const day = chartQuoteDay(marketStore.quotes[symbol] || klineData.quote);
-  if (!day || (STATE._riskDaily?.symbol === symbol && STATE._riskDaily.bar?.date === day)) return;
-  const previous = STATE._riskDailyRequest;
-  if (previous?.symbol === symbol && previous.day === day && Date.now() - previous.at < 60000) return;
-  const request = { symbol, day, at: Date.now() };
-  STATE._riskDailyRequest = request;
+  if (!day || chartQuoteScale()) return;
+  const previous = STATE._adjustedDailyRequest;
+  if (previous?.symbol === symbol && previous.day === day && previous.source === source
+      && Date.now() - previous.at < 60000) return;
+  const request = { symbol, day, source, at: Date.now() };
+  STATE._adjustedDailyRequest = request;
   try {
     const resp = await fetch('/api/kline/tail?period=1d&adjust=hfq&n=1&symbol=' + encodeURIComponent(symbol));
     if (!resp.ok) return;
     const data = await resp.json();
     const bar = data.bars?.at(-1);
-    if (STATE._riskDailyRequest !== request || STATE.symbol !== symbol || data.symbol !== symbol
-        || data.meta?.adjust !== 'hfq' || bar?.date !== day) return;
-    STATE._riskDaily = { symbol, bar };
-    if (STATE.klineData?.symbol === symbol && ['1w', '1M'].includes(STATE.period)) updateChart(false);
-  } catch (_) { /* 后复权风控线待同日日 K 到达后再绘制 */ }
+    const current = STATE.klineData;
+    const candidate = { symbol, source, bar };
+    if (STATE._adjustedDailyRequest !== request || STATE.symbol !== symbol || data.symbol !== symbol
+        || current?.symbol !== symbol || current.period !== STATE.period || !['1w', '1M'].includes(STATE.period)
+        || current.meta?.adjust !== 'hfq' || current.meta.source !== source
+        || data.meta?.adjust !== 'hfq' || data.meta.source !== source || bar?.date !== day
+        || !chartQuoteScale(null, null, candidate)) return;
+    STATE._adjustedDaily = candidate;
+    updateChart(false);
+  } catch (_) { /* 等待下一次日 K 刷新 */ }
 }
 
 // ── 筹码分布: 日/周/月K 股票; 日线口径, 盘中约 60s 重算一次 ──
@@ -5203,6 +5274,9 @@ function applyServerBars(bars, frame) {
   if (!klines.length) return false;
   const meta = (frame && frame.meta) || {};
   const adjust = (STATE.klineData.meta && STATE.klineData.meta.adjust) || STATE.adjust;
+  // 异源后复权不能只换尾柱，等待整图和同源日 K 一起重新对齐。
+  if (adjust === 'hfq' && meta.source !== STATE.klineData.meta?.source) return false;
+  const wasClosed = adjust === 'hfq' && adjustedCloseState(STATE.klineData);
   const wasPaused = !!STATE.klineData.meta?.calendar_paused;
   const stitched = Array.isArray(STATE.klineData.history_warmup);
   let changed = false;
@@ -5252,7 +5326,8 @@ function applyServerBars(bars, frame) {
   if (changed && p && p.symbol === STATE.symbol && p.period === STATE.period
       && !Object.prototype.hasOwnProperty.call(p.map, String(last.date).slice(0, 10))) resumePremium();
   // 只读状态解除时，即使价格未变也要重画标题日期。
-  return changed || wasPaused !== !!STATE.klineData.meta?.calendar_paused;
+  return changed || wasPaused !== !!STATE.klineData.meta?.calendar_paused
+    || (adjust === 'hfq' && wasClosed !== adjustedCloseState(STATE.klineData));
 }
 
 /** 拉取后端权威末 N 根日K (含指标) 并增量应用; 非交易日/盘前后端不拼当日 bar。 */
@@ -13375,7 +13450,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // 已平仓统计按自己的 TTL 刷新，收盘后仍可能录入交易。
     maybeRefreshHalfKelly();
     refreshChandelierSnapshot();
-    refreshRiskDailyAnchor();
+    refreshAdjustedChart();
     refreshMinuteView();
     if (!canAutoRefresh()) {
       refreshHeldQuote();

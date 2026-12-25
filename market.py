@@ -14,6 +14,7 @@ import urllib.request
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -596,6 +597,10 @@ class DiskCache:
         try:
             with gzip.open(fp, "rt", encoding="utf-8") as f:
                 payload = json.load(f)
+            if adjust == kline_source.ADJUST_HFQ and "bars_asof" not in payload:
+                # 旧缓存没有记录取样时刻，只能用文件写入时间近似。
+                written = dt_mod.datetime.fromtimestamp(mtime, tz=dt_mod.timezone(dt_mod.timedelta(hours=8)))
+                payload["bars_asof"] = str(written.replace(tzinfo=None))
             if period == "1d":
                 # 旧缓存也按实际写入日期校验，防止跨日遗漏被剥离的昨日 bar。
                 written_day = payload.get("generated_date") or dt_mod.datetime.fromtimestamp(
@@ -1621,6 +1626,8 @@ def fetch_kline_ex(symbol, period, count, adjust="forward", timing=None,
             timing["disk"] = "hit"
             timing["source"] = cached.get("source")
         df = pd.DataFrame(cached["data"])
+        if adj == kline_source.ADJUST_HFQ and cached.get("bars_asof"):
+            df.attrs["bars_asof"] = cached["bars_asof"]
         if period == "1d":
             # concat 后索引名可能丢失，落盘列名为 index；统一走 _normalize
             df = _normalize(df, prefer_time=False)
@@ -1687,6 +1694,9 @@ def fetch_kline_ex(symbol, period, count, adjust="forward", timing=None,
             "source": source,
             "data": json.loads(out.to_json(orient="records", date_format="iso")),
         }
+        # 盘后读取盘中写入的后复权柱时，仍须按原取样时刻判断是否收盘。
+        if adj == kline_source.ADJUST_HFQ:
+            cache_data["bars_asof"] = str(now)
         if period in MINUTE_PERIODS and category == "minute":
             cache_data["generated_phase"] = market_hours.minute_chart_phase(now)
         try:
@@ -1761,55 +1771,90 @@ def _af_quote_to_std(q, symbol):
 
 
 # ── 标的元数据 (AlphaFeed instruments): 流通/总股本/类型/涨跌停 ──
-_instrument_meta_cache = {}      # symbol -> (ts, meta|None)
+class _InstrumentMetaEntry(NamedTuple):
+    refresh_at: dt_mod.datetime
+    session_end: dt_mod.datetime
+    data: dict | None
+
+
+_instrument_meta_cache: dict[str, _InstrumentMetaEntry] = {}
+_mr_instrument_cache: dict[str, _InstrumentMetaEntry] = {}
 _instrument_meta_lock = threading.Lock()
-INSTRUMENT_META_TTL = 24 * 3600  # 股本/类型/涨跌停变化缓慢, 24h 足够
 
 
 def peek_instrument_meta(symbol):
     """只读内存里的标的元数据, 不发网络。过期或没有返回 None。"""
     symbol = normalize_symbol(symbol)
-    now = time.time()
+    now = market_hours.now()
     with _instrument_meta_lock:
         ent = _instrument_meta_cache.get(symbol)
-        if ent and now - ent[0] < INSTRUMENT_META_TTL:
-            return ent[1]
+        if ent and now < ent.refresh_at:
+            return ent.data
     return None
 
 
-def _fetch_instrument_meta(symbol):
-    """AlphaFeed 标的元数据 (float_shares/total_shares/type/limit_up/limit_down), 24h 内存缓存。
-
-    涨跌停价对股票和 ETF 都返回真实值, 且已按板块区分 10% / 20% 限制,
-    故优于前收 ±10% 的估算。失败返回 None (静默降级: 前端隐藏流值/份额/涨跌停,
-    不影响 K 线)。
-    """
-    if not AF_API_KEY:
-        return None
+def _cached_instrument(symbol, cache, fetch, *, cache_failures=False, max_entries=None):
+    """两家标的资料独立缓存。缺一侧时保留有效字段，五分钟后允许补取。"""
     symbol = normalize_symbol(symbol)
-    cached = peek_instrument_meta(symbol)
-    if cached is not None:
-        return cached
+    now = market_hours.now()
+    with _instrument_meta_lock:
+        cached = cache.get(symbol)
+    if cached and now < cached.refresh_at:
+        return cached.data
+    session_end = feed.limit_session_end(now)
     try:
-        inst = get_af().instruments.get(symbol)
+        data = fetch(symbol)
     except Exception as e:
-        log.warning(f"获取标的元数据失败 {symbol}: {_sanitize_error(e)}")
-        return None
+        log.warning("获取标的资料失败 %s %s: %s", fetch.__name__, symbol, _sanitize_error(e))
+        data = None
+    limits, refresh_at = feed.instrument_limits(data or {}, now, session_end=session_end)
+    if data:
+        data.update(limits)
+    with _instrument_meta_lock:
+        # 请求期间另一客户端可能已经补齐。迟到响应只能补缺，不能覆盖新时段或已恢复的价格。
+        latest = cache.get(symbol)
+        if latest and latest.session_end > session_end:
+            return latest.data
+        previous = latest.data if latest and latest.session_end == session_end else None
+        if latest is not cached and previous:
+            if not any(previous.get(k) is None and price is not None for k, price in limits.items()):
+                return previous
+            data = feed.merge_instrument_fields(previous, data)
+        elif data:
+            data = feed.merge_instrument_fields(data, previous)
+        else:
+            data = previous
+        if not data and not cache_failures:
+            return None
+        if max_entries:
+            cache.pop(symbol, None)
+            while len(cache) >= max_entries:
+                cache.pop(next(iter(cache)))
+        cache[symbol] = _InstrumentMetaEntry(refresh_at, session_end, data)
+        return data
+
+
+def _read_af_instrument(symbol):
+    inst = get_af().instruments.get(symbol)
     if not isinstance(inst, dict) or not inst:
         return None
-    ext = inst.get("ext") or {}
-    meta = {
+    ext = inst.get("ext") if isinstance(inst.get("ext"), dict) else {}
+    return {
         "type": inst.get("type") or ext.get("type"),
         "name": inst.get("name"),
         "float_shares": _safe_float(ext.get("float_shares")),
         "total_shares": _safe_float(ext.get("total_shares")),
         "listing_date": ext.get("listing_date"),
-        "limit_up": _safe_float(ext.get("limit_up")),
-        "limit_down": _safe_float(ext.get("limit_down")),
+        "limit_up": ext.get("limit_up"),
+        "limit_down": ext.get("limit_down"),
     }
-    with _instrument_meta_lock:
-        _instrument_meta_cache[symbol] = (time.time(), meta)
-    return meta
+
+
+def _fetch_instrument_meta(symbol):
+    """AlphaFeed 标的元数据。"""
+    if not AF_API_KEY:
+        return None
+    return _cached_instrument(symbol, _instrument_meta_cache, _read_af_instrument)
 
 
 def _fetch_af_quotes(symbols, budget_deadline=None):
@@ -4154,32 +4199,26 @@ def _mr_stock_valuation(code, refresh=True):
 
 
 # ── 股票基础信息 (涨停/跌停/前收/市值) ──
-_MR_INSTRUMENT_TTL = 24 * 3600
-_mr_instrument_cache: dict = {}
-_mr_instrument_lock = threading.Lock()
+def _read_mr_instrument(symbol):
+    row = get_mr().stock_instrument(symbol)
+    if not isinstance(row, dict) or row.get("error"):
+        return None
+    if feed.limit_price(row.get("up")) is None and feed.limit_price(row.get("dp")) is None:
+        return None
+    return {
+        "limit_up": row.get("up"),
+        "limit_down": row.get("dp"),
+        "prev_close": _safe_float(row.get("pc")),
+        "float_value": _safe_float(row.get("fv")),
+        "total_value": _safe_float(row.get("tv")),
+        "listing_date": row.get("od"),
+    }
 
 
 def _mr_instrument(symbol):
-    """股票基础信息 {limit_up, limit_down, prev_close, float_value, total_value}; 24h。"""
-    symbol = normalize_symbol(symbol)
-
-    def _fetch():
-        row = get_mr().stock_instrument(symbol)
-        if not isinstance(row, dict) or row.get("error"):
-            return None
-        out = {
-            "limit_up": _safe_float(row.get("up")),
-            "limit_down": _safe_float(row.get("dp")),
-            "prev_close": _safe_float(row.get("pc")),
-            "float_value": _safe_float(row.get("fv")),
-            "total_value": _safe_float(row.get("tv")),
-            "listing_date": row.get("od"),
-        }
-        if out["limit_up"] is None and out["limit_down"] is None:
-            return None
-        return out
-
-    return _memo(symbol, _mr_instrument_cache, _mr_instrument_lock, _MR_INSTRUMENT_TTL, _fetch)
+    """麦蕊个股基础信息。保留原有的失败退避和缓存容量上限。"""
+    return _cached_instrument(symbol, _mr_instrument_cache, _read_mr_instrument,
+                              cache_failures=True, max_entries=_MEMO_MAX)
 
 
 # ── 所属行业 (相关指数/行业/概念) ──
@@ -4273,7 +4312,7 @@ def _trade_status(quote):
 
 _STOCK_INFO_TTL = 60.0
 _info_quote_bases = {}
-_stock_info_enrichment_cache: dict = {}
+_stock_info_enrichment_cache: dict = {}  # symbol -> (北京时间到期时刻, extra)
 
 
 def _finite_positive(v):
@@ -4385,7 +4424,7 @@ def _live_info_for_quote(symbol, quote):
     return out
 
 
-_stock_info_cache: dict = {}
+_stock_info_cache: dict = {}  # symbol -> (北京时间到期时刻, info)
 _stock_info_lock = threading.Lock()
 # 侧栏补全共用一个小池, 不要每个请求再 new 一个 4 线程的 Executor。
 _stock_info_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="stock-info")
@@ -4417,12 +4456,19 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
 
     核心行情字段（量比和 N 日涨幅）先由 ``include_enrichment=False`` 返回，
     以免被行业/估值/涨跌停等麦蕊补充请求阻塞。完整资料会在第二次调用合并。
-    两类结果各自 60s 缓存; PE/PB 独立按股缓存 30min, 快照为主、日榜补缺。
+    两类结果各自最多缓存 60s，境内标的的前收和限价均在开盘时失效。
+    PE/PB 独立按股缓存 30min, 快照为主、日榜补缺。
     已有估值仅盘中更新, 盘外无缓存时可首次补取。
     港股/美股跳过麦蕊专属字段。
     """
     symbol = normalize_symbol(symbol)
-    now = time.time()
+    asof = market_hours.now()
+    market = _symbol_market(symbol)
+    is_cn = market == "cn"
+    expires = asof + dt_mod.timedelta(seconds=_STOCK_INFO_TTL)
+    if is_cn:
+        # 两家限价均缺失时会用核心包的前收估算，两个包必须在同一时刻跨日、切换到开盘后。
+        expires = min(expires, feed.limit_session_end(asof))
     if include_enrichment:
         # 先复用（或取得）快速核心包。这样前端可以先画出量比/涨幅，后续的
         # 行业、PE/PB 和涨跌停即使慢也不会拖住它们。
@@ -4430,7 +4476,7 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
         if not force:
             with _stock_info_lock:
                 ent = _stock_info_enrichment_cache.get(symbol)
-                if ent and now - ent[0] < _STOCK_INFO_TTL:
+                if ent and asof < ent[0]:
                     extra = {**ent[1]}
                     if core["is_index"] is True:
                         extra.update(_INDEX_STOCK_INFO)
@@ -4438,15 +4484,13 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
                         extra["is_index"] = core["is_index"]
                     return extra if enrichment_only else {**core, **extra}
 
-        market = _symbol_market(symbol)
-        is_cn = market == "cn"
         is_index = core["is_index"]
         # 麦蕊资料 (行业/PE/PB) 确实只对个股有意义; ETF/指数跳过以免浪费额度。
         # 涨跌停价不受此门禁限制 —— AlphaFeed 对 ETF 也返回真实值 (见下)。
-        plain = not _is_etf(symbol) and not is_index
+        plain = is_cn and not is_index and not _is_etf(symbol)
         extra = {"industry": None, "limit_up": None, "limit_down": None,
                  "pe": None, "pb": None, "limit_estimated": False}
-        meta = None
+        meta = inst = None
         if is_cn and not is_index:
             code = symbol.split(".")[0]
             # 四项来自互不依赖的上游。并发取数可将首包后的等待从四段
@@ -4460,20 +4504,36 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
             valuation = valuation_task.result() if valuation_task else None
             ind = industry_task.result() if industry_task else None
             inst = instrument_task.result() if instrument_task else None
+            if valuation:
+                extra.update(valuation)
+            if ind:
+                extra["industry"] = ind
+
+        # 网络与目录查找都在锁外。读取最新限价和发布侧栏包需要在同一临界区内完成。
+        index_status = _instrument_is_index(symbol, market)
+        with _stock_info_lock:
+            if is_cn and not is_index:
+                with _instrument_meta_lock:
+                    af_entry = _instrument_meta_cache.get(symbol)
+                    mr_entry = _mr_instrument_cache.get(symbol) if plain else None
+                if af_entry and asof < af_entry.refresh_at:
+                    meta = af_entry.data
+                    expires = min(expires, af_entry.refresh_at)
+                if mr_entry and asof < mr_entry.refresh_at:
+                    inst = mr_entry.data
+                    expires = min(expires, mr_entry.refresh_at)
 
             # 涨跌停价优先取 AlphaFeed 标的元数据: 股票与 ETF 均有值, 且已按板块
             # 区分 10% / 20% 限制 (ETF 最小变动价位 0.001, 显示为 3 位小数)。
             # 麦蕊 /hsstock/ 是股票接口, 仅作个股回退。
             if meta:
+                if meta.get("type") == "index":
+                    index_status = True
                 extra["limit_up"] = meta.get("limit_up")
                 extra["limit_down"] = meta.get("limit_down")
                 # /api/kline 不再同步等 instruments，股本由这里带回侧栏
                 extra["float_shares"] = meta.get("float_shares")
                 extra["total_shares"] = meta.get("total_shares")
-            if valuation:
-                extra.update(valuation)
-            if ind:
-                extra["industry"] = ind
             if inst:
                 if extra["limit_up"] is None:
                     extra["limit_up"] = inst.get("limit_up")
@@ -4491,22 +4551,19 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
                     if extra["limit_down"] is None:
                         extra["limit_down"] = round(prev_close * 0.9, 2)
                         extra["limit_estimated"] = True
-        # 现有补充资料请求可能刚刚取得标的类型，直接随本次响应返回。
-        index_status = True if (meta or {}).get("type") == "index" else _instrument_is_index(symbol, market)
-        with _stock_info_lock:
             current = _stock_info_cache.get(symbol)
             if is_index is True or index_status is True or (current and current[1]["is_index"] is True):
                 _clear_index_stock_info_locked(symbol)
                 extra.update(_INDEX_STOCK_INFO)
             else:
                 extra["is_index"] = index_status if index_status is not None else is_index
-            _stock_info_enrichment_cache[symbol] = (now, extra)
+            _stock_info_enrichment_cache[symbol] = (expires, extra)
         return extra if enrichment_only else {**core, **extra}
 
     if not force:
         with _stock_info_lock:
             ent = _stock_info_cache.get(symbol)
-        if ent and now - ent[0] < _STOCK_INFO_TTL:
+        if ent and asof < ent[0]:
             info = ent[1]
             if info["is_index"] is not True:
                 is_index = _instrument_is_index(symbol)
@@ -4518,8 +4575,6 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
                     return {**info, "is_index": False}
             return info
 
-    market = _symbol_market(symbol)
-    is_cn = market == "cn"
     if is_cn and not market_hours.calendar_available():
         raise market_hours.CalendarUnavailable("交易日历不可用，已暂停刷新行情")
     code = symbol.split(".")[0]
@@ -4593,7 +4648,7 @@ def fetch_stock_info(symbol, force=False, include_enrichment=True, *, enrichment
                 basis["tr_sum_13"] = atr_pack["tr_sum_13"]
                 basis["tr_sum_19"] = atr_pack["tr_sum_19"]
             _info_quote_bases[symbol] = basis
-        _stock_info_cache[symbol] = (now, info)
+        _stock_info_cache[symbol] = (expires, info)
     return info
 
 

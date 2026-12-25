@@ -304,7 +304,9 @@ AlphaFeed 日内走势接口 `/v1/klines/intraday`（限额 60/min，与「分�
 - ETF 溢价线用未复权收盘价对齐单位净值；股吧链接 ETF 带 `sh`/`sz` 前缀（如 `list,sh588200.html`）
 - `/api/kline` 响应 `meta.source` 返回实际服务的数据源，便于观察回退是否生效
 - 五档（`/api/depth`，所有周期）独立令牌桶，速率 = `AF_DEPTH_RATE_PER_MIN`（默认 30，实测 depth 限额 30/min）× 4/5 = 24/min；2.5s 请求起点计时缓存；SSE 推送，断线轮询兜底
-- **涨跌停价口径**（侧栏「基本信息」）：首选 AlphaFeed `instruments` 的 `ext.limit_up` / `ext.limit_down`（`market._fetch_instrument_meta`，24h 缓存）——**股票与 ETF 都有值**，且上游已按板块区分 10% / 20% 限制（实测 `588000.SH`/`159915.SZ` 为 20cm，`510300.SH`/`513100.SH` 为 10%）；ETF 报价 3 位小数（如 `5.007`），与前端 `fmtPrice3` 一致。取不到时回退麦蕊个股基础信息（`/hsstock/`，**股票接口，ETF 不调用**），最后才个股回退「前收 ±10%」并置 `limit_estimated=true`。**ETF 一律不做 ±10% 估算**——取不到就显示 `—`，不用规则值冒充真实限制。港/美股与指数无涨跌停，返回 `None`。
+- **涨跌停价**优先取 AlphaFeed `instruments` 的 `ext.limit_up` / `ext.limit_down`。ETF 保留三位小数，缺值显示 `—`，不估算。仅个股缺值时回退麦蕊 `/hsstock/`，再缺失则按前收 ±10% 估算并置 `limit_estimated=true`。港股、美股与指数返回 `None`。
+  - 侧栏和持仓监控遇到 `99999`、空值或缺字段时，5 分钟后可继续补取。侧栏对 AlphaFeed 和麦蕊分别计时，补充包缓存不会延长重试间隔。补取失败或并发请求迟到时，保留当前交易时段已确认的有效价格。
+  - 侧栏的前收和两家数据源的限价缓存均不跨日，连续交易开始后首次查询会重新核对盘前资料。
   - 历史 bug（2026-09-15 修复）：曾用 `plain = not _is_etf(...) and not _is_index_symbol(...)` 把 ETF 整段挡在涨跌停查询之外，且 ±10% 回退在该门禁内部，导致 ETF 侧栏长期显示 `—`；该门禁现只保留给麦蕊专属的行业/PE/PB。
 - 麦蕊特色数据（侧栏基本信息 / 抽屉新标签）：PE/PB 以逐股快照为主，旧快照优先保留，缺值由市盈率日榜 `dpe`（TTM）/市净率日榜 `sjl` 补齐，不再调用 ROE 榜单。估值按股盘中 30min 缓存，盘外沿用旧值、无缓存可首次补取；日榜仅补缺时触发，每榜共享锁与 12h 内存/磁盘缓存，来源日期随个股缓存落盘。`/api/stock-info` 返回 `pe_source`/`pb_source`、`pe_date`/`pb_date`，日榜值旁显示日期并提示 TTM 口径。其余长缓存：主力净流入 10min、股东 6h、解禁 12h、公告 30min、个股基础信息 24h、行业 7d。基本信息整包 60s，核心首包不等待估值/行业补全；换股/换周期即时拉取，盘中另每 60s 刷新一次。量比盘中按已过交易分钟折算，非盘中按最近一个交易日全天 240 分钟口径。付费版额度见 [MAIRUI_API.md](../MAIRUI_API.md)
 - ⚠️ **麦蕊股票日K当日 bar 盘中为滞后/部分成交快照**：如 601058.SH 2026-09-10，麦蕊 `low=14.30/vol=144462`，而实时快照与 AlphaFeed 为 `low=14.18/vol=264196`（当日无除权）。成交校验与日K图表当日 bar 均已改为以实时快照为准（`market.get_daily_bar` / `_maybe_append_today_bar`）；非交易日、停牌（volume=0）不覆盖。详见 [docs/known-issues.md](docs/known-issues.md)

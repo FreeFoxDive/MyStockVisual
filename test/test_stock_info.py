@@ -9,8 +9,11 @@ import sys
 import tempfile
 import types
 import unittest
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Event
 from unittest import mock
 
 import pandas as pd
@@ -62,7 +65,7 @@ class StockInfoTest(unittest.TestCase):
             mock.patch.object(market, "_is_index_symbol", return_value=False),
             mock.patch.object(market, "_mr_quote_budget"),
             # 涨跌停价首选 AlphaFeed 元数据; 默认置空, 让各用例显式选择要走的分支。
-            mock.patch.object(market, "_fetch_instrument_meta", return_value=None),
+            mock.patch.object(market, "AF_API_KEY", ""),
             mock.patch.object(market.market_hours, "is_trading_day", return_value=True),
             mock.patch.object(market.market_hours, "now", return_value=TODAY),
             mock.patch.object(market.market_hours, "session_elapsed_minutes", return_value=120.0),
@@ -328,6 +331,310 @@ class StockInfoTest(unittest.TestCase):
         mr.stock_instrument.assert_not_called()
         mr.hsdc_himk_roe.assert_not_called()
         mr.stock_ssjy_more.assert_not_called()
+
+    @contextmanager
+    def _limit_sources(self, *responses, stock_mr=None):
+        """同时推进交易时钟和 TTL 时钟，保留补充包和两家标的资料的真实缓存。"""
+        af = mock.Mock()
+        af.instruments.get.side_effect = [{"ext": ext} for ext in responses]
+        quote = (self._quote(prev_close=0.846, last_price=0.85) if stock_mr is None
+                 else self._quote(prev_close=10.0, last_price=10.5))
+        with (
+            mock.patch.object(market, "AF_API_KEY", "test"),
+            mock.patch.object(market, "get_af", return_value=af),
+            mock.patch.object(market, "get_mr", return_value=stock_mr) as mr,
+            mock.patch.object(market, "_is_etf", return_value=stock_mr is None),
+            mock.patch.object(market, "fetch_quote", return_value=quote),
+            mock.patch.object(market, "fetch_kline_ex", return_value=(None, None, None)),
+            mock.patch.object(market.market_hours, "now", return_value=TODAY) as clock,
+            mock.patch.object(market, "time", wraps=market.time) as cache_clock,
+        ):
+            cache_clock.time.side_effect = lambda: clock.return_value.timestamp()
+            yield clock, af.instruments.get, mr
+
+    def test_588200_placeholder_is_cleared_then_refetched(self):
+        symbol = "588200.SH"
+        with self._limit_sources(
+            {"limit_up": "99999.000", "limit_down": 0.677, "float_shares": 1e9},
+            {"limit_up": 1.015, "limit_down": 0.677, "float_shares": 1e9},
+        ) as (clock, get_meta, mr):
+            first = market.fetch_stock_info(symbol, enrichment_only=True)
+            self.assertIsNone(first["limit_up"])
+            self.assertEqual(first["limit_down"], 0.677)
+            self.assertEqual(first["float_shares"], 1e9)
+            self.assertFalse(first["limit_estimated"])
+            self.assertIsNone(market.peek_instrument_meta(symbol)["limit_up"])
+            clock.return_value = TODAY + timedelta(minutes=2)
+            self.assertIsNone(market.fetch_stock_info(symbol)["limit_up"])
+            get_meta.assert_called_once_with(symbol)
+            clock.return_value = TODAY + timedelta(minutes=5)
+            fixed = market.fetch_stock_info(symbol)
+            self.assertEqual((fixed["limit_up"], fixed["limit_down"]), (1.015, 0.677))
+            self.assertFalse(fixed["limit_estimated"])
+            self.assertEqual(get_meta.call_count, 2)
+            mr.assert_not_called()
+
+    def test_stock_placeholder_fallback_refreshes_mairui_on_new_day_and_open(self):
+        opening = TODAY.replace(hour=9, minute=30)
+        for before in (TODAY - timedelta(hours=20), opening - timedelta(seconds=15)):
+            with self.subTest(before=before):
+                _reset_caches()
+                self._check_mairui_rollover(before, opening + timedelta(seconds=10))
+
+    def _check_mairui_rollover(self, before, after):
+        symbol = "600000.SH"
+        mr = self._fake_mr(
+            concepts_of_stock=lambda code: [],
+            stock_instrument=mock.Mock(side_effect=[
+                {"up": 11.0, "dp": 9.0, "pc": 10.0},
+                {"up": 11.55, "dp": 9.45, "pc": 10.5},
+            ]),
+        )
+        with self._limit_sources(
+            {"limit_up": 99999, "limit_down": 9.0},
+            {"limit_up": 99999, "limit_down": 9.45},
+            stock_mr=mr,
+        ) as (clock, get_meta, _):
+            clock.return_value = before
+            self.assertEqual(market.fetch_stock_info(symbol)["limit_up"], 11.0)
+            clock.return_value = after
+            market.fetch_quote.return_value = self._quote(prev_close=10.5, last_price=10.6)
+            current = market.fetch_stock_info(symbol, enrichment_only=True)
+            self.assertEqual((current["limit_up"], current["limit_down"]), (11.55, 9.45))
+            self.assertFalse(current["limit_estimated"])
+            self.assertEqual(get_meta.call_count, 2)
+            self.assertEqual(mr.stock_instrument.call_count, 2)
+
+    def test_etf_enrichment_expires_at_open_even_within_one_minute(self):
+        symbol = "588200.SH"
+        with self._limit_sources(
+            {"limit_up": 1.008, "limit_down": 0.672},
+            {"limit_up": 1.015, "limit_down": 0.677},
+        ) as (clock, get_meta, _):
+            clock.return_value = TODAY.replace(hour=9, minute=29, second=45)
+            with mock.patch.object(market.market_hours, "in_session", return_value=False), \
+                 mock.patch.object(market.market_hours, "session_elapsed_minutes", return_value=0.0):
+                before = market.fetch_stock_info(symbol, enrichment_only=True)
+            self.assertEqual(before["limit_up"], 1.008)
+            clock.return_value = TODAY.replace(hour=9, minute=30, second=10)
+            after = market.fetch_stock_info(symbol, enrichment_only=True)
+            self.assertEqual((after["limit_up"], after["limit_down"]), (1.015, 0.677))
+            self.assertEqual(get_meta.call_count, 2)
+
+    def test_stock_estimate_refreshes_core_prev_close_at_open(self):
+        symbol = "600000.SH"
+        mr = self._fake_mr(concepts_of_stock=lambda code: [],
+                           stock_instrument=lambda symbol: {"up": None, "dp": 9.0})
+        with self._limit_sources(
+            {"limit_up": 99999, "limit_down": 9.0},
+            {"limit_up": 99999, "limit_down": 9.9},
+            stock_mr=mr,
+        ) as (clock, _, _):
+            clock.return_value = TODAY.replace(hour=9, minute=29, second=45)
+            with mock.patch.object(market.market_hours, "in_session", return_value=False), \
+                 mock.patch.object(market.market_hours, "session_elapsed_minutes", return_value=0.0):
+                before = market.fetch_stock_info(symbol)
+            self.assertEqual((before["prev_close"], before["limit_up"]), (10.0, 11.0))
+            self.assertTrue(before["limit_estimated"])
+            clock.return_value = TODAY.replace(hour=9, minute=30, second=10)
+            market.fetch_quote.return_value = self._quote(prev_close=11.0, last_price=11.1)
+            after = market.fetch_stock_info(symbol)
+            self.assertEqual((after["prev_close"], after["limit_up"]), (11.0, 12.1))
+            self.assertTrue(after["limit_estimated"])
+            self.assertEqual(market.fetch_quote.call_count, 2)
+
+    def test_mairui_partial_limit_retries_after_five_minutes(self):
+        symbol = "300750.SZ"
+        mr = self._fake_mr(
+            concepts_of_stock=lambda code: [],
+            stock_instrument=mock.Mock(side_effect=[
+                {"up": 99999, "dp": 8.0}, {"up": 12.0, "dp": 8.0},
+            ]),
+        )
+        with self._limit_sources(
+            {"limit_up": 99999}, {"limit_up": 99999}, stock_mr=mr,
+        ) as (clock, get_meta, _):
+            for seconds in (0, 280):  # 10:04:40 其他客户端重新获取补充包
+                clock.return_value = TODAY + timedelta(seconds=seconds)
+                data = market.fetch_stock_info(symbol, enrichment_only=True)
+                self.assertEqual((data["limit_up"], data["limit_down"]), (11.0, 8.0))
+                self.assertTrue(data["limit_estimated"])
+            get_meta.assert_called_once_with(symbol)
+            mr.stock_instrument.assert_called_once_with(symbol)
+            clock.return_value = TODAY + timedelta(minutes=5)
+            fixed = market.fetch_stock_info(symbol, enrichment_only=True)
+            self.assertEqual((fixed["limit_up"], fixed["limit_down"]), (12.0, 8.0))
+            self.assertFalse(fixed["limit_estimated"])
+            self.assertEqual(mr.stock_instrument.call_count, 2)
+
+    def test_mairui_retry_without_alphafeed_preserves_valid_side_on_failure(self):
+        symbol = "300750.SZ"
+        mr = self._fake_mr(
+            concepts_of_stock=lambda code: [],
+            stock_instrument=mock.Mock(side_effect=[
+                {"up": 99999, "dp": 8.0}, RuntimeError("timeout"), {"up": 12.0, "dp": 8.0},
+            ]),
+        )
+        with self._limit_sources(stock_mr=mr) as (clock, get_meta, _), \
+             mock.patch.object(market, "AF_API_KEY", ""):
+            for seconds, calls in ((0, 1), (280, 1), (300, 2), (580, 2)):
+                clock.return_value = TODAY + timedelta(seconds=seconds)
+                data = market.fetch_stock_info(symbol, enrichment_only=True)
+                self.assertEqual((data["limit_up"], data["limit_down"]), (11.0, 8.0))
+                self.assertTrue(data["limit_estimated"])
+                self.assertEqual(mr.stock_instrument.call_count, calls)
+            clock.return_value = TODAY + timedelta(minutes=10)
+            fixed = market.fetch_stock_info(symbol, enrichment_only=True)
+            self.assertEqual((fixed["limit_up"], fixed["limit_down"]), (12.0, 8.0))
+            self.assertFalse(fixed["limit_estimated"])
+            self.assertEqual(mr.stock_instrument.call_count, 3)
+            get_meta.assert_not_called()
+
+    def test_late_failed_etf_retry_cannot_overwrite_concurrent_success(self):
+        self._check_concurrent_etf_retry(slow_fails=True)
+
+    def test_late_successful_etf_retry_can_fill_missing_price_after_failure(self):
+        self._check_concurrent_etf_retry(slow_fails=False)
+
+    def test_delayed_enrichment_cannot_publish_price_missing_before_type_lookup(self):
+        symbol = "588200.SH"
+        waiting, release = Event(), Event()
+        with self._limit_sources() as (_, get_meta, _):
+            get_meta.side_effect = [
+                RuntimeError("first lookup failed"),
+                {"ext": {"limit_up": 1.015, "limit_down": 0.677}},
+            ]
+
+            def lookup_type(*args):
+                # 第一个请求已取完限价，尚未完成标的类型判断和侧栏写回。
+                if get_meta.call_count == 1 and not waiting.is_set():
+                    waiting.set()
+                    release.wait(timeout=10)
+                return False
+
+            with mock.patch.object(market, "_instrument_is_index", side_effect=lookup_type), \
+                 ThreadPoolExecutor(max_workers=2) as clients:
+                earlier = clients.submit(market.fetch_stock_info, symbol, enrichment_only=True)
+                try:
+                    self.assertTrue(waiting.wait(timeout=5))
+                    later = clients.submit(market.fetch_stock_info, symbol, enrichment_only=True)
+                    self.assertEqual(later.result(timeout=5)["limit_up"], 1.015)
+                finally:
+                    release.set()
+                delayed = earlier.result(timeout=5)
+            cached = market.fetch_stock_info(symbol, enrichment_only=True)
+            self.assertEqual((delayed["limit_up"], cached["limit_up"]), (1.015, 1.015))
+            self.assertEqual(get_meta.call_count, 2)
+
+    def _check_concurrent_etf_retry(self, *, slow_fails):
+        symbol = "588200.SH"
+        started, release = Event(), Event()
+
+        def retry(symbol):
+            slow = not started.is_set()
+            if slow:
+                started.set()
+                release.wait(timeout=10)
+            if slow == slow_fails:
+                raise RuntimeError("retry failed")
+            return {"ext": {"limit_up": 1.015, "limit_down": 0.677}}
+
+        with self._limit_sources({"limit_up": 99999, "limit_down": 0.677}) as (clock, get_meta, _):
+            self.assertIsNone(market.fetch_stock_info(symbol)["limit_up"])
+            clock.return_value = TODAY + timedelta(minutes=5)
+            get_meta.side_effect = retry
+            with ThreadPoolExecutor(max_workers=2) as clients:
+                earlier = clients.submit(market.fetch_stock_info, symbol, enrichment_only=True)
+                try:
+                    self.assertTrue(started.wait(timeout=5))
+                    later = clients.submit(market.fetch_stock_info, symbol, enrichment_only=True)
+                    self.assertEqual(later.result(timeout=5)["limit_up"], 1.015 if slow_fails else None)
+                finally:
+                    release.set()
+                delayed = earlier.result(timeout=5)
+            cached = market.peek_instrument_meta(symbol)
+            immediate = market.fetch_stock_info(symbol, enrichment_only=True)
+            clock.return_value = TODAY + timedelta(minutes=8)
+            after = market.fetch_stock_info(symbol)
+            self.assertEqual([row["limit_up"] for row in (delayed, cached, immediate, after)],
+                             [1.015] * 4)
+            self.assertEqual(get_meta.call_count, 3)
+
+    def test_another_client_cannot_extend_etf_limit_retry(self):
+        symbol = "588200.SH"
+        with self._limit_sources(
+            {"limit_up": 99999, "limit_down": 0.677},
+            {"limit_up": 1.015, "limit_down": 0.677},
+        ) as (clock, get_meta, _):
+            self.assertIsNone(market.fetch_stock_info(symbol, enrichment_only=True)["limit_up"])
+            clock.return_value = TODAY.replace(minute=4, second=40)
+            self.assertIsNone(market.fetch_stock_info(symbol)["limit_up"])
+            get_meta.assert_called_once_with(symbol)
+            clock.return_value = TODAY.replace(minute=5, second=10)
+            after = market.fetch_stock_info(symbol, enrichment_only=True)
+            self.assertEqual(after["limit_up"], 1.015)
+            self.assertEqual(get_meta.call_count, 2)
+
+    def test_etf_null_or_missing_limit_retries_after_five_minutes(self):
+        symbol = "588200.SH"
+        for ext in ({"limit_up": None, "limit_down": 0.677}, {"limit_down": 0.677}):
+            with self.subTest(ext=ext), self._limit_sources(
+                ext, {"limit_up": 1.015, "limit_down": 0.677},
+            ) as (clock, get_meta, mr):
+                _reset_caches()
+                first = market.fetch_stock_info(symbol, enrichment_only=True)
+                self.assertEqual((first["limit_up"], first["limit_down"]), (None, 0.677))
+                clock.return_value = TODAY + timedelta(minutes=2)
+                self.assertIsNone(market.fetch_stock_info(symbol)["limit_up"])
+                get_meta.assert_called_once_with(symbol)
+                clock.return_value = TODAY + timedelta(minutes=5)
+                fixed = market.fetch_stock_info(symbol, enrichment_only=True)
+                self.assertEqual((fixed["limit_up"], fixed["limit_down"]), (1.015, 0.677))
+                self.assertEqual(get_meta.call_count, 2)
+                mr.assert_not_called()
+
+    def test_etf_limits_do_not_survive_a_new_trading_day(self):
+        af = mock.Mock()
+        af.instruments.get.side_effect = [{"ext": {"limit_up": value, "limit_down": 0.677}}
+                                          for value in (1.015, 1.02, 1.03)]
+        with (
+            mock.patch.object(market, "AF_API_KEY", "test"),
+            mock.patch.object(market, "get_af", return_value=af),
+            mock.patch.object(market.market_hours, "now", return_value=TODAY) as clock,
+        ):
+            self.assertEqual(market._fetch_instrument_meta("588200.SH")["limit_up"], 1.015)
+            clock.return_value = TODAY + timedelta(hours=4)
+            self.assertEqual(market._fetch_instrument_meta("588200.SH")["limit_up"], 1.015)
+            clock.return_value = TODAY + timedelta(hours=23)
+            self.assertEqual(market._fetch_instrument_meta("588200.SH")["limit_up"], 1.02)
+            clock.return_value = TODAY + timedelta(hours=23, minutes=45)
+            self.assertEqual(market._fetch_instrument_meta("588200.SH")["limit_up"], 1.03)
+            self.assertEqual(af.instruments.get.call_count, 3)
+
+    def test_etf_failed_retry_keeps_only_current_session_fields(self):
+        symbol = "588200.SH"
+        for second in (RuntimeError("af down"), None, {"ext": {"limit_up": None}}):
+            with self.subTest(second=second), self._limit_sources() as (clock, get_meta, _):
+                _reset_caches()
+                get_meta.side_effect = [
+                    {"ext": {"limit_up": 99999, "limit_down": 0.677, "float_shares": 1e9}},
+                    second,
+                    {"ext": {"limit_up": 1.015, "limit_down": 0.677}},
+                    None,
+                ]
+                for minutes in (0, 5, 8):
+                    clock.return_value = TODAY + timedelta(minutes=minutes)
+                    data = market.fetch_stock_info(symbol, enrichment_only=True)
+                    self.assertIsNone(data["limit_up"])
+                    self.assertEqual(data["limit_down"], 0.677)
+                    self.assertEqual(data["float_shares"], 1e9)
+                self.assertEqual(get_meta.call_count, 2)
+                clock.return_value = TODAY + timedelta(minutes=10)
+                self.assertEqual(market.fetch_stock_info(symbol)["limit_up"], 1.015)
+                clock.return_value = TODAY + timedelta(days=1)
+                tomorrow = market.fetch_stock_info(symbol, enrichment_only=True)
+                self.assertIsNone(tomorrow["limit_up"])
+                self.assertIsNone(tomorrow["limit_down"])
 
     def test_etf_without_limits_stays_none_not_estimated(self):
         """ETF 取不到涨跌停时保持 None (前端显示「—」), 不用前收估算冒充限制。"""

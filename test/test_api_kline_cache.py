@@ -264,6 +264,73 @@ class KlineCacheTest(unittest.TestCase):
         self.assertTrue(third["cached"])
         self.assertEqual([call.kwargs["adjust"] for call in fetch.call_args_list], ["hfq", "forward", "hfq"])
 
+    def test_hfq_chart_and_tail_keep_preclose_disk_observation_time(self):
+        import market
+
+        before = pd.Timestamp("2026-12-25 14:59:55")
+        after = pd.Timestamp("2026-12-25 15:00:05")
+        frame = _kline_df()
+        frame.index = pd.bdate_range(end=before.date(), periods=len(frame))
+        self.api._tail_cache.clear()
+        with (
+            tempfile.TemporaryDirectory() as path,
+            mock.patch.object(market, "CACHE_DIR", Path(path)),
+            mock.patch.object(market, "_kline_category", return_value="stock"),
+            mock.patch.object(market, "_lookup_name", return_value="test"),
+            mock.patch.object(self.api, "_instrument_is_index", return_value=False),
+            mock.patch.object(self.api, "_is_etf", return_value=False),
+            mock.patch.object(self.api, "_attach_quote"),
+            mock.patch.object(market.kline_source, "fetch_kline_df", return_value=(frame, "alphafeed")) as fetch,
+        ):
+            for period in ("1d", "1w", "1M"):
+                with self.subTest(period=period):
+                    with mock.patch("market_hours.now", return_value=before):
+                        market.fetch_kline_ex(self.SYMBOL, period, 100, adjust="hfq")
+                    query = f"?symbol={self.SYMBOL}&period={period}&count=100&adjust=hfq"
+                    with mock.patch("market_hours.now", return_value=after):
+                        chart = self.client.get("/api/kline" + query).get_json()
+                        tail = self.client.get("/api/kline/tail" + query).get_json()
+                    for body in (chart, tail):
+                        self.assertEqual(body["meta"]["bars_asof"], str(before))
+                        self.assertTrue(body["meta"]["server_time"].startswith(str(after)))
+            self.assertEqual(fetch.call_count, 3)
+
+    def test_hfq_tail_source_change_refreshes_cached_chart(self):
+        # 休市时日 K 也可以命中内存缓存，周/月 K 盘中同样有该缓存。
+        for period in ("1d", "1w", "1M"):
+            url = f"/api/kline?symbol={self.SYMBOL}&period={period}&adjust=hfq&format=rows&history=1"
+            with (
+                self.subTest(period=period),
+                mock.patch("market_hours.now", return_value=pd.Timestamp("2026-12-06 10:00")),
+                mock.patch.object(self.api, "_attach_quote"),
+                mock.patch.object(self.api, "_instrument_is_index", return_value=False),
+                mock.patch.object(self.api, "fetch_kline_ex", side_effect=[
+                    (_kline_df(), "test", "alphafeed"), (_kline_df(), "test", "akshare"),
+                ]) as fetch,
+            ):
+                self.assertEqual(self.client.get(url).get_json()["meta"]["source"], "alphafeed")
+                self.assertTrue(self.client.get(url + "&tail_source=alphafeed").get_json()["meta"]["cached"])
+                refreshed = self.client.get(url + "&tail_source=akshare").get_json()["meta"]
+                self.assertFalse(refreshed["cached"])
+                self.assertEqual(refreshed["source"], "akshare")
+                cached = self.client.get(url).get_json()["meta"]
+                self.assertTrue(cached["cached"])
+                self.assertEqual(cached["source"], "akshare")
+                self.assertEqual(fetch.call_count, 2)
+
+    def test_tail_source_hint_ignored_for_history_and_other_adjustments(self):
+        for query in ("adjust=hfq&before=2026-07-22", "adjust=forward", "adjust=none"):
+            url = f"/api/kline?symbol={self.SYMBOL}&period=1w&format=rows&history=1&{query}"
+            with (
+                self.subTest(query=query),
+                mock.patch.object(self.api, "_attach_quote"),
+                mock.patch.object(self.api, "_instrument_is_index", return_value=False),
+                mock.patch.object(self.api, "fetch_kline_ex", return_value=(_kline_df(), "test", "alphafeed")) as fetch,
+            ):
+                self.assertFalse(self.client.get(url).get_json()["meta"]["cached"])
+                self.assertTrue(self.client.get(url + "&tail_source=akshare").get_json()["meta"]["cached"])
+                fetch.assert_called_once()
+
     def test_quote_failure_still_serves_kline(self):
         p1, p2, p3, p4 = self._patches(quote_exc=RuntimeError("行情源抖动"))
         with p1, p2, p3, p4:

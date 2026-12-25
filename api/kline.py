@@ -1256,6 +1256,11 @@ def _kline_body(timing):
     else:
         cache = kline_cache
     cached = None if skip_1d_cache else cache.get(cache_key)
+    # 后复权尾帧切源时绕过旧整图响应，仍由 fetch_kline_ex 选择数据源并复用磁盘缓存。
+    tail_source = request.args.get("tail_source")
+    if (cached and tail_source and adjust == kline_source.ADJUST_HFQ and not before
+            and cached["meta"]["source"] != tail_source):
+        cached = None
     if cached and not (live_aggregate and cached["meta"]["source"] == "daily_chart"):
         if timing is not None:
             timing["disk"] = "mem"
@@ -1315,6 +1320,7 @@ def _kline_body(timing):
 
     if period in MINUTE_PERIODS:
         df = local_minute_frame(df, symbol)
+    bars_asof = df.attrs.get("bars_asof", bars_asof)
     quote_fields = _today_quote_fields(df)
     try:
         with perf.Span(timing, "indicators_ms"):
@@ -1521,6 +1527,7 @@ def _build_kline_tail(symbol, period, count, adjust, n, quote_fresh, cache_key, 
         raise RuntimeError("获取K线失败") from e
     if df is None:
         raise LookupError(f"无法获取 {symbol} 的K线数据")
+    bars_asof = df.attrs.get("bars_asof", bars_asof)
     quote_fields = _today_quote_fields(df)
     # 日K或其周/月聚合缺今日快照时，下一次 tail 可以立即补齐。
     omit_cache = bool(df.attrs.get("today_bar_missing"))

@@ -11,7 +11,7 @@ import inspect
 import logging
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import af_intraday
 import af_limits
@@ -27,6 +27,43 @@ QUOTES_RATE_PER_MIN = 6          # 硬上限, 给选股留余量
 DEPTH_GET_RATE_PER_MIN = 30      # 批量权益不足时监控逐只盘口的共享额度
 DEPTH_NEAR_LIMIT_PCT = 0.015     # 距涨跌停 1.5% 才拉盘口
 DEPTH_NEAR_STOP_PCT = 0.01       # 距止损 1% 才拉盘口
+LIMIT_RETRY_INTERVAL = timedelta(minutes=5)  # 与侧栏补充资料的刷新间隔一致
+
+
+def limit_price(value):
+    """涨跌停字段的 99999 占位值不能作为价格参与展示或告警。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        price = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return price if 0 < price < 99999 else None
+
+
+def limit_session_end(now):
+    """涨跌停价不能跨日复用，盘前取得的资料也只保留到连续交易开始。"""
+    if market_hours.calendar_available(now):
+        sessions = market_hours.trading_sessions(now)
+        if sessions and now < sessions[0][0]:
+            return sessions[0][0]
+    return datetime.combine(now.date() + timedelta(days=1), datetime.min.time())
+
+
+def instrument_limits(ext, now, *, session_end=None):
+    """单只和批量 instruments 共用校验。任一侧缺失或异常都要继续补取。"""
+    limits = {key: limit_price(ext.get(key)) for key in ("limit_up", "limit_down")}
+    expires = session_end or limit_session_end(now)
+    if None in limits.values():
+        expires = min(expires, now + LIMIT_RETRY_INTERVAL)
+    return limits, expires
+
+
+def merge_instrument_fields(current, previous):
+    """补取时间由本次原始响应决定，展示时再沿用同一时段内已确认的字段。"""
+    if not previous:
+        return current
+    return {key: previous.get(key) if value is None else value for key, value in current.items()}
 
 
 class RateLimited(Exception):
@@ -209,7 +246,7 @@ class RestFeed:
         self._next_depth_symbol = None
         self._depth_backoff_until = {"batch": 0.0, "single": 0.0}
         self._next_quote_symbol = None
-        self._limit_cache = {}          # {day: {symbol: {limit_up, limit_down, name}}}
+        self._limit_cache = {}          # {session_end: {symbol: (retry_at, info)}}
         self._limit_lock = threading.Lock()
         self.backoff_until = 0.0        # monotonic deadline
 
@@ -328,38 +365,35 @@ class RestFeed:
     def instruments(self, symbols):
         """当日涨跌停价, 进程内按交易日缓存。返回 {symbol: {limit_up, limit_down, name}}。"""
         symbols = list(dict.fromkeys(s for s in symbols if s))
-        day = market_hours.now().strftime("%Y-%m-%d")
+        now = market_hours.now()
+        session_end = limit_session_end(now)
         with self._limit_lock:
-            cache = self._limit_cache.get(day, {})
-            missing = [s for s in symbols if s not in cache]
+            cache = self._limit_cache.get(session_end, {})
+            missing = [s for s in symbols if s not in cache or cache[s][0] <= now]
             if not missing:
-                return {s: cache[s] for s in symbols if s in cache}
+                return {s: cache[s][1] for s in symbols}
         try:
             af = self._get_af()
             insts = af.instruments.batch(missing) or []
         except Exception as e:
             log.warning(f"instruments.batch 失败: {e}")
             insts = []
-        fresh = {}
-        for item in insts:
-            if not isinstance(item, dict):
-                continue
-            sym = item.get("symbol")
-            ext = item.get("ext") or {}
-            if not sym:
-                continue
-            fresh[sym] = {
-                "limit_up": _to_float(ext.get("limit_up")),
-                "limit_down": _to_float(ext.get("limit_down")),
-                "name": first_symbol_name(sym, ext.get("name"), item.get("name")),
-            }
+        rows = {item["symbol"]: item for item in insts if isinstance(item, dict) and item.get("symbol")}
         with self._limit_lock:
-            if day not in self._limit_cache:
+            if session_end not in self._limit_cache:
                 self._limit_cache.clear()
-                self._limit_cache[day] = {}
-            self._limit_cache[day].update(fresh)
-            cache = self._limit_cache[day]
-            return {s: cache[s] for s in symbols if s in cache}
+                self._limit_cache[session_end] = {}
+            cache = self._limit_cache[session_end]
+            for sym in missing:
+                item = rows.get(sym, {})
+                if not item and sym not in cache:
+                    continue
+                ext = item.get("ext") if isinstance(item.get("ext"), dict) else {}
+                limits, retry_at = instrument_limits(ext, now, session_end=session_end)
+                limits["name"] = first_symbol_name(sym, ext.get("name"), item.get("name"))
+                previous = cache[sym][1] if sym in cache else {}
+                cache[sym] = (retry_at, merge_instrument_fields(limits, previous))
+            return {s: cache[s][1] for s in symbols if s in cache}
 
     def _depth_singles(self, af, symbols):
         if self._next_depth_symbol in symbols:

@@ -34,7 +34,7 @@ class DailyTailJsTest(unittest.TestCase):
         cls.src = INDEX_HTML.read_text(encoding="utf-8")
 
     def _extract(self, name):
-        m = re.search(r"^function %s\(.*?\n\}" % re.escape(name), self.src, re.S | re.M)
+        m = re.search(r"^(?:async )?function %s\(.*?\n\}" % re.escape(name), self.src, re.S | re.M)
         self.assertIsNotNone(m, f"index.html 中未找到函数 {name}")
         return m.group(0)
 
@@ -281,6 +281,116 @@ for (const period of ['1w', '1M']) {
             " n: STATE.klineData.klines.length}));"
         )
         return json.loads(run_node(js, json.dumps(quote)))
+
+    def test_hfq_tail_cannot_mix_sources_or_reuse_old_history(self):
+        script = self._deps() + "\n".join(self._extract(name) for name in (
+            "applyServerBars", "mergeKlineWindows", "chartWindowKey", "klineRenderKey", "adjustedCloseState",
+        ))
+        run_node(script + """
+const assert = require('node:assert/strict');
+const symbol = '000001.SZ', date = '2026-11-18', adjust = 'hfq';
+const STATE = { symbol, adjust };
+for (const period of ['1d','1w','1M']) {
+  STATE.period = period;
+  const current = STATE.klineData = { symbol, period, meta:{adjust, source:'alphafeed'},
+    history_cursor:true, klines:[{date:'2026-10-12',close:49},{date,close:51.5}] };
+  const other = { symbol, period, meta:{adjust, source:'akshare'}, bars:[{date,close:41.2}] };
+  assert.equal(applyServerBars(other.bars, other), false);
+  assert.equal(current.klines.at(-1).close,51.5);
+  assert.equal(current.meta.source,'alphafeed');
+  const replacement = {...current, meta:other.meta, klines:[{date,close:51.5}]};
+  assert.notEqual(klineRenderKey(current), klineRenderKey(replacement));
+  assert.equal(mergeKlineWindows(current,replacement,300),undefined);
+  assert.equal(replacement.klines.length,1);
+  current.history_extended = true;
+  assert.equal(mergeKlineWindows(current,replacement,300),false);
+  assert.equal(replacement.klines.length,1);
+  assert.equal(applyServerBars([{date,close:52}], current),true);
+  assert.equal(current.klines.at(-1).close,52);
+}
+""")
+
+    def test_hfq_source_switch_waits_for_matching_chart_then_refreshes_daily_scale(self):
+        script = "\n".join(self._extract(name) for name in (
+            "refreshAdjustedChart", "refreshAdjustedDailyAnchor", "chartQuoteDay", "chartQuoteScale",
+            "chartWindowKey", "fetchData", "mergeKlineWindows", "restoreHistoryWindow", "unpackChartRows",
+        ))
+        run_node(script + """
+const assert = require('node:assert/strict');
+const symbol = '000001.SZ', period = '1w', adjust = 'hfq', date = '2026-11-18';
+const marketClock = {state:{phase:'trading'}}, MINUTE_PERIODS = [], MINUTE_COUNTS = {};
+const document = {hidden:false,getElementById:()=>({})}, localStorage = {setItem(){}};
+const marketStore = {quotes:{[symbol]:{quote_trade_date:date,open:10,last_price:10.3}}};
+const view = (source,close) => ({symbol,period,meta:{adjust,source},klines:[{date,close}]});
+const initial = view('alphafeed',51.5);
+const STATE = {symbol,period,adjust,klineData:initial,_requestSeq:0,
+  _adjustedDaily:{symbol,source:'alphafeed',bar:{date,open:50}}};
+const tail = {symbol,period,meta:{adjust,source:'akshare'},bars:[{date,close:41.2}]};
+const liveQuotes = {get:(s,kind)=>kind==='bars' ? tail : null};
+const noop = ()=>{}, cancelPremium = noop, gapsEnabledForPeriod = noop, markClosedDailyBar = noop,
+  syncAdjustMeta = noop, ensureQuoteStream = noop, finishMinuteViewRequest = noop,
+  adoptKlineQuoteStamp = noop, applyPremiumToKlines = noop, reconcileLiveBars = noop,
+  _cleanLocalStorage = noop, updateInfo = noop, fetchPremium = noop;
+const scales = [], renderFetchedKline = () => scales.push(chartQuoteScale()), updateChart = renderFetchedKline;
+let now = 1000, full = 0, daily = 0, respond;
+Date.now = () => now;
+const fetchKlineWithRetry = async url => {
+  assert.equal(new URL(url,'http://localhost').searchParams.get('tail_source'),'akshare');
+  full++;
+  return new Promise(resolve => { respond = resolve; });
+};
+const fetch = async url => {
+  daily++;
+  return {ok:true,json:async()=>({symbol,meta:tail.meta,bars:[{date,open:40}]})};
+};
+(async()=>{
+  assert.equal(chartQuoteScale(),5);
+  const first = refreshAdjustedChart();
+  now += 60001;
+  await refreshAdjustedChart();
+  assert.equal(full,1,'在途时不能重复补拉');
+  respond(view('alphafeed',51.5));
+  await first;
+  assert.equal(STATE.klineData,initial,'未切源的旧缓存不能接管图表');
+  const second = refreshAdjustedChart();
+  tail.meta.source = 'alphafeed';
+  respond(view('akshare',41.2));
+  await second;
+  assert.equal(STATE.klineData,initial,'尾帧已切回原源，丢弃迟到的异源整图');
+  tail.meta.source = 'akshare';
+  await refreshAdjustedChart();
+  assert.equal(full,2,'失败后遵守重试间隔');
+  now += 60000;
+  const third = refreshAdjustedChart();
+  respond(view('akshare',41.2));
+  await third;
+  assert.equal(STATE.klineData.meta.source,'akshare');
+  assert.equal(STATE.klineData.klines.at(-1).close,41.2);
+  assert.deepEqual(scales,[null],'等待新源日 K 时旧换算比例失效');
+  await refreshAdjustedChart();
+  assert.deepEqual(scales,[null,4]);
+  assert.equal(daily,1);
+  assert.equal(full,3);
+})().catch(e=>{ console.error(e); process.exitCode=1; });
+""")
+
+    def test_hfq_close_metadata_alone_triggers_redraw(self):
+        script = "const ChanLive = require(" + json.dumps(str(INDEX_HTML.parent / "js/chan-live.js")) + ");\n"
+        script += self._deps() + "\n".join(self._extract(name) for name in (
+            "adjustedCloseState", "applyServerBars", "klineRenderKey",
+        ))
+        run_node(script + """
+const assert = require('node:assert/strict');
+const symbol='600000.SH', period='1d', adjust='hfq', date='2026-12-25';
+const meta={adjust,source:'alphafeed',bars_asof:date+' 14:59:59',period_close:date+' 15:00'};
+const data={symbol,period,meta,klines:[{date,close:49.5}]};
+const STATE={symbol,period,adjust,klineData:data};
+const before=klineRenderKey(data);
+const send=time=>applyServerBars([{date,close:49.5}], {meta:{...meta,bars_asof:date+' '+time}});
+assert.equal(send('15:00:01'),true);
+assert.notEqual(klineRenderKey(data),before);
+assert.equal(send('15:00:02'),false);
+""")
 
     def test_quote_updates_same_day_ohlcv_only(self):
         # 2026-09-30 02:00 UTC = 北京时间 10:00, 与末根同日

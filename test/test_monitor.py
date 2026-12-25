@@ -1681,6 +1681,92 @@ class TestRestFeedMock(unittest.TestCase):
         self.assertEqual(b["600000.SH"]["limit_down"], 9.0)
         af.instruments.batch.assert_called_once_with(["600000.SH"])
 
+    def test_instruments_retry_only_bad_limits_and_keep_placeholders_out_of_alerts(self):
+        etf, stock = "588200.SH", "600000.SH"
+        af = mock.Mock()
+        af.instruments.batch.side_effect = [
+            [{"symbol": etf, "ext": {"limit_up": 99999, "limit_down": "0.677", "name": "科创芯片"}},
+             {"symbol": stock, "ext": {"limit_up": 11, "limit_down": 9}}],
+            [{"symbol": etf, "ext": {"limit_up": 1.015, "limit_down": 0.677}}],
+        ]
+        f = feed_mod.RestFeed(lambda: af)
+        now = datetime(2026, 8, 21, 9, 32)
+        with mock.patch.object(feed_mod.market_hours, "now", return_value=now) as clock:
+            limits = f.instruments([etf, stock])[etf]
+            self.assertEqual(limits, {"limit_up": None, "limit_down": 0.677, "name": "科创芯片"})
+            alert, = monitor.evaluate_alerts(
+                dict(entry_price=0.8, take_profit=0.91),
+                dict(price=0.9, v60_pm=.024, vs_open=.06, monotone_up=True), limits, now_dt=now)
+            self.assertEqual(alert["alert_type"], "accel_up")
+            self.assertNotIn("涨停", alert["highlight"])
+            clock.return_value = now + timedelta(seconds=299)
+            self.assertIsNone(f.instruments([etf, stock])[etf]["limit_up"])
+            af.instruments.batch.assert_called_once_with([etf, stock])
+            clock.return_value = now + timedelta(minutes=5)
+            self.assertEqual(f.instruments([etf, stock])[etf]["limit_up"], 1.015)
+            af.instruments.batch.assert_called_with([etf])
+
+    def _check_instrument_retry(self, second_batch):
+        etf = "588200.SH"
+        partial = {"limit_up": None, "limit_down": 0.677, "name": "科创芯片"}
+        recovered = {**partial, "limit_up": 1.015}
+        af = mock.Mock()
+        af.instruments.batch.side_effect = [
+            [{"symbol": etf, "ext": {**partial, "limit_up": 99999}}],
+            second_batch,
+            [{"symbol": etf, "ext": recovered}],
+        ]
+        f = feed_mod.RestFeed(lambda: af)
+        start = datetime(2026, 8, 21, 10, 0)
+        with mock.patch.object(market_hours, "now", return_value=start) as clock:
+            self.assertEqual(f.instruments([etf]).get(etf), partial)
+            clock.return_value = start + timedelta(minutes=5)
+            self.assertEqual(f.instruments([etf]).get(etf), partial)
+            self.assertEqual(af.instruments.batch.call_count, 2)
+            clock.return_value = start + timedelta(minutes=9, seconds=59)
+            self.assertEqual(f.instruments([etf]).get(etf), partial)
+            self.assertEqual(af.instruments.batch.call_count, 2)
+            clock.return_value = start + timedelta(minutes=10)
+            self.assertEqual(f.instruments([etf]).get(etf), recovered)
+            self.assertEqual(af.instruments.batch.call_count, 3)
+
+    def test_instruments_retry_continues_after_null_or_missing_limit(self):
+        for fields in ({"limit_up": None}, {}):
+            with self.subTest(fields=fields):
+                ext = {"limit_down": 0.677, "name": "科创芯片", **fields}
+                self._check_instrument_retry([{"symbol": "588200.SH", "ext": ext}])
+
+    def test_instruments_failed_retry_keeps_partial_limits_and_backs_off(self):
+        for response in (RuntimeError("af down"), []):
+            with self.subTest(response=response):
+                self._check_instrument_retry(response)
+
+    def test_instruments_failed_retry_never_reuses_prior_day_or_preopen_limits(self):
+        etf = "588200.SH"
+        opening = datetime(2026, 8, 21, 9, 30)
+        for start in (datetime(2026, 8, 20, 14, 59), opening - timedelta(minutes=2)):
+            with self.subTest(start=start), mock.patch.object(market_hours, "now", return_value=start) as clock:
+                af = mock.Mock()
+                af.instruments.batch.side_effect = [
+                    [{"symbol": etf, "ext": {"limit_up": 99999, "limit_down": 0.677}}],
+                    [],
+                ]
+                f = feed_mod.RestFeed(lambda: af)
+                self.assertEqual(f.instruments([etf])[etf]["limit_down"], 0.677)
+                clock.return_value = opening
+                self.assertIsNone(f.instruments([etf]).get(etf, {}).get("limit_down"))
+                self.assertEqual(af.instruments.batch.call_count, 2)
+
+    def test_instrument_limits_reject_invalid_values_independently(self):
+        for value in (0, -1, "nan", float("inf"), "99999", "99999.999", True, "—"):
+            with self.subTest(value=value):
+                af = mock.Mock()
+                af.instruments.batch.return_value = [
+                    {"symbol": "588200.SH", "ext": {"limit_up": "1.015", "limit_down": value}}]
+                limits = feed_mod.RestFeed(lambda: af).instruments(["588200.SH"])["588200.SH"]
+                self.assertEqual(limits["limit_up"], 1.015)
+                self.assertIsNone(limits["limit_down"])
+
     def test_quote_name_skips_missing_dataframe_cells_and_codes(self):
         import pandas as pd
         row = {"symbol": "600000.SH", "name": "浦发银行", "ext": {"name": "浦发"}}
