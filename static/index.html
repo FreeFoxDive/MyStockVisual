@@ -3464,7 +3464,8 @@ function commitOlderHistory(current, candidate, sourceLength) {
 // 仅估算页大小。按交易所当地日期计工作日，节假日、停牌和短页以实际游标为准。
 function minuteHistoryPageSize(data, target, lookback = 0) {
   const anchor = data.klines[0].date;
-  const spans = ReviewReplay.sessions[ReviewReplay.marketOf(data.symbol)];
+  const replay = globalThis.ReviewReplay;
+  const spans = replay.sessions[replay.marketOf(data.symbol)];
   const step = parseInt(data.period, 10);
   const slots = minute => spans.reduce((n, [open, close]) =>
     n + Math.max(0, Math.ceil((Math.min(minute, close) - open) / step)), 0);

@@ -136,6 +136,11 @@ class TooltipRebuildTest(unittest.TestCase):
 const assert = require('node:assert/strict');
 const echarts = require(process.argv[1]);
 const [action, guard] = process.argv.slice(2);
+// Node 默认先打印近 1 MB 的压缩源码，CI 的 stderr 管道可能在异常信息写出前就被截断。
+process.once('uncaughtException', error => {
+  require('node:fs').writeSync(2, error.stack || String(error));
+  process.exit(1);
+});
 // 用 SVG SSR 免去 canvas，保留真实 HTML tooltip 和定时器。
 function element() {
   return {style: {}, getAttribute() {}, setAttribute() {}, getContext() { return null; },
@@ -171,8 +176,8 @@ setTimeout(() => {
             with self.subTest(action=action):
                 cmd = ["node", "-e", script, str(ECHARTS_JS), action]
                 raw = subprocess.run([*cmd, "raw"], capture_output=True, timeout=10)
-                self.assertNotEqual(raw.returncode, 0)
-                self.assertIn(b"Cannot set properties of null (setting 'innerHTML')", raw.stderr[-3000:])
+                self.assertEqual(raw.returncode, 1, raw.stderr[-3000:])
+                self.assertIn(b"TypeError: Cannot set properties of null (setting 'innerHTML')", raw.stderr)
                 guarded = subprocess.run([*cmd, "guard"], capture_output=True, timeout=10)
                 self.assertEqual(guarded.returncode, 0, guarded.stderr[-3000:])
 
