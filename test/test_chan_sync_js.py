@@ -34,11 +34,38 @@ class ChanSyncTest(unittest.TestCase):
     def test_relocate_or_drag_start_after_preview_before_next_paint(self):
         self.check("moveBetweenFrames")
 
+    def test_minute_history_first_screen_uses_matching_saved_context_without_request(self):
+        self.check("minuteHistoryFirstScreen")
+
+    def test_minute_history_preserves_first_pen_at_page_boundary(self):
+        self.check("minuteHistoryStartContext")
+
+    def test_minute_history_resumes_from_start_until_first_pen_has_context(self):
+        self.check("minuteHistoryStartRetry")
+
+    def test_minute_history_stops_at_retention_or_missing_start(self):
+        self.check("minuteHistoryStartUnavailable")
+
     def test_selected_start_wins_collisions_and_locates_without_edit(self):
         self.check("startHandle")
 
     def test_older_start_recovers_from_no_progress_without_reload(self):
         self.check("startHistory")
+
+    def test_minute_history_batch_rebuilds_once_after_fresh_chart(self):
+        self.check("minuteHistoryBatch")
+
+    def test_minute_history_retries_from_last_verified_page(self):
+        self.check("minuteHistoryRetry")
+
+    def test_minute_history_survives_rule_and_style_edits(self):
+        self.check("minuteHistoryEdit")
+
+    def test_minute_history_deleting_last_line_clears_retry(self):
+        self.check("minuteHistoryDelete")
+
+    def test_hiding_chan_cancels_minute_history(self):
+        self.check("minuteHistoryHide")
 
     def test_locating_frozen_start_loads_bars_without_changing_snapshot(self):
         self.check("frozenStart")

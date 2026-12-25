@@ -1330,6 +1330,9 @@ body {
 <div id="chart-wrap">
   <div id="chart-container"></div>
   <div id="chart-history-loading" role="status" aria-live="polite" hidden><span></span></div>
+  <div id="chan-history-progress" role="status" aria-live="polite" hidden>
+    <span></span><button type="button" hidden>立即重试</button>
+  </div>
   <canvas id="draw-overlay" style="position:absolute;left:0;top:0;pointer-events:none;z-index:12"></canvas>
   <div id="side-panel">
     <div class="sp-sec" id="info-sec">
@@ -2794,6 +2797,14 @@ function chartModel() {
   try { return chart.getModel() || null; } catch (e) { return null; }
 }
 
+// ECharts 5.5 的 _keepShow 会在下一轮定时器里重放悬停。整图替换会销毁旧提示框，
+// 但实例仍在，回调仍会运行。先用 hideTip 清掉旧坐标和轴数据，避免回调访问已销毁的 DOM。
+function hideTooltipBeforeRebuild() {
+  if (!STATE.chart?.isDisposed?.() && chartModel()?.getComponent('tooltip')) {
+    STATE.chart.dispatchAction({ type: 'hideTip' }, { silent: true });
+  }
+}
+
 /** 价格 → 像素 y 的投影 (签位与画线层共用)。
  *  线性轴沿用 0/1 两点探针; **对数轴**不能这么探: price=0 无定义, convertToPixel 会返回
  *  `[x, null]`, 于是整个投影失效 (标签退回固定位置、画线层干脆不重绘)。对数轴改用末根的
@@ -3029,6 +3040,9 @@ function mergeKlineWindows(previous, data, count) {
     return;
   }
   if (data.history_cursor && previous?.history_cursor && chartWindowKey(previous) === chartWindowKey(data)) {
+    if (data.minute_history && previous._historyQuotaRetryAt > Date.now()) {
+      data._historyQuotaRetryAt = previous._historyQuotaRetryAt;
+    }
     const first = data.klines[0];
     if (!first || !previous.klines.length || previous.klines[0].date > first.date) return;
     if (previous.klines[0].date === first.date && !previous.history_extended && !previous.history_end) return;
@@ -3080,7 +3094,7 @@ function mergeKlineWindows(previous, data, count) {
   data.has_more = data.count < count && previous.has_more;
 }
 
-async function readOlderKlinePage(current, full, signal) {
+async function readOlderKlinePage(current, full, signal, rawLimit = 0) {
   const anchor = current.klines[0];
   const local = full === true;
   const query = new URLSearchParams({ symbol: current.symbol, period: current.period,
@@ -3089,13 +3103,22 @@ async function readOlderKlinePage(current, full, signal) {
   if (current.history_cursor) {
     query.set('history', local ? 'local' : current.history_remote ? 'remote' : '1');
     query.set('verify', 'client');
-    if (full === 'all' && current.minute_history) {
+    if (rawLimit && current.minute_history) {
+      query.set('history', 'remote');
+      query.set('limit', rawLimit);
+      query.set('raw', '1');
+    } else if (full === 'all' && current.minute_history) {
       query.set('history', 'full');
       query.delete('limit');
     }
   }
   const page = await historyRequest('/api/kline?' + query, { signal });
   if (current.history_cursor && (page.rows?.length || page.anchor_row)) ChartIndicators.checkSeam(page, anchor);
+  if (rawLimit && page.rows?.length && (!Array.isArray(page.history_warmup)
+      || page.history_warmup.some(row => !Array.isArray(row) || row.length !== 5)
+      || !['date','open','high','low','close','volume','amount'].every(k => page.fields?.includes(k)))) {
+    throw new Error('分钟历史行情或指标预热数据不完整');
+  }
   return page;
 }
 
@@ -3377,7 +3400,7 @@ async function loadOlderKlines(full = false, overviewRevision = null) {
   const pending = STATE._historyPending;
   if (pending?.data === current) {
     if (pending.all) return false;
-    if (!full || overviewRevision !== null) {
+    if (!pending.chan && (!full || overviewRevision !== null)) {
       pending.visible = true;
       syncHistoryLoading();
     }
@@ -3436,6 +3459,76 @@ function commitOlderHistory(current, candidate, sourceLength) {
   }
   current.count = current.klines.length;
   if (added) rebaseDrawingDraft(added);
+}
+
+// 仅估算页大小。按交易所当地日期计工作日，节假日、停牌和短页以实际游标为准。
+function minuteHistoryPageSize(data, target, lookback = 0) {
+  const anchor = data.klines[0].date;
+  const spans = ReviewReplay.sessions[ReviewReplay.marketOf(data.symbol)];
+  const step = parseInt(data.period, 10);
+  const slots = minute => spans.reduce((n, [open, close]) =>
+    n + Math.max(0, Math.ceil((Math.min(minute, close) - open) / step)), 0);
+  const offset = stamp => slots(Number(stamp.slice(11, 13)) * 60 + Number(stamp.slice(14, 16)));
+  const perDay = slots(1440) + Number(step === 1 && data.timestamp_phase === 'end_with_auction');
+  let count = offset(anchor) - offset(target) + lookback;
+  const end = Date.parse(anchor.slice(0, 10));
+  // 单标的分钟页扣除 249 根预热和接缝，服务端按 af_limits 再次限幅。
+  const max = 4750;
+  for (let day = Date.parse(target.slice(0, 10)); day < end && count < max; day += 86400000) {
+    const weekday = new Date(day).getUTCDay();
+    if (weekday !== 0 && weekday !== 6) count += perDay;
+  }
+  return Math.min(max, Math.max(1, Math.ceil(count / 300)) * 300);
+}
+
+// 与手动翻页共用一个在途任务。候选窗口中的精简页没有指标，不能逐页上屏。
+async function loadMinuteHistoryTo(current, target, options) {
+  while (STATE._historyPending && options.active()) await STATE._historyPending.done;
+  if (!options.active() || !historyViewIsCurrent(current) || STATE._foregroundLoading
+      || current._historyRetryAt > Date.now() || current._historyQuotaRetryAt > Date.now()) return;
+  return runHistoryTask(current, { chan: true, visible: false, onError: options.onError }, async (_, signal, isCurrent) => {
+    const active = () => isCurrent() && !signal.aborted && options.active();
+    const started = performance.now();
+    const initial = current.klines.length;
+    const candidate = { ...current, klines: current.klines.slice() };
+    let pages = 0, error;
+    options.progress(initial);
+    try {
+      while (candidate.has_more && options.needsPage(candidate)) {
+        const limit = minuteHistoryPageSize(candidate, target, options.lookback);
+        const page = await readOlderKlinePage(candidate, false, signal, limit);
+        if (!active()) return;
+        prependOlderKlinePage(candidate, page, false);
+        pages++;
+        options.progress(candidate.klines.length);
+      }
+    } catch (e) {
+      // 后续页失败时，先合入已经过接缝验证的页，退避后从新游标续取。
+      error = e;
+    }
+    if (!active()) return;
+    const added = candidate.klines.length - initial;
+    const sourceLength = current.klines.length;
+    const fetched = performance.now();
+    if (added) {
+      // 请求期间尾柱可能被修正或追加，按最新窗口一次递推至末根。
+      candidate.klines = candidate.klines.slice(0, added).concat(current.klines);
+      await rebuildHistoryIndicators(candidate, signal);
+      candidate._historyNeedsIndicators = false;
+      if (!active()) return;
+    }
+    const rebuilt = performance.now();
+    if (pages) {
+      commitOlderHistory(current, candidate, sourceLength);
+      if (added) renderFetchedKline(current);
+    }
+    performance.clearMeasures('visual:chan-history');
+    performance.measure('visual:chan-history', { start: started, detail: {
+      pages, added, fetchMs: fetched - started, indicatorsMs: rebuilt - fetched,
+      renderMs: performance.now() - rebuilt, failed: !!error,
+    } });
+    if (error) throw error;
+  });
 }
 
 async function historyPageWithQuotaRetry(task, signal, read) {
@@ -3921,6 +4014,14 @@ async function fetchData(opts) {
       STATE._foregroundLoading = false;
       document.getElementById('btn-refresh')?.classList.remove('loading');
       if (STATE.chart) STATE.chart.hideLoading();
+      globalThis.ChanDraw?.resumeHistory?.();
+      if (STATE.klineData?.minute_history) {
+        globalThis.MacdDraw?.quoteChanged();
+        if (STATE.draw?._deferredHistory) {
+          STATE.draw._deferredHistory = false;
+          loadOlderKlines(true);
+        }
+      }
     }
   }
 }
@@ -6633,6 +6734,7 @@ function renderIntraday(data, keepZoom = false) {
   // 同样必须同步提交 (见 updateChart 处的说明): 换 model 与跑数据管线不能跨帧, 否则旧元素会在
   // 这一帧里命中无数据的新 series, 鼠标事件一碰就抛 TypeError。
   if (STATE._drawnKlineWindow) finishKlineUpdateAnimations(chart);
+  hideTooltipBeforeRebuild();
   chart.setOption(option, { notMerge: true, silent: true });
   chart.getZr().refreshHoverImmediately();
   // 分时已替换整图。切回相同的日 K 时也要重画，且不能沿用分时轴的缩放下标。
@@ -8142,6 +8244,7 @@ function updateChart(reTheme) {
   // lazyUpdate, 数据管线要等下一帧才跑, 而画布上还是带旧 seriesIndex 的旧元素 —— 这中间移一下
   // 鼠标, ECharts 内部事件桥接就会拿旧索引去查新 series 的 getDataParams, getData() 为空直接抛
   // TypeError (getRawIndex)。增量补丁 (merge 语义, 模型实例不变) 保留 lazyUpdate 没问题。
+  hideTooltipBeforeRebuild();
   chart.setOption(option, { notMerge: true, silent: true });
   // 全历史图会启用独立的悬停画布。最后一条高亮系列移除后，主画布重绘不会再清它。
   chart.getZr().refreshHoverImmediately();
@@ -8443,6 +8546,7 @@ function resetSymbolChart() {
   if (STATE.chart) {
     syncVerticalLines(STATE.chart, null, null);
     STATE.chart.hideLoading();
+    hideTooltipBeforeRebuild();
     STATE.chart.clear();
     STATE.chart.getZr().refreshHoverImmediately();
     drawOverlayCtx();
@@ -12302,6 +12406,7 @@ function leaveDrawingView() {
   dr._closeTextInput?.();
   if (dr._zhongshuPointer) clearZhongshuTooltip();
   dr._read = null;
+  dr._deferredHistory = false;
   dr._failedKey = null;
   dr._loadedKey = null;
   dr._loadedUserId = null;
@@ -12371,7 +12476,10 @@ async function loadDrawings(retry = false) {
     if (arrival?.selectedId && !draft) selectDrawing(arrival.selectedId, arrival.hit);
     if (draft) writeDrawingDraft(draft);
     const first = STATE.klineData?.klines[0]?.date;
-    if (first && STATE.draw.drawings.some(d => d.points.some(p => p.t && p.t < first))) loadOlderKlines(true);
+    if (first && STATE.draw.drawings.some(d => d.points.some(p => p.t && p.t < first))) {
+      if (STATE.klineData.minute_history && STATE._foregroundLoading) STATE.draw._deferredHistory = true;
+      else loadOlderKlines(true);
+    }
   } catch (_) {
     if (!current()) return;
     STATE.draw._failedKey = key;

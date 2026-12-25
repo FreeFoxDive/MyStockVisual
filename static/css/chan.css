@@ -11,6 +11,17 @@
 #chan-panel .ch-macd .ch-tip {--tip-label:color-mix(in srgb,var(--text) 70%,var(--text-secondary));margin-top:5px;line-height:1.7;overflow-wrap:anywhere}
 .ch-tip .points {font-size:11.5px}
 .ch-tip .center i {display:inline-block;width:9px;height:9px;margin-right:4px;background:var(--ch-box);border-radius:2px}
+#chan-history-progress:not([hidden]) {
+  position:absolute; right:12px; bottom:26px; z-index:32; pointer-events:none;
+  display:flex; align-items:center; gap:8px; max-width:calc(100% - 24px);
+  padding:5px 9px; border:1px solid var(--border); border-radius:6px;
+  background:var(--bg-panel); color:var(--text); font-size:12px;
+  font-variant-numeric:tabular-nums; box-shadow:0 2px 8px rgba(0,0,0,.08);
+}
+#chan-history-progress button {
+  flex-shrink:0; pointer-events:auto; cursor:pointer; font:inherit; color:inherit;
+  background:transparent; border:0; padding:3px; text-decoration:underline;
+}
 #chan-panel, #chan-back, #chan-state {
   position:absolute; z-index:31; right:12px; top:26px;
   background:var(--bg-panel); color:var(--text); font-size:12px;
@@ -20,6 +31,9 @@
 #chan-panel { width:min(322px,calc(100% - 82px)); max-height:calc(100% - 58px);
   overflow:auto; overscroll-behavior:contain; font-variant-numeric:tabular-nums; line-height:1.65; }
 #chan-panel[data-side="left"] {right:auto; left:60px}
+@media (min-width:601px) {
+  #chan-history-progress:not([hidden]) ~ #chan-panel:not([data-side="left"]) {max-height:calc(100% - 100px)}
+}
 #chart-wrap.side-on #chan-panel[data-side="left"] {left:min(266px,calc(100% - 344px))}
 #chan-panel button, #chan-panel select, #chan-back, #chan-state {
   appearance:auto; font:inherit; font-size:12px; color:var(--text);
@@ -77,5 +91,6 @@
 }
 @media (max-width:600px) {
   #chan-panel {top:auto; bottom:36px; max-height:46%; right:6px}
+  #chan-history-progress:not([hidden]) ~ #chan-panel:not([data-side="left"]) {bottom:84px}
   #chan-panel[data-side="left"], #chart-wrap.side-on #chan-panel[data-side="left"] {top:8px;bottom:auto;left:auto;right:6px}
 }

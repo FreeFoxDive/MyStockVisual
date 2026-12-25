@@ -30,7 +30,7 @@ for (const name of [
   'historyRequest', 'historyViewIsCurrent', 'syncHistoryLoading', 'cancelHistoryLoading',
   'runHistoryTask', 'commitOlderHistory', 'rebaseDrawingDraft',
   'toggleFullKlineHistory', 'historyPageWithQuotaRetry',
-  'chartWindowKey', 'klineZoomWindow', 'segmentZoomWindow', 'finishKlineUpdateAnimations', 'updateChart',
+  'chartWindowKey', 'klineZoomWindow', 'segmentZoomWindow', 'finishKlineUpdateAnimations', 'hideTooltipBeforeRebuild', 'updateChart',
   'applyFutureSlots', 'buildFutureZoneMarkArea', 'mergeFutureZone', 'buildKlineSignalMarks',
   'buildOhlcPoint', 'isHaltBar', 'haltCandleStyle', 'buildVolPoint', 'calcGridLayout', 'fmtVolume', 'barTooltip', 'placeBarTooltip',
   'renderIntraday', 'intradaySessionSlots', 'intradayPad', 'intradayBarAtOrBefore', 'intradayBarAt', 'intradayAvgLabel',

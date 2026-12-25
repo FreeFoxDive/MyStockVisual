@@ -287,6 +287,89 @@ const cases={
     assert.equal(views[1].red.refArea,19);
     assert.equal(views[1].red.status,'confirmed');
     assert.deepEqual(MacdDraw.snapshot().map(c=>c.id),['x','y']);
+
+    // 缓存首屏和缠论补页都不能被同帧的统计圈抢先占用。第二页限流时共享冷却。
+    const minutes=rows.map((bar,i)=>({...bar,date:'2026-01-05 09:'+String(31+i)}));
+    const minute={...chart('forward'),period:'1m',minute_history:true,klines:minutes.slice(4)};
+    const anchors=items.slice(0,2).map((item,i)=>({...item,start:minutes[3+i*2].date,end:minutes[3+i*2].date}));
+    global.fetch=async()=>Response.json({...scope,period:'1m',revision:1,items:anchors});
+    Object.assign(STATE,{period:'1m',adjust:'forward',klineData:minute,_foregroundLoading:true});
+    global.loadOlderKlines=async()=>{loads++;return false;};
+    await MacdDraw.load();
+    await tick();
+    assert.equal(loads,4,'wait for the network preview');
+    STATE._foregroundLoading=false;
+    let finishChan;
+    const startChan=()=>{
+      STATE._historyPending={chan:true,data:minute,controller:new AbortController(),
+        done:new Promise(done=>{finishChan=done;})};
+    };
+    Promise.resolve().then(startChan);
+    MacdDraw.quoteChanged();
+    await tick();
+    assert.equal(loads,4,'share the same-frame Chan request');
+    minute.klines=minutes.slice(2);
+    minute._historyQuotaRetryAt=Date.now()+60000;
+    STATE._historyPending=null;
+    finishChan();
+    await tick();
+    paint();
+    await tick();
+    assert.equal(loads,4,'partial Chan progress does not bypass a 429 cooldown');
+    minute._historyQuotaRetryAt=0;
+    startChan();
+    paint();paint();
+    await tick();
+    assert.equal(loads,4,'use the resumed Chan task after cooldown');
+    STATE._historyPending.controller.abort();
+    STATE._historyPending=null;
+    finishChan();
+    await tick();
+    paint();
+    await tick();
+    assert.equal(loads,5,'a cancelled Chan task allows one MACD request per unadvanced cursor');
+
+    // 首次共享请求因 503、断网或接缝失败结束：done 会正常完成，游标不变，控制器也未取消。
+    // 随后关闭缠论，没有下一轮缠论重试可代为补齐统计圈。
+    minute.klines=minutes.slice(4);
+    STATE.draw.chanVisible=true;
+    let retryPending=false;
+    global.ChanDraw={historyRetryPending:()=>retryPending&&STATE.draw.chanVisible};
+    startChan();
+    paint();paint();
+    await tick();
+    assert.equal(loads,5,'do not compete with the first shared attempt');
+    STATE._historyPending=null;
+    finishChan();
+    await tick();
+    assert.equal(loads,5,'allow Chan to register backoff before another request');
+    retryPending=true;
+    paint();paint();
+    await tick();
+    assert.equal(loads,5,'do not show the ordinary history overlay while Chan is retrying');
+    STATE.draw.chanVisible=false;
+    paint();paint();
+    await tick();
+    assert.equal(loads,6,'a failed shared page leaves one independent MACD attempt');
+    paint();
+    await tick();
+    assert.equal(loads,6,'a failed independent request still deduplicates the same cursor');
+
+    // 共享任务已经补足波段边界时，重绘会直接使用最新窗口。
+    retryPending=false;
+    STATE.draw.chanVisible=true;
+    minute.klines=minutes.slice(3);
+    startChan();
+    paint();
+    await tick();
+    minute.klines=minutes;
+    STATE._historyPending=null;
+    finishChan();
+    await tick();
+    paint();
+    await tick();
+    assert.equal(views[1].red.refArea,19);
+    assert.equal(loads,6,'no extra page after successful Chan coverage');
   },
   slot() {
     for (const [period,first,initial,final] of [

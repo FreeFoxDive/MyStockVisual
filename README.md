@@ -608,6 +608,8 @@ proxy_set_header X-Forwarded-Proto $scheme;
 
 验证时使用同一账户、标的及代理压缩配置。浏览器 Network 面板核对冷启动、热启动、切股、换分时、补历史与连续停留 5 分钟的请求次数、传输大小及 `Server-Timing`。首页第一张图可用 `performance.getEntriesByName('visual:first-chart')[0]?.startTime` 查看浏览器时间。
 
+缠论线补齐分钟历史时，`/api/kline` 使用 `format=rows&history=remote&raw=1` 和 `before` 游标，只传原始量价、预热及接缝等数据。每页最多补 4750 根，另留 249 根预热和 1 根接缝。浏览器合并已核对的分页后统一重算指标。排查慢加载时，用 `performance.getEntriesByName('visual:chan-history').at(-1)?.detail` 查看最近一批的成功页数、增加根数、取页及校验耗时、指标重算和主图同步重绘耗时（毫秒）。结合各页 `Server-Timing` 的 `fetch`、`coalesced_wait`、`serialize`、`json` 区分行情源、等待同一在途请求及服务端处理开销。
+
 Docker Compose 和直连 Waitress 默认使用 `VISUAL_HTTP_COMPRESSION=app`。行情和 `/api/screener/status` 的 JSON 响应达到 1 KiB 后按 `Accept-Encoding` 协商，权重相同时优先使用 `zstd` level 1，兼容端使用 `gzip` level 3。Cloudflare 负责公网 CSS、JS 压缩，也可协商发给浏览器的 JSON 编码。用 Network 面板的 transferred 大小与 `Content-Encoding` 核对传输效果。Python 3.14 使用标准库，旧版 Python 按 `requirements.txt` 安装 `zstandard`。已有容器需要重建镜像以安装依赖。
 
 宿主机 Nginx 接管普通 JSON 压缩时，可引用 [`api-compression.conf`](deploy/nginx/api-compression.conf) 和 [`sse-streaming.conf`](deploy/nginx/sse-streaming.conf)。前者用于普通 API，后者用于 `/api/stream/quotes`。沿用站点的 upstream 与请求头配置，执行 `nginx -t` 后再重载。确认 Nginx 自身能压缩 JSON 后，在 Compose 使用的 `.env` 里设置 `VISUAL_HTTP_COMPRESSION=proxy`，重建容器并核对回源和公网响应。

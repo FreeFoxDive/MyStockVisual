@@ -111,7 +111,267 @@ async function minuteChart() {
   return {...f,first,send};
 }
 
+// 使用主页真实的历史任务、接缝校验和拼接算法，只有行情请求和画布是替身。
+async function minuteHistory(start=400) {
+  const html=require('node:fs').readFileSync(require.resolve('../static/index.html'),'utf8');
+  for (const name of ['minuteHistoryPageSize','loadMinuteHistoryTo','historyRequest','readOlderKlinePage',
+    'chartWindowKey','unpackChartRows','prependOlderKlinePage','rebuildHistoryIndicators','commitOlderHistory',
+    'runHistoryTask','historyViewIsCurrent','syncHistoryLoading','cancelHistoryLoading','updateHistoryObv']) {
+    const source=html.match(new RegExp('^(?:async )?function '+name+'\\([\\s\\S]*?^}', 'm'));
+    require('node:vm').runInThisContext(source[0]);
+  }
+  const fields=['date','open','high','low','close','volume','amount'], rows=[];
+  for (let day=0;rows.length<6000;day++) {
+    const t=Date.UTC(2026,2,2+day);
+    if ([0,6].includes(new Date(t).getUTCDay())) continue;
+    for (let i=0;i<240;i++) {
+      const stamp=new Date(t+(571+i+(i>=120?90:0))*60000).toISOString().slice(0,16).replace('T',' ');
+      const p=10+Math.sin(rows.length/7);
+      rows.push([stamp,p,p+.2,p-.2,p+.1,rows.length,100*p]);
+    }
+  }
+  const f=await tracking('1m',rows.slice(start-1,start+5).map(r=>r[0]));
+  const {data}=f, recent=unpackChartRows({fields,rows:rows.slice(5500,5800)});
+  Object.assign(data,{minute_history:true,history_cursor:true,history_remote:true,request_count:1200,
+    has_more:true,klines:recent,meta:{adjust:'forward',bars_asof:recent.at(-1).date}});
+  STATE.adjust='forward';
+  const progress=document.getElementById('chan-history-progress');
+  Object.assign(progress,{firstElementChild:{},lastElementChild:{},hidden:true});
+  const indicators=require('../static/js/chart-indicators.js');
+  const stats={renders:0,rebuilds:0,shifts:[],requests:[]};
+  global.ReviewReplay=require('../static/js/review-replay.js');
+  global.ChartIndicators={...indicators,rebuild(...args){stats.rebuilds++;indicators.rebuild(...args);}};
+  global.rebaseDrawingDraft=n=>stats.shifts.push(n);
+  global.renderFetchedKline=()=>{stats.renders++;};
+  const lineFetch=global.fetch;
+  global.fetch=async (url,options)=>{
+    if (!options || options.method==='PUT') return lineFetch(url,options);
+    const {signal}=options;
+    const q=new URL(url,'https://local.test').searchParams;
+    const end=rows.findIndex(r=>r[0]===q.get('before')), limit=Number(q.get('limit'));
+    stats.requests.push({end,limit,raw:q.get('raw'),verify:q.get('verify')});
+    const first=Math.max(0,end-limit);
+    const page={symbol,period:'1m',meta:{adjust:'forward'},fields,rows:rows.slice(first,end),
+      anchor_time:rows[end][0],anchor_close:rows[end][4],has_more:true,history_remote:true,history_extended:true,
+      history_warmup:rows.slice(Math.max(0,first-249),first).map(row=>row.slice(1,6))};
+    return await stats.intercept?.(page,signal) || Response.json(page);
+  };
+  return {...f,stats,rows,fields,progress,indicators};
+}
+
 const cases={
+  async minuteHistoryBatch() {
+    const {data,stats,paint,rows,fields,progress,indicators}=await minuteHistory();
+    STATE._foregroundLoading=true;
+    paint();await flush();
+    assert.equal(stats.requests.length,0,'cached first chart must yield to the fresh chart');
+    STATE._foregroundLoading=false;
+    ChanDraw.resumeHistory();paint();await flush();
+    assert.deepEqual(stats.requests,[
+      {end:5500,limit:4750,raw:'1',verify:'client'},
+      {end:750,limit:600,raw:'1',verify:'client'},
+    ]);
+    assert.deepEqual([stats.rebuilds,stats.renders,stats.shifts],[1,1,[5350]]);
+    const reference={period:'1m',history_warmup:rows.slice(0,150).map(r=>r.slice(1,6)),
+      klines:unpackChartRows({fields,rows:rows.slice(150,5800)})};
+    indicators.rebuild(reference,0);
+    assert.deepEqual(data.klines,reference.klines,'same history and warmup must give identical indicators across seams');
+    const metrics=performance.getEntriesByName('visual:chan-history').at(-1).detail;
+    assert.equal(metrics.pages,2);
+    assert.equal(metrics.added,5350);
+    assert.ok(progress.hidden && !STATE._historyPending && data.has_more);
+    const view=paint();
+    assert.equal(view.bars[view.result.start].date,rows[400][0]);
+    await flush();
+    assert.equal(stats.requests.length,2,'no further request once the start is visible');
+    for (const period of ['1m','5m','15m','30m','60m']) {
+      assert.equal(minuteHistoryPageSize({...data,period,klines:[{date:'2026-03-09 15:00'}]},
+        '2026-03-02 15:00'),period==='1m'?1200:300);
+    }
+    assert.equal(minuteHistoryPageSize({...data,symbol:'AAPL',klines:[{date:'2026-03-09 16:00'}]},
+      '2026-03-06 16:00'),600);
+    ChanDraw.leave();
+  },
+  async minuteHistoryRetry() {
+    const {stats,paint,progress,data,rows}=await minuteHistory();
+    const timers=new Set(), clock=Date.now, schedule=global.setTimeout, cancel=global.clearTimeout;
+    let now=clock();
+    Date.now=()=>now;
+    global.setTimeout=(fn,ms)=>{const timer={fn,ms};timers.add(timer);return timer;};
+    global.clearTimeout=timer=>timers.delete(timer);
+    stats.intercept=page=>{
+      if (stats.requests.length===2) return Response.json({},{status:429,headers:{'Retry-After':'12'}});
+      if (stats.requests.length===3) throw new TypeError('offline');
+      if (stats.requests.length===4) page.anchor_close+=1;
+    };
+    try {
+      paint();await flush();
+      assert.equal(data.klines[0].date,rows[750][0]);
+      assert.ok(Number.isFinite(data.klines[0].macd_hist),'commit only after rebuilding verified pages');
+      assert.match(progress.firstElementChild.textContent,/额度.*重试/);
+      assert.ok(progress.lastElementChild.hidden && !STATE._historyPending);
+      paint();await flush();
+      assert.equal(stats.requests.length,2);
+      assert.equal(timers.size,1);
+      const [timer]=timers;
+      assert.equal(timer.ms,12000);
+      now+=timer.ms;timer.fn();paint();await flush();
+      for (const message of [/连接失败/,/无法对齐/]) {
+        assert.match(progress.firstElementChild.textContent,message);
+        assert.equal(data.klines[0].date,rows[750][0]);
+        assert.equal(timers.size,1);
+        progress.lastElementChild.onclick();paint();await flush();
+      }
+      assert.deepEqual(stats.requests.map(q=>q.end),[5500,750,750,750,750]);
+      assert.deepEqual([stats.rebuilds,stats.renders,stats.shifts],[2,2,[4750,600]]);
+      assert.ok(progress.hidden && !STATE._historyPending && !timers.size);
+    } finally {
+      ChanDraw.leave();Date.now=clock;global.setTimeout=schedule;global.clearTimeout=cancel;
+    }
+  },
+  async minuteHistoryEdit() {
+    const {stats,paint,progress,web}=await minuteHistory();
+    let release, signal;
+    stats.intercept=(_,s)=>stats.requests.length===2 && new Promise(done=>{release=done;signal=s;});
+    try {
+      paint();await flush();
+      assert.deepEqual(stats.requests.map(q=>q.end),[5500,750]);
+      openLine();action('old');await flush();
+      assert.ok(!signal.aborted && !progress.hidden);
+      paint();action('scope-local');action('width');await flush();
+      paint();await flush();
+      assert.ok(!signal.aborted && !progress.hidden);
+      release();await flush();
+      const view=paint();
+      assert.equal(view.line.rule,'old');
+      assert.equal(view.line.width,web.remote.lines[0].overrides.width);
+      assert.deepEqual(stats.requests.map(q=>q.end),[5500,750]);
+      assert.deepEqual([stats.rebuilds,stats.renders,stats.shifts],[1,1,[5350]]);
+      assert.ok(progress.hidden && !STATE._historyPending);
+    } finally {ChanDraw.leave();release?.();}
+  },
+  async minuteHistoryDelete() {
+    const {stats,paint,progress,data}=await minuteHistory();
+    stats.intercept=()=>Response.json({},{status:429,headers:{'Retry-After':'60'}});
+    try {
+      paint();await flush();
+      assert.match(progress.firstElementChild.textContent,/额度.*重试/);
+      const retryAt=data._historyQuotaRetryAt;
+      assert.ok(retryAt>Date.now());
+      openLine();ChanDraw.remove();
+      assert.ok(progress.hidden && !progress.lastElementChild.onclick);
+      assert.ok(!ChanDraw.historyRetryPending());
+      await flush();paint();await flush();
+      assert.equal(stats.requests.length,1);
+      assert.equal(data._historyQuotaRetryAt,retryAt,'quota cooldown still applies to other consumers');
+    } finally {ChanDraw.leave();}
+  },
+  async minuteHistoryHide() {
+    const {stats,paint,progress,data}=await minuteHistory();
+    let release,signal;
+    stats.intercept=(_,s)=>new Promise(done=>{release=done;signal=s;});
+    paint();await flush();
+    assert.ok(!progress.hidden && !signal.aborted && STATE._historyPending.chan);
+    ChanDraw.setVisible(false);
+    assert.ok(progress.hidden && signal.aborted && !STATE._historyPending);
+    release();await flush();
+    assert.deepEqual([data.klines.length,stats.renders,stats.rebuilds],[300,0,0]);
+    ChanDraw.leave();
+  },
+  async minuteHistoryFirstScreen() {
+    for (const start of [5500,5501]) {
+      const {data,stats,paint,rows,fields,web}=await minuteHistory(start);
+      try {
+        [12,10,10,11,12,13,14,13,12,11,10,9,10].forEach((p,i)=>{
+          rows[start-2+i].splice(1,4,p,p+.2,p-.2,p+.1);
+        });
+        const line=web.remote.lines[0];
+        const previous=unpackChartRows({fields,rows:rows.slice(start-2,start+11)});
+        line.snapshot=ChanLines.snapshot(ChanLines.view(line,previous,'1m',false,false,data));
+        await ChanDraw.load(true);
+        data.klines=unpackChartRows({fields,rows:rows.slice(5500,5800)});
+        const view=paint();
+        assert.equal(view.map(view.result.pens[0].start.i),start-5500);
+        assert.equal(view.map(view.result.start),start-5500);
+        assert.equal(view.map(view.bars.length-1),299);
+        assert.equal(data.klines.length,300);
+        // 旧快照和新行情不匹配时，不能用旧价格补足首笔。
+        data.klines[0].high+=1;
+        ChanDraw.dirty();ChanDraw.quoteChanged();
+        assert.equal(paint().result.start,start-5500);
+        await flush();
+        assert.equal(stats.requests.length,0);
+      } finally {ChanDraw.leave();}
+    }
+  },
+  async minuteHistoryStartContext() {
+    // 大页最多 4750 根，分别让起点左侧剩下 0、1、2 根。普通整页也应一次取齐上下文。
+    for (const [gap,pages] of [[4750,2],[4749,2],[4748,1],[900,1]]) {
+      const start=5500-gap;
+      const {stats,paint,rows,progress}=await minuteHistory(start);
+      try {
+        // 两根等低 K 合并，必须再看到更早的 12 才能把后一个 10 认作底分型。
+        [12,10,10,11,12,13,14,13,12,11,10,9,10].forEach((p,i)=>{
+          rows[start-2+i].splice(1,4,p,p+.2,p-.2,p+.1);
+        });
+        paint();await flush();
+        const view=paint(), pen=view.result.pens[0];
+        assert.equal(view.bars[pen.start.i].date,rows[start][0],'first pen start, gap '+gap);
+        assert.equal(view.bars[pen.end.i].date,rows[start+4][0]);
+        assert.ok(pen.confirmed);
+        await flush();
+        assert.deepEqual([stats.requests.length,stats.rebuilds,stats.renders],[pages,1,1],'gap '+gap);
+        assert.ok(progress.hidden && !STATE._historyPending);
+      } finally {ChanDraw.leave();}
+    }
+  },
+  async minuteHistoryStartRetry() {
+    const {stats,paint,painted,progress,data,rows}=await minuteHistory(750);
+    stats.intercept=()=>{if (stats.requests.length===2) throw new TypeError('offline');};
+    try {
+      paint();await flush();
+      assert.equal(data.klines[0].date,rows[750][0]);
+      assert.ok(ChanDraw.historyRetryPending());
+      assert.match(progress.firstElementChild.textContent,/连接失败/);
+      assert.ok(!paint() && painted.get('a').v.missing,'keep the snapshot until the first pen can be checked');
+      progress.lastElementChild.onclick();paint();await flush();
+      const view=paint();
+      assert.ok(view.result.start>=2);
+      assert.equal(view.bars[view.result.start].date,rows[750][0]);
+      assert.deepEqual(stats.requests.map(q=>q.end),[5500,750,750]);
+      assert.ok(progress.hidden && !ChanDraw.historyRetryPending());
+    } finally {ChanDraw.leave();}
+  },
+  async minuteHistoryStartUnavailable() {
+    for (const boundary of ['atStart','afterStart','missing']) {
+      const start=4700;
+      const {stats,paint,painted,rows,data,progress}=await minuteHistory(start);
+      const target=rows[start][0];
+      stats.intercept=page=>{
+        if (boundary==='missing') {
+          // 已经跨过起点但此槽缺失，向前再取整页也找不回来。
+          page.rows=page.rows.filter(row=>row[0]!==target);
+        } else {
+          const first=rows[start+Number(boundary==='afterStart')][0];
+          page.rows=page.rows.filter(row=>row[0]>=first);
+          Object.assign(page,{has_more:false,history_end:first,history_warmup:[]});
+        }
+      };
+      try {
+        paint();await flush();
+        const view=paint();
+        if (boundary==='atStart') assert.equal(view.result.start,0);
+        else {
+          assert.ok(!view && painted.get('a').v.missing,'keep the saved snapshot');
+          assert.equal(ChanDraw.capture()[0].start,target);
+        }
+        await flush();
+        assert.equal(data.has_more,boundary==='missing');
+        assert.equal(stats.requests.length,1,boundary);
+        assert.ok(progress.hidden && !STATE._historyPending);
+      } finally {ChanDraw.leave();}
+    }
+  },
   async startHandle() {
     const {data,paint,painted,web}=await starts();
     paint();openLine();

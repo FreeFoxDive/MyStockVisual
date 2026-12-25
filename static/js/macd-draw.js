@@ -35,7 +35,13 @@
     // 同周期切复权会沿用 store。按实际行情窗口去重，旧窗口的迟到请求不能挡住新窗口。
     const history=s.history ||= new WeakMap();
     const active=()=>current(s)&&STATE.klineData===data&&adjust()===basis&&(!STATE.adjust||STATE.adjust===basis);
+    const minute=data.minute_history&&!data.segment_window;
+    // 同一帧的缠论补页在微任务中启动，先让它登记共享任务。
+    if (minute) await Promise.resolve();
     while (active()&&hasMore(data)) {
+      if (minute && (STATE._foregroundLoading || data._historyQuotaRetryAt>Date.now() ||
+          globalThis.ChanDraw?.historyRetryPending?.() ||
+          !STATE.draw.visible || !document.getElementById('chk-macd').checked)) return;
       const previous=history.get(data);
       if (previous?.basis===basis && previous.loading) return;
       const target=MacdEllipses.historyTarget(items(),data.klines,s.period,data.segment_window);
@@ -45,7 +51,16 @@
       const request={basis,first,target,loading:true};
       history.set(data,request);
       try {
-        await loadOlderKlines(false);
+        const pending=STATE._historyPending;
+        if (minute && pending?.chan && pending.data===data) {
+          await pending.done;
+          // 共享任务不消耗统计圈自己的尝试。缠论收尾时才会登记退避并重绘，
+          // 等那次绘制再判断缺口，取消任务则直接重新检查当前窗口。
+          if (history.get(data)!==request) return;
+          history.delete(data);
+          if (!pending.controller?.signal.aborted) return;
+          continue;
+        } else await loadOlderKlines(false);
       } catch(e) {
         if (active()) info('MACD 椭圆历史未补齐 · '+e.message);
         return;

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""ECharts 实例就绪时序回归: model 未建时不许取像素, 全量重建不许 lazyUpdate。
+"""ECharts 实例就绪时序回归: model 建立、整图同步替换和旧提示框的生命周期。
 
-线上两个报错 (都用真实 echarts-5.5.0 在下面复现, 报错文案逐字一致):
+线上三个报错 (都用真实 echarts-5.5.0 在下面复现):
 
 1. `TypeError: Cannot read properties of undefined (reading 'queryComponents')`
    `echarts.init()` 之后、首次 `setOption` 之前 `chart._model` 是 undefined, 而 ECharts 内部
@@ -17,11 +17,15 @@
    但数据管线要等下一帧; 画布上仍是带旧 seriesIndex 的旧元素, 这中间 mousemove 会让 ECharts
    内部事件桥接拿旧索引去查新 series 的 `getDataParams` → `getData()` 为空 → `getRawIndex` 抛错。
 
-两道不变量各有测试:
+3. `TypeError: Cannot set properties of null (setting 'innerHTML')`
+   悬停后增量刷新会排队重放提示框。若紧接着整图替换，旧提示框的 DOM 已被销毁。
+
+回归覆盖:
   * 探针: 静态顺序断言 + 假 chart 行为 (整只 tick 让路) + 真实 echarts 复现 (未建 model 时
     `priceYMapper`/`drawMapper` 返回 null, 建图后必须恢复正常投影);
   * 同步提交: 全量重建的两个 `setOption` 选项对象从源码里取出来喂给真实 echarts, 断言同一 tick
     内新 series 已有数据 —— 谁把 lazyUpdate 加回去, 这里就会复现出 `getRawIndex` 报错。
+  * 提示框: 模拟浏览器 DOM，复现旧回调写空节点，验证重建及换股清图后新悬停仍然可用。
 
 运行:
     venv/Scripts/python.exe -u visual/test/test_chart_ready_js.py
@@ -114,6 +118,63 @@ class ChartReadyStaticTest(unittest.TestCase):
 
     def test_incremental_patch_keeps_lazy(self):
         self.assertIn("lazyUpdate: true", _extract_fn(self.src, "patchLastBarOnChart"))
+
+    def test_hide_tooltip_before_replacing_model(self):
+        for name, action in (("updateChart", "chart.setOption(option,"),
+                             ("renderIntraday", "chart.setOption(option,"),
+                             ("resetSymbolChart", "STATE.chart.clear()")):
+            with self.subTest(name=name):
+                body = _extract_fn(self.src, name)
+                self.assertLess(body.index("hideTooltipBeforeRebuild()"), body.index(action))
+
+
+@unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端镜像测试")
+class TooltipRebuildTest(unittest.TestCase):
+    def test_pending_tooltip_after_rebuild_or_clear(self):
+        src = INDEX_HTML.read_text(encoding="utf-8")
+        script = _extract_fn(src, "chartModel") + "\n" + _extract_fn(src, "hideTooltipBeforeRebuild") + """
+const assert = require('node:assert/strict');
+const echarts = require(process.argv[1]);
+const [action, guard] = process.argv.slice(2);
+// 用 SVG SSR 免去 canvas，保留真实 HTML tooltip 和定时器。
+function element() {
+  return {style: {}, getAttribute() {}, setAttribute() {}, getContext() { return null; },
+    appendChild(el) { el.parentNode = this; this.tip = el; },
+    removeChild(el) { el.parentNode = null; if (el === this.tip) this.tip = null; }};
+}
+global.document = { createElement: element, documentElement: element() };
+const dom = element();
+const chart = echarts.init(dom, null, {renderer: 'svg', ssr: true, width: 800, height: 500});
+const STATE = {chart};
+echarts.env.node = false;
+function build(value) {
+  chart.setOption({animation: false, xAxis: {type: 'category', data: ['a', 'b']}, yAxis: {},
+    tooltip: {trigger: 'axis', renderMode: 'html', formatter: ps => String(ps[0].data)},
+    series: [{type: 'line', data: [value, value + 1]}]}, {notMerge: true, silent: true});
+}
+hideTooltipBeforeRebuild();  // 冷启动，还没有 model。
+build(10);
+chart.dispatchAction({type: 'showTip', seriesIndex: 0, dataIndex: 0});
+assert.equal(dom.tip.innerHTML, '10');
+chart.setOption({series: [{data: [5, 12]}]}, {silent: true});
+if (guard === 'guard') hideTooltipBeforeRebuild();
+if (action === 'clear') chart.clear();
+else build(20);
+setTimeout(() => {
+  if (action === 'clear') build(20);
+  chart.dispatchAction({type: 'showTip', seriesIndex: 0, dataIndex: 1});
+  assert.equal(dom.tip.innerHTML, '21');
+  chart.dispose();
+}, 0);
+"""
+        for action in ("replace", "clear"):
+            with self.subTest(action=action):
+                cmd = ["node", "-e", script, str(ECHARTS_JS), action]
+                raw = subprocess.run([*cmd, "raw"], capture_output=True, timeout=10)
+                self.assertNotEqual(raw.returncode, 0)
+                self.assertIn(b"Cannot set properties of null (setting 'innerHTML')", raw.stderr[-3000:])
+                guarded = subprocess.run([*cmd, "guard"], capture_output=True, timeout=10)
+                self.assertEqual(guarded.returncode, 0, guarded.stderr[-3000:])
 
 
 class FreshChartMappingTest(unittest.TestCase):

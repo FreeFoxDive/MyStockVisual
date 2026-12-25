@@ -5,9 +5,11 @@ import struct
 import sys
 import tempfile
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock, patch
 
 import pandas as pd
@@ -864,6 +866,100 @@ class ChartTransportTest(unittest.TestCase):
                 self.assertEqual([stamp for page in reversed(pages) for stamp in page], expected)
                 if step == 1:
                     self.assertGreater(len(expected), 80000)
+
+    def test_raw_minute_history_preserves_warmup_and_exchange_metadata(self):
+        days = pd.bdate_range(end="2026-10-21", periods=13)
+        dates = pd.DatetimeIndex([day + pd.Timedelta(minutes=570 + i)
+                                  for day in days for i in range(1, 391)])[-5000:]
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11.,
+                                  volume=range(len(dates)), amount=1100.), index=dates)
+        cursor = dates[-1].strftime("%Y-%m-%d %H:%M")
+        query = dict(symbol="AAPL", period="1m", format="rows", history="full",
+                     before=cursor, raw="1", verify="client")
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 10, 22, 8)), \
+             patch.object(kline, "fetch_af_history", return_value=frame) as upstream, \
+             patch.object(kline, "compute_all_indicators") as indicators, \
+             self.app.test_request_context("/api/kline", query_string=query):
+            response = kline.kline()
+        self.assertEqual(response.status_code, 200, response.get_json())
+        indicators.assert_not_called()
+        upstream.assert_called_once_with("AAPL", "1m", 5000, "forward",
+                                         int(dates[-1].tz_localize("America/New_York").timestamp() * 1000),
+                                         minute_symbol=True)
+        page = response.get_json()
+        self.assertEqual(page["fields"], ["date", "open", "high", "low", "close", "volume", "amount"])
+        self.assertEqual(len(page["rows"]), 4750)
+        self.assertEqual(page["rows"][0], [dates[249].strftime("%Y-%m-%d %H:%M"), 10, 12, 9, 11, 249, 1100])
+        self.assertEqual(page["rows"][-1][0], dates[-2].strftime("%Y-%m-%d %H:%M"))
+        self.assertEqual(page["history_warmup"], [[10, 12, 9, 11, i] for i in range(249)])
+        self.assertEqual(page["warmup_closes"], [11] * 249)
+        self.assertEqual((page["anchor_time"], page["anchor_close"]), (cursor, 11))
+        self.assertTrue(page["has_more"])
+        self.assertEqual(page["timestamp_phase"], "end")
+        self.assertEqual(page["timestamp_phases"]["2026-10-21"], "end")
+        self.assertEqual(page["trading_sessions"]["2026-10-21"], [[570, 960]])
+        timing = response.headers["Server-Timing"]
+        for phase in ("fetch", "serialize", "json", "app"):
+            self.assertIn(phase + ";dur=", timing)
+        self.assertNotIn("indicators;dur=", timing)
+
+        # 切回同一张分钟图复用常用的精简窗口。整段大页不留在进程内。
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 10, 22, 8)), \
+             patch.object(kline, "_history_cache", market.TTLCache()), \
+             patch.object(kline, "fetch_af_history", return_value=frame) as upstream:
+            for size in (900, 900, 4750, 4750):
+                with self.app.test_request_context("/api/kline", query_string={**query, "limit": size}):
+                    self.assertEqual(len(kline.kline().get_json()["rows"]), size)
+            self.assertEqual(upstream.call_count, 3)
+
+    def test_minute_history_coalesces_and_caches_only_same_fields(self):
+        dates = pd.date_range("2026-12-02 09:31", periods=60, freq="min")
+        frame = pd.DataFrame(dict(open=10., high=12., low=9., close=11., volume=100, amount=1100.), index=dates)
+        started, release = Event(), Event()
+
+        def provider(*args, **kwargs):
+            if not started.is_set():
+                started.set()
+                if not release.wait(timeout=5):
+                    raise TimeoutError("expected a second raw reader")
+            return frame
+
+        class ReleaseOnJoin(Future):
+            def result(self, timeout=None):
+                if not self.done():
+                    release.set()
+                return super().result(timeout)
+
+        def get(**options):
+            query = dict(symbol="588200.SH", period="1m", format="rows", history="remote",
+                         before="2026-12-02 10:30", anchor_close=11, limit=40)
+            with self.app.test_request_context("/api/kline", query_string={**query, **options}):
+                return kline.kline()
+
+        with patch.object(kline.market_hours, "now", return_value=datetime(2026, 12, 2, 17)), \
+             patch.object(kline, "_history_cache", market.TTLCache()), \
+             patch.object(kline, "fetch_af_history", side_effect=provider) as upstream, \
+             patch.object(kline, "Future", ReleaseOnJoin), ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(get, raw=1)
+            try:
+                self.assertTrue(started.wait(timeout=5))
+                regular = get()
+                joined = get(raw=1, history="1")
+            finally:
+                release.set()
+            raw = first.result()
+            cached = get(raw=1)
+            self.assertEqual(get().get_json(), regular.get_json())
+            self.assertEqual(upstream.call_count, 2)
+        self.assertIn("macd_hist", regular.get_json()["fields"])
+        self.assertNotIn("macd_hist", raw.get_json()["fields"])
+        self.assertEqual(raw.get_json(), joined.get_json())
+        self.assertEqual(raw.get_json(), cached.get_json())
+        self.assertIn("indicators;dur=", regular.headers["Server-Timing"])
+        self.assertIn("coalesced_wait;dur=", joined.headers["Server-Timing"])
+        self.assertNotIn("fetch;dur=", joined.headers["Server-Timing"])
+        self.assertNotIn("fetch;dur=", cached.headers["Server-Timing"])
+        self.assertIn("json;dur=", cached.headers["Server-Timing"])
 
     def test_minute_history_busy_is_retryable(self):
         with patch.object(kline, "fetch_af_history", side_effect=market.kline_source.SourceBusy("test")), \

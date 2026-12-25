@@ -646,6 +646,113 @@ window.addEventListener('load', async () => {
       pointer+' moves the handle and analysis boundary together');
     assert(Math.abs(drawMapper().x(to)-end)<1,'dragging the start does not pan the chart');
   }
+  async function checkMinuteChanHistory() {
+    const symbol = STATE.symbol, period = '1m', originalFetch = window.fetch;
+    const overlay = document.getElementById('chart-history-loading');
+    const progress = document.getElementById('chan-history-progress');
+    const fields = ['date', 'open', 'high', 'low', 'close', 'volume', 'amount'];
+    // 五个交易日，首屏 300 根，已保存的折线起点在首屏之前 845 根。
+    const bars = Array.from({ length: 1200 }, (_, i) => {
+      const slot = i % 240;
+      const time = Date.UTC(2026, 9, 12 + Math.floor(i / 240), 9, 31 + slot + (slot >= 120 ? 90 : 0));
+      const date = new Date(time).toISOString().slice(0, 16).replace('T', ' ');
+      const p = 10 + Math.sin(i / 5);
+      return { date, open: p, high: p + .2, low: p - .2, close: p + .1, volume: 100, amount: 100 * p };
+    });
+    await waitFor(() => STATE.draw._loadedKey === symbol + ':1d', 'daily drawing owner');
+    const saved = new ChanLines.Store(symbol, period, STATE.draw._loadedUserId);
+    const line = ChanLines.create('minute-start', bars[55].date, 'forward', 0);
+    line.snapshot = ChanLines.snapshot(ChanLines.view(line, bars.slice(0, 300), period, false));
+    await saved.read();
+    await saved.save([line]);
+    assert(!saved.unsaved, 'persist a minute Chan line before opening the chart');
+
+    const pages = [];
+    window.fetch = async (url, options) => {
+      const { pathname, searchParams: query } = new URL(url, location.href);
+      if (pathname !== '/api/kline' || query.get('symbol') !== symbol || query.get('period') !== period)
+        return originalFetch(url, options);
+      const before = query.has('before');
+      // 故意不随 signal 结束，验证切图后已返回的旧行情也不会被应用。
+      if (before) await new Promise(release => pages.push({ query, release, signal: options.signal }));
+      const rows = (before ? bars.slice(0, 900) : bars.slice(900)).map(bar => fields.map(k => bar[k]));
+      return Response.json({ symbol, period, fields, rows, count: rows.length, minute_history: true,
+        meta: { adjust: 'forward', source: 'alphafeed', session_phase: 'closed', bars_asof: bars.at(-1).date },
+        history_cursor: true, history_remote: true, has_more: true,
+        ...(before && { history_extended: true, anchor_time: bars[900].date, anchor_close: bars[900].close,
+          history_warmup: [] }) });
+    };
+    const zoomDates = () => {
+      const { startValue, endValue } = chartModel().getComponent('dataZoom', 0).option;
+      return [startValue, endValue].map(i => STATE.klineData.klines[i].date).join();
+    };
+    const errors = [], onError = event => errors.push(event.message);
+    const hover = i => {
+      STATE.hoveredGrid = 0;
+      STATE.chart.dispatchAction({type:'showTip', seriesIndex:0, dataIndex:i});
+      assert(STATE.chart.getDom().querySelector('.trade-axis-tooltip time')?.textContent === STATE.klineData.klines[i].date,
+        'the visible tooltip corresponds to the current candle');
+    };
+    window.addEventListener('error', onError);
+    try {
+      switchPeriod(period);
+      await waitFor(() => pages.length && !progress.hidden, 'background Chan history progress');
+      const { query, release } = pages[0];
+      assert(query.get('history') === 'remote' && query.get('raw') === '1' && query.get('verify') === 'client'
+        && query.get('before') === bars[900].date && Number(query.get('limit')) >= 900,
+      'use one raw minute page sized for the saved line');
+      const box = progress.getBoundingClientRect(), chart = STATE.chart.getDom().getBoundingClientRect();
+      assert(overlay.hidden && progress.textContent.trim() && box.width && box.height
+        && box.right > chart.left + chart.width / 2 && box.bottom > chart.top + chart.height / 2,
+      'minute Chan progress is visible at bottom right without covering the chart');
+      const drawing = STATE.draw.enabled;
+      if (!drawing) toggleDrawMode();
+      const status = document.getElementById('chan-state');
+      const oldRule = () => document.querySelector('#chan-panel [data-act="old"]');
+      await waitFor(() => !status.hidden, 'select the line while history is loading');
+      status.click();
+      await waitFor(oldRule, 'change pen rule on the saved snapshot');
+      oldRule().click();
+      await waitFor(() => oldRule()?.getAttribute('aria-pressed') === 'true', 'apply old pen rule');
+      assert(!pages[0].signal.aborted && pages.length === 1 && !progress.hidden,
+        'changing a rule keeps the original minute history request');
+      if (!drawing) toggleDrawMode();
+      STATE.chart.dispatchAction({ type: 'dataZoom', startValue: 100, endValue: 190 });
+      const dates = zoomDates();
+      hover(150);
+      // _keepShow 将重放悬停。补页立即完成时，旧提示框会在定时器运行前被销毁。
+      STATE.chart.setOption({animation:false}, {silent:true});
+      release();
+      await waitFor(() => STATE._drawnKlineWindow?.dates.length === bars.length && progress.hidden
+        && !STATE._historyPending, 'finish background Chan history');
+      assert(overlay.hidden && pages.length === 1 && STATE.klineData.has_more && zoomDates() === dates
+        && ChanDraw.capture()[0]?.start === line.start && ChanDraw.capture()[0].rule === 'old'
+        && Number.isFinite(STATE.klineData.klines[55].macd_dif),
+      'rebuild indicators up to the line and retain the user zoom without loading all history');
+      await pause(20);
+      hover(1051);
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => !STATE._tradesPending, 'refresh trades with a visible tooltip');
+
+      switchPeriod('1d');
+      await waitFor(() => STATE.draw._loadedKey === symbol + ':1d' && !STATE._foregroundLoading, 'return to daily');
+      switchPeriod(period);
+      await waitFor(() => pages.length === 2 && !progress.hidden, 'second Chan history request');
+      const pending = STATE._historyPending;
+      switchPeriod('1d');
+      await waitFor(() => STATE.klineData.period === '1d' && !STATE._foregroundLoading, 'leave pending minute chart');
+      const daily = STATE.klineData;
+      pages[1].release();
+      await pending.done;
+      assert(pages[1].signal.aborted && progress.hidden && overlay.hidden && STATE.klineData === daily
+        && STATE._drawnKlineWindow.dates[0] === daily.klines[0].date, 'ignore late minute history on the daily chart');
+      assert(!errors.length, 'no uncaught errors during hover, refresh and switching periods: '+errors.join());
+    } finally {
+      window.removeEventListener('error', onError);
+      window.fetch = originalFetch;
+      for (const page of pages) page.release();
+    }
+  }
   async function checkChanLines() {
     const symbol = '600004.SH', originalFetch = window.fetch;
     const panel = document.getElementById('chan-panel');
@@ -2676,6 +2783,7 @@ window.addEventListener('load', async () => {
       assert(!popup.open, id + ' closes');
     }
     await checkFullHistorySymbolSwitch();
+    await checkMinuteChanHistory();
     await checkChanLines();
     await checkMacdEllipses();
     await editSavedPolyline();

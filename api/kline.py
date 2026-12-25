@@ -377,23 +377,29 @@ def _fetch_history_page(symbol, period, adjust, cursor, anchor_close, limit, war
     return payload
 
 
-def _history_response(symbol, period, adjust, cursor, anchor_close, limit, warmup):
-    key = (symbol, period, adjust, cursor, anchor_close, limit, warmup)
+def _history_response(symbol, period, adjust, cursor, anchor_close, limit, warmup, *, raw=False, timing=None):
+    args = (symbol, period, adjust, cursor, anchor_close, limit, warmup)
+    key = (*args, raw)
     with _history_lock:
         cached = _history_cache.get(key)
-        if cached is not None:
-            return _json(cached, compact=True)
         pending = _history_pending.get(key)
-        leader = pending is None
+        leader = cached is None and pending is None
         if leader:
             pending = _history_pending[key] = Future()
 
+    if cached is not None:
+        with perf.Span(timing, "json_ms"):
+            return _json(cached, compact=True)
+
     if leader:
         try:
-            fetch_page = _fetch_minute_history_page if period in MINUTE_PERIODS else _fetch_history_page
-            payload = fetch_page(*key)
-            # 整段分钟历史可以连续取到数十个大页，沿用在途合并，缓存只留小页。
-            if len(payload["rows"]) <= SEGMENT_PAGE_SIZE:
+            if period in MINUTE_PERIODS:
+                payload = _fetch_minute_history_page(*args, raw=raw, timing=timing)
+            else:
+                payload = _fetch_history_page(*args)
+            # 7 列原始行情的 900 行比 39 列指标的 300 行占用更少，切回分钟图时可复用。
+            # 全历史的大页仍只合并在途请求，不挤占 LRU。
+            if len(payload["rows"]) <= SEGMENT_PAGE_SIZE * (3 if raw else 1):
                 _history_cache.set(key, payload)
             pending.set_result(payload)
         except Exception as exc:
@@ -403,7 +409,10 @@ def _history_response(symbol, period, adjust, cursor, anchor_close, limit, warmu
             with _history_lock:
                 del _history_pending[key]
     try:
-        return _json(pending.result(timeout=10), compact=True)
+        with perf.Span(None if leader else timing, "coalesced_wait_ms"):
+            payload = pending.result(timeout=10)
+        with perf.Span(timing, "json_ms"):
+            return _json(payload, compact=True)
     except market_hours.CalendarUnavailable:
         raise
     except Exception as exc:
@@ -713,17 +722,19 @@ def _review_tail_incomplete(symbol, period, stamp, now, phases):
     return False
 
 
-def _fetch_minute_history_page(symbol, period, adjust, cursor, anchor_close, limit, warmup):
+def _fetch_minute_history_page(symbol, period, adjust, cursor, anchor_close, limit, warmup, *, raw=False, timing=None):
     now, retention = _segment_clock(symbol, period)
+    fields = _RAW_FIELDS if raw else _BAR_FIELDS
     payload = {"symbol": symbol, "period": period, "meta": {"adjust": adjust, "source": "alphafeed"},
                "history_cursor": True, "history_remote": True, "history_extended": True,
-               "minute_history": True, "fields": ["date", *(name for name, _ in _BAR_FIELDS)],
+               "minute_history": True, "fields": ["date", *(name for name, _ in fields)],
                "rows": [], "has_more": False}
     if cursor <= retention:
         return {**payload, "history_end": _bar_date(cursor, period)}
     count = limit + max(SEGMENT_WARMUP_BARS, warmup) + 1
     end_ms = int(cursor.replace(tzinfo=now.tzinfo).timestamp() * 1000)
-    frame = fetch_af_history(symbol, period, count, adjust, end_ms, minute_symbol=True)
+    with perf.Span(timing, "fetch_ms"):
+        frame = fetch_af_history(symbol, period, count, adjust, end_ms, minute_symbol=True)
     if frame is None or frame.empty:
         raise ValueError("分钟历史缺少接缝行情")
     frame = frame.loc[retention:cursor]
@@ -733,14 +744,19 @@ def _fetch_minute_history_page(symbol, period, adjust, cursor, anchor_close, lim
     payload.update(anchor_time=_bar_date(cursor, period), anchor_close=_safe_float(frame.at[cursor, "close"]))
     if len(frame) == 1:
         return {**payload, "history_end": _bar_date(cursor, period)}
-    payload.update(_minute_timestamp_phases(symbol, period, frame.index))
-    bars, _ = compute_all_indicators(frame.iloc[:-1], period, serialize=False)
-    older = bars.tail(limit)
-    more = older.index[0] > retention
-    payload.update(rows=serialize_bars(older, period, packed=True), has_more=more,
-                   history_warmup=_history_warmup(bars, limit, warmup),
-                   warmup_closes=[_short_chart_price(_safe_float(close))
-                                  for close in bars["close"].iloc[:-limit].tail(warmup)])
+    # 缠论补起点的多页行情由浏览器合并后统一计算指标，仍需预热和原始时间标签。
+    bars = frame.iloc[:-1]
+    if not raw:
+        with perf.Span(timing, "indicators_ms"):
+            bars, _ = compute_all_indicators(bars, period, serialize=False)
+    with perf.Span(timing, "serialize_ms"):
+        payload.update(_minute_timestamp_phases(symbol, period, frame.index))
+        older = bars.tail(limit)
+        more = older.index[0] > retention
+        payload.update(rows=serialize_bars(older, period, packed=True, raw=raw), has_more=more,
+                       history_warmup=_history_warmup(bars, limit, warmup),
+                       warmup_closes=[_short_chart_price(_safe_float(close))
+                                      for close in bars["close"].iloc[:-limit].tail(warmup)])
     if not more:
         payload["history_end"] = _bar_date(older.index[0], period)
     return payload
@@ -1206,7 +1222,8 @@ def _kline_body(timing):
         if minute_cursor > _segment_clock(symbol, period)[0].replace(tzinfo=None):
             return _error("分钟历史游标超出已交易时段")
         if history_mode != "local":
-            return _history_response(symbol, period, adjust, minute_cursor, minute_anchor_close, limit, SEGMENT_WARMUP_BARS)
+            return _history_response(symbol, period, adjust, minute_cursor, minute_anchor_close, limit,
+                                     SEGMENT_WARMUP_BARS, raw=request.args.get("raw") == "1", timing=timing)
     history = history_mode if packed and period in HISTORY_PERIODS else None
     history_cursor = history in ("1", "local", "remote")
     cursor = None

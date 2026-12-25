@@ -47,6 +47,8 @@
   }
   function deselect() {
     selected=focus=drag=null;compare=localStyle=false;
+    // 取消定位冻结线后，释放分页任务，让最新跟踪线重新判断自己的起点。
+    if (locating && locating!==latest()) {stopHistory();dirty();}
     locating=null;sidePinned=false;
     if ($('panel')) $('panel').hidden=true;
     if (STATE.draw) STATE.draw.chanSelected=false;
@@ -72,15 +74,32 @@
   function suspend() {
     // 返回父周期的行情可能尚未加载完，重新显示时不能再抢走普通画线的选区。
     restoreFrom=null;
-    locating=null;clearHistoryRetry();
+    locating=null;stopHistory();
     hits=[];
     deactivate(true);
     panel();
   }
+  // 分笔和快照都从起点前两根开始。首屏已覆盖起点时不再取页，只借用能与首柱对齐的已收盘快照。
+  const startLookback=2;
+  function atStartEdge(line,bars) {
+    return bars.slice(0,startLookback).some(b=>b.date===line.start);
+  }
+  function withSavedContext(line,bars,data) {
+    if (!data.minute_history || data.history_extended || !line.snapshot || !atStartEdge(line,bars)) return bars;
+    const first=bars[0], saved=ChanLines.restore(line.snapshot);
+    const join=ChanLines.indexOf(saved,first.date,STATE.period);
+    if (join<=0 || join>startLookback || saved[join].gapBefore ||
+        saved[join].high!==first.high || saved[join].low!==first.low) return bars;
+    const prefix=saved.slice(0,join);
+    return prefix.some(b=>b.partial || b.incomplete) ? bars : prefix.concat(bars);
+  }
   function liveView(line,live,diff=false) {
     // 缺口导致预判无法接到主图时，与起点缺失一样保留原快照。
     if (ChanLines.cutoff(line.snapshot)>live.through) return null;
-    return ChanLines.view(line,live.bars,STATE.period,live.forming||live.indicatorsPending,diff,STATE.klineData);
+    // 起点刚好落在页首且下一页失败时，不能用缺少左侧分型的结果替换快照。
+    if (line.snapshot && needsStartContext(line,STATE.klineData)) return null;
+    const bars=withSavedContext(line,live.bars,STATE.klineData);
+    return ChanLines.view(line,bars,STATE.period,live.forming||live.indicatorsPending,diff,STATE.klineData);
   }
   function currentFeed(line=latest(),prior) {
     const data=STATE.klineData;
@@ -101,6 +120,7 @@
   }
   function beforeAdjust() {
     if (!ready()) return;
+    stopHistory();
     const line=latest();
     // 切走后若在另一种复权下新建，上一条应停在最后一次可见的行情。
     if (line && !store.conflict) {
@@ -114,8 +134,7 @@
   function leave() {
     request?.abort();request=null;
     deselect();cancel();deactivate();
-    clearHistoryRetry();
-    if (store) store.loading=null;
+    stopHistory();
     store=profile=null;views.clear();hits=[];
     STATE.draw.chanFuture=false;
     $('back').hidden=$('state').hidden=true;
@@ -239,7 +258,13 @@
           if (v && v.result.invalidAt==null) lines[lines.length-1]={...next,snapshot:ChanLines.snapshot(v)};
         }
       }
+      const previousTarget=s.loading?.line || locating || prior;
       s.save(lines);
+      // 修改笔规则、样式会替换折线对象，仍可复用正在补齐的行情和退避计时。
+      if (locating) locating=sameHistoryTarget(locating,selectedLine()) ? selectedLine() : null;
+      const target=locating||latest();
+      if (!sameHistoryTarget(previousTarget,target)) stopHistory();
+      else if (s.loading) s.loading.line=target;
       drafts.set(nameOf(s),s);
       if (!latest() || latest().hidden) deactivate();
       STATE.draw.chanFuture=needsFuture();
@@ -316,13 +341,41 @@
     stop=ChanLive.subscribe({symbol:s.symbol,period:s.period,user_id:s.user_id,adjust:adjust(),active,getChart:()=>STATE.klineData},
       f=>{if (active()) {frame=f; dirty();redrawDrawings();}});
   }
-  function clearHistoryRetry() {
+  function historyProgress(message='',retry=null) {
+    const el=$('history-progress');
+    if (!el?.firstElementChild) return;
+    el.hidden=!message;
+    el.firstElementChild.textContent=message;
+    const button=el.lastElementChild;
+    button.hidden=!retry;
+    button.onclick=retry;
+  }
+  function stopHistory() {
     if (!store) return;
     if (store.historyTimer!=null) clearTimeout(store.historyTimer);
     store.historyTimer=null;store.historyDelay=0;
+    historyProgress();
+    store.waitingForChart=false;
+    const pending=STATE._historyPending;
+    if (pending?.chan && pending.data===store.loading?.data) cancelHistoryLoading();
+    store.loading=null;
+  }
+  function resumeHistory() {
+    if (!store?.waitingForChart) return;
+    store.waitingForChart=false;
+    if (ready() && visible()) {dirty();redrawDrawings();}
+  }
+  function sameHistoryTarget(previous,line) {
+    return previous && line && !line.hidden && previous.id===line.id &&
+      previous.start===line.start && previous.adjust===line.adjust;
+  }
+  function needsStartContext(line,data) {
+    return data.minute_history && data.history_cursor && data.history_extended && !data.segment_window &&
+      data.has_more && line===latest() && atStartEdge(line,data.klines);
   }
   function startPage(line,data) {
     if (!line || line.hidden || line.adjust!==adjust()) return;
+    if (needsStartContext(line,data)) return 'before';
     const bars=data.klines;
     const side=line.start<bars[0]?.date ? 'before' : line.start>bars.at(-1)?.date ? 'after' : null;
     if (!side || ChanLines.indexOf(bars,line.start,STATE.period)>=0) return;
@@ -331,11 +384,25 @@
     return side==='before' && data.has_more ? side : null;
   }
   async function fillHistory(s,task) {
-    const {line,data,side}=task;
+    const {data,side}=task;
+    const minute=data.minute_history && data.history_cursor && !data.segment_window;
+    let failure;
     const needed=()=>s===store && s.loading===task && ready() && visible() && data===STATE.klineData &&
-      (line===latest() || line===locating) && startPage(line,data)===side;
+      task.line===(locating||latest()) && startPage(task.line,data)===side;
     // 跟踪线与手动定位共用原有分页和复权接缝检查。没有进展时退避，不能永久封住该线。
     try {
+      if (minute) {
+        const edge=data.klines[0].date;
+        await loadMinuteHistoryTo(data,task.line.start,{
+          active:needed,
+          lookback:task.line===latest()?startLookback:0,
+          needsPage:candidate=>startPage(task.line,candidate)===side,
+          progress:n=>historyProgress('缠论补齐中 · 已加载 '+n.toLocaleString()+' 根'),
+          onError:e=>{failure=e;},
+        });
+        if (edge!==data.klines[0].date) s.historyDelay=0;
+        return;
+      }
       while (needed() && !(data._historyQuotaRetryAt>Date.now())) {
         const at=side==='before'?0:-1, edge=data.klines.at(at).date;
         if (data.segment_window) await loadSegmentKlinePage(side);
@@ -344,17 +411,31 @@
         s.historyDelay=0;
       }
     } catch (e) {
-      if (needed()) info('历史补齐失败 · '+e.message);
+      if (minute) failure=e;
+      else if (needed()) info('历史补齐失败 · '+e.message);
     } finally {
       if (s===store && s.loading===task) {
-        if (needed()) {
+        if (minute) historyProgress();
+        if (needed() && minute && STATE._foregroundLoading) {
+          s.waitingForChart=true;
+        } else if (needed()) {
           s.historyDelay=Math.min(60000,(s.historyDelay||750)*2);
           const retryAt=data.segment_window?data._segmentRetryAt?.[side]:data._historyRetryAt;
           const delay=Math.max(s.historyDelay,Math.max(data._historyQuotaRetryAt||0,retryAt||0)-Date.now());
-          s.historyTimer=setTimeout(()=>{
+          const retry=()=>{
+            if (s!==store || s.historyTimer!==timer) return;
+            clearTimeout(timer);
             s.historyTimer=null;
-            if (s===store && ready() && visible()) { dirty();redrawDrawings(); }
-          },delay);
+            if (minute) historyProgress();
+            if (ready() && visible()) { dirty();redrawDrawings(); }
+          };
+          const timer=s.historyTimer=setTimeout(retry,delay);
+          if (minute) {
+            const quota=data._historyQuotaRetryAt>Date.now();
+            const at=new Date(Date.now()+delay).toLocaleTimeString('zh-CN',{hour12:false});
+            const reason=quota?'行情额度暂忙':failure?.message || '等待历史行情';
+            historyProgress('缠论 · '+reason+' · '+at+' 重试',quota?null:retry);
+          }
         }
         s.loading=null;dirty();redrawDrawings();
       }
@@ -375,8 +456,11 @@
       } else info('当前行情未覆盖原起点，已保留起点和历史快照');
     }
     const line=locating||active,side=startPage(line,data);
-    if (!side) {clearHistoryRetry();return;}
+    if (!side) {stopHistory();return;}
     const s=store;
+    // 缓存首屏可以先画快照，但不能让补页占用 _historyPending 使联网首屏被丢弃。
+    if (data.minute_history && STATE._foregroundLoading) {s.waitingForChart=true;return;}
+    if (s.loading && (s.loading.data!==data || s.loading.line!==line)) stopHistory();
     if (s.loading || s.historyTimer!=null) return;
     const task=s.loading={line,data,side};
     Promise.resolve().then(()=>fillHistory(s,task));
@@ -458,7 +542,7 @@
       v.frozen=line!==active;
       // 冻结线只和原生图对齐，预判位置及中枢取证时刻不能随另一条线的订阅状态改变。
       v.chartBars=v.live ? live.bars : live.nativeBars || live.bars;
-      v.map=v.live ? i=>i : ChanLines.align(v.bars,v.chartBars,period,data);
+      v.map=ChanLines.align(v.bars,v.chartBars,period,data);
       ChanLines.applyPivots(v,regions);
       rebuilt.set(line.id,v);
     }
@@ -969,6 +1053,7 @@
     return rows;
   }
   root.ChanDraw={load,leave,deselect,cancel,dirty,paint,init,place,pick,down,move,up,remove,canUndo,undo,capture,tip,beforeAdjust,
-    pivotMembers,setVisible,quoteChanged:()=>{if (last()&&visible()) redrawDrawings();},
+    pivotMembers,setVisible,resumeHistory,historyRetryPending:()=>store?.historyTimer!=null && ready() && visible(),
+    quoteChanged:()=>{if (last()&&visible()) redrawDrawings();},
     suspend,hasSelection:()=>!!selected};
 })(globalThis);
