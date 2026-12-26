@@ -207,7 +207,7 @@ Bugbot 审查补修：首次非阻塞尝试后，重试在预算锁内先检查�
 
 - 股票链为 `KLINE_SOURCE_STOCK=alphafeed,akshare`（`.env`；麦蕊因问题 1 被移出）。
 - `AlphaFeedSource.supports` 只放行 `period == "1d"`，周/月K被跳过 —— 尽管 AlphaFeed
-  SDK 原生支持 `1w`/`1M`（README 亦如此标注）。
+  SDK 原生支持 `1w`/`1M`（见[图表周期与复权](features.md#周期缩放和复权)）。
 - 于是周K实际只剩 akshare（东财）单源，其接口间歇失败（实测 5 次约 2 次
   `RemoteDisconnected`；本机系统代理 `127.0.0.1:10808` 会放大抖动）。
 - `kline_source.fetch_kline_df` 每源只尝试一次，akshare 那次抖动即返回 `(None, None)` → 404。
@@ -366,7 +366,7 @@ amplitude/turnover_rate 做了 ×100（`_af_pct`），唯独漏了 change_pct。
 - 港/美股 AF 令牌桶耗尽会清空整轮抓取集（`market.py` `_fetch_quotes_locked` 的 `af_set = []`），
   拖累 A 股快照走麦蕊回退 —— 港/美股功能暂缓，只要盯盘集合不含港/美标的即不触发；
 - 港/美股量比沿用 A 股 240 分钟会话折算，数值仅近似；
-- 会话令牌明文存 SQLite（见 README 安全节，库文件泄露风险自担）；
+- 会话令牌明文存 SQLite（见[会话与 CSRF](security.md#会话与-csrf)，需保护数据库及备份）；
 - `compute_stats` 全量加载 + 批次交易逐条开连接（个人规模无感）。
 
 
