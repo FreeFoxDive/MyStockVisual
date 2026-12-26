@@ -35,6 +35,17 @@ function zones(points) {
   const u=lines(points);
   return C.findCenters(u,u);
 }
+// 每段含三笔，终点 DIF 逐步走弱。镜像时价格与指标一同反向。
+function movementBars([start,...ends],d=1) {
+  const points=[start];
+  for(const b of ends){
+    const a=points.at(-1);
+    points.push(a+.99*(b-a),b+.99*(a-b),b);
+  }
+  const bars=walk(points.map(p=>d===1?p:60-p));
+  bars.forEach((b,i)=>{b.macd_dif=b.macd_hist=d*(200-i);});
+  return bars;
+}
 """
 
 
@@ -338,6 +349,121 @@ class TestChanCenters(unittest.TestCase):
         assert.equal(zones([12,8,11,10,16])[0].exit,null);
         """)
 
+    def test_third_unit_breakout_keeps_its_role_and_restarts_at_retest(self):
+        check("""
+        for(const d of [1,-1]) {
+          const path=[10,16,12,20,17,21,18].map(p=>d*p);
+          const u=lines(path);
+          const [a,b]=C.findCenters(u,u);
+          assert.deepEqual([a.state,a.exit,a.breakout,a.breakoutDir,a.retest,a.retestPrice],
+            ['departed',3,3,d,4,d*17]);
+          assert.deepEqual([a.confirmedAt,a.breakoutAt,a.exitAt,a.retestAt],[13,13,17,17]);
+          assert.deepEqual(a.formingUnits,[1,2,3]);
+          assert.deepEqual(a.extensions,[]);
+          assert.equal(a.penRelations.at(-1).role,'构成段');
+          assert.deepEqual(a.retestRelations.map(p=>p.number),[4]);
+          assert.equal(a.to,u[2].end.i);
+          assert.deepEqual(b.formingUnits,[4,5,6]);
+          assert.equal(b.entry,3);
+          assert.deepEqual([b.low,b.high],d>0?[18,20]:[-20,-18]);
+          const partial=u.slice(0,4);
+          partial[3]={...partial[3],confirmed:false,confirmedAt:null};
+          const [pending]=C.findCenters(partial,partial);
+          assert.deepEqual([pending.state,pending.exit,pending.retestAt],['pendingRetest',null,null]);
+          const [touch]=zones([10,16,12,20,16].map(p=>p*d));
+          assert.deepEqual([touch.state,touch.exit,touch.extensions,touch.retestPrice],
+            ['extending',null,[4],16*d]);
+        }
+        """)
+
+    def test_ninth_extension_waits_for_retest_without_repainting(self):
+        check("""
+        for(const d of [1,-1]) {
+          const points=[10,16,10,16,10,16,10,16,10,21].map(p=>p*d);
+          const [base,maybe]=zones(points);
+          assert.equal(base.state,'pendingRetest');
+          assert.equal(base.extensionAt.at(-1),null);
+          assert.equal(maybe.level,2);
+          assert.equal(maybe.confirmed,false);
+          assert.equal(maybe.confirmedAt,null);
+          assert.match(maybe.pendingReason,/回试/);
+          assert.deepEqual(zones([...points,16.5*d]).map(z=>z.level),[1]);
+          const [still,done]=zones([...points,16*d]);
+          assert.equal(still.extensionAt[5],41);
+          assert.deepEqual([done.confirmed,done.confirmedAt],[true,41]);
+          assert.equal(zones([...points.slice(0,-1),16*d])[1].confirmedAt,37);
+          // 只有第九段越界，不能因暂时的外围扩大而提前认定扩张。
+          const [a,b]=zones([16,12,15,13,20,17,19,18,19,15].map(p=>p*d));
+          assert.equal(a.exit,4);
+          assert.equal(b.expandsFrom,undefined);
+        }
+        """)
+
+    def test_late_expansion_preserves_confirmed_independent_groups(self):
+        check("""
+        for(const points of [
+          [10,16,10,16,10,16,10,16,10,16,3,6,3,6,3,6,3,6,3,6,3,10,3],
+          [10,14,11,15,12,14,11,20,17,20,16,19,17,20,16,19,17,20,14,17]
+        ]) for(const d of [1,-1]) {
+          const path=points.map(p=>p*d);
+          const pick=z=>[z.level,z.from,z.low,z.high,z.confirmedAt];
+          const cores=p=>zones(p).filter(z=>z.confirmed).map(pick);
+          const before=cores(path.slice(0,-2)), after=zones(path);
+          assert.equal(before.filter(row=>row[0]===2).length,points[1]===16?2:1);
+          assert.ok(after[1].expansionAt);
+          for(const item of before) assert.ok(cores(path).some(x=>JSON.stringify(x)===JSON.stringify(item)));
+          for(const z of after) {
+            if(z.exit) assert.ok(z.exitAt>=z.confirmedAt);
+            if(!z.confirmed)continue;
+            const onTime=cores(path.slice(0,(z.confirmedAt-1)/4+1));
+            assert.ok(onTime.some(x=>JSON.stringify(x)===JSON.stringify(pick(z))));
+          }
+        }
+        """)
+
+    def test_grouped_movements_use_the_latest_evidence_at_each_level(self):
+        check("""
+        // 组成二级中枢的第十组已经向下突破。后面的第十一组同向，
+        // 只有它出现后才知道第十组不会改判为独立离开段。
+        const path=[23,42,23,42,24,36,22,28,12,26,18,19,3,10,6,9,7,21,8,22,14,18,14,
+          29,10,17,12,23,3,18,7,12,-3,14,4,6,-7,9,-11,0,-19,-6];
+        for(const d of [1,-1]) {
+          const u=lines(path.map(p=>50+d*p));
+          const frames=u.map((_,i)=>C.findCenters(u.slice(0,i+1),u));
+          const third=frames.at(-1).find(z=>z.level===3);
+          assert.equal(third.confirmedAt,u[40].confirmedAt);
+          assert.ok(!frames[39].some(z=>z.level===3 && z.confirmed));
+          for(const result of frames) for(const z of result.filter(z=>z.confirmed)) {
+            const at=t=>frames[(t-1)/4-1].find(c=>c.level===z.level && c.from===z.from);
+            const original=at(z.confirmedAt);
+            assert.deepEqual([original.low,original.high,original.confirmedAt],[z.low,z.high,z.confirmedAt]);
+            if(z.exit) assert.equal(at(z.exitAt).exit,z.exit);
+            if(z.expandsFrom) assert.equal(at(z.expansionAt).expandsFrom,z.expandsFrom);
+            for(const [i,t] of z.extensionAt.entries()) if(t!=null)
+              assert.equal(at(t).extensionAt[i],t);
+          }
+        }
+        """)
+
+    def test_third_breakout_and_retest_remap_across_missing_bar(self):
+        check("""
+        const path=[10,16,12,20,17,21,18,22];
+        const points=[path[0]];
+        for (const b of path.slice(1)) {
+          const a=points.at(-1);
+          points.push(a+.93*(b-a),b+.93*(a-b),b);
+        }
+        const one=walk(points), bars=[...one,...K([[13,13]]),...one];
+        bars[one.length].incomplete=true;
+        const r=C.analyze(bars);
+        const [first,second,copy,next]=r.centers.filter(z=>z.level===1);
+        assert.deepEqual([first.low,first.high,second.low,second.high],[12,16,18,20]);
+        assert.deepEqual([copy.breakout,copy.retest,next.entry,next.formingUnits[0]],[10,11,10,11]);
+        assert.deepEqual(copy.retestRelations.map(p=>p.number),[31,32,33]);
+        assert.deepEqual(next.penRelations.filter(p=>p.role==='构成段').slice(0,3).map(p=>p.number),[31,32,33]);
+        assert.ok(copy.retestAt>one.length);
+        """)
+
     def test_pen_prices_are_separate_from_membership(self):
         check("""
         const segments=lines([10,16,12,15]);
@@ -383,8 +509,86 @@ class TestChanCenters(unittest.TestCase):
         assert.deepEqual(separated.map(z=>z.level),[1,1]);
         """)
 
+    def test_expansion_joins_confirmed_but_not_provisional_higher_extension(self):
+        check("""
+        for(const d of [1,-1]) {
+          function frame(points) {
+            const u=lines(points.map(p=>d===1?p:30-p)),levels=[];
+            const [,second,higher]=C.findCenters(u,u,levels);
+            assert.deepEqual(higher.formingUnits,[1,2,3]);
+            assert.equal(higher.confirmedAt,37);
+            assert.deepEqual(higher.extensions,[4]);
+            assert.deepEqual(levels[1].units[3].sources,[2]);
+            assert.deepEqual([second.expandsFrom,second.expansionAt],[1,53]);
+            return [higher.extensionAt[0],second.expansionPending];
+          }
+          // 来自第二个基础枢的第四组触边，立即成为既有上级枢的正式延伸。
+          const path=[10,16,10,16,10,16,10,16,10,16,3,6,3,10,5];
+          assert.deepEqual(frame(path),[53,false]);
+          // 将两个相触的外围端点一起外移，第四组突破上级核心，暂列时不能消除等待。
+          path[0]=path[13]=8;
+          assert.deepEqual(frame(path),[null,true]);
+          assert.deepEqual(frame([...path,8,4]),[65,false]);
+        }
+        """)
+
 
 class TestChanDivergence(unittest.TestCase):
+    def test_two_completed_movements_do_not_wait_for_an_unrelated_candidate(self):
+        check("""
+        const bars=movementBars([23,35,29,42,41,54,44,62,43,56,41,55]);
+        const update=C.createAnalyzer();
+        for(const n of [98,99,bars.length,99,98]){
+          const r=update(bars.slice(0,n)), s=r.signals.find(s=>s.level===2);
+          if(n===98) assert.equal(s,undefined);
+          else assert.deepEqual([s.confirmedAt,s.structure,s.reference.number,s.current.number],
+            [98,'指标比较',1,2]);
+          assert.ok(!r.centers.some(z=>z.level===2 && z.confirmed));
+        }
+        """)
+
+    def test_later_higher_center_only_delays_structure_that_depends_on_it(self):
+        check("""
+        for(const d of [1,-1]) {
+          const path=[10,13,12,15,14,20,18,21,17,21,18,21,20,22,20,23];
+          const bars=movementBars(path,d),update=C.createAnalyzer();
+          const read=r=>{
+            const s=r.signals.find(s=>s.level===2 && s.current.number===2);
+            return [s.kind,s.reference.number,s.structure,s.confirmedAt];
+          };
+          for(const n of [99,182,183,182,99,183]) {
+            const r=update(bars.slice(0,n));
+            assert.deepEqual(read(r),['dif',1,'指标比较',98]);
+            if(n===183) {
+              // 第二组入枢，但与第一组的参照资格及指标比较均未改变。
+              const z=r.centers.find(z=>z.level===2);
+              assert.deepEqual([z.formingUnits,z.confirmedAt],[[2,3,4],182]);
+            }
+          }
+          // 第三组触及第一组时，1、2、3 共同成枢，盘整背驰须等到中枢确认。
+          path[8]=14;
+          const shared=movementBars(path,d);
+          for(const n of [134,135,183,134]) {
+            assert.deepEqual(read(update(shared.slice(0,n))),
+              n===134?['dif',1,'指标比较',98]:['dif',1,'盘整背驰',134]);
+          }
+        }
+        """)
+
+    def test_departure_does_not_retime_continuous_external_segment_comparison(self):
+        check("""
+        for (const d of [1,-1]) {
+          const bars=movementBars([10,14,7,9,8,16,12,17],d),update=C.createAnalyzer();
+          for (const n of [75,86,87,75,87]) {
+            const r=update(bars.slice(0,n)),z=r.centers[0];
+            assert.deepEqual([z.formingUnits,z.entry,z.exit],[[2,3,4],null,n===87?5:null]);
+            const s=r.signals.find(s=>s.level===1 && s.current.number===5);
+            assert.deepEqual([s.kind,s.reference.number,s.structure,s.confirmedAt],
+              ['double',1,'指标比较',74]);
+          }
+        }
+        """)
+
     def test_later_center_keeps_continuous_pen_pair_confirmation(self):
         check("""
         const bars=walk([15,26,11,18,10,25,16,30,27,34,23,32,22,37,32,43,29,35,28,41,39,48]);
@@ -658,7 +862,7 @@ class TestChanReplay(unittest.TestCase):
         Object.freeze(bars);
         const a=sandbox.ChanAnalysis.analyze(bars);
         assert.equal(JSON.stringify(a),JSON.stringify(C.analyze(bars)));
-        assert.equal(a.version,1);
+        assert.equal(a.version,2);
         """.replace("MODULE", json.dumps(str(MODULE))))
 
     def test_prefix_replay_correction_backtrack_and_per_line_isolation(self):

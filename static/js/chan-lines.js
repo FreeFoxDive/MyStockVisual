@@ -14,7 +14,7 @@
       width:line.width===2?2:1, color:/^#[0-9a-f]{6}$/i.test(line.color)?line.color:colors[0]};
   }
   function create(id, start, adjust, number) {
-    return {id, adjust, ...settings({start,color:colors[number%colors.length]}), version:1};
+    return {id, adjust, ...settings({start,color:colors[number%colors.length]}), version:2};
   }
   // 旧线本来的 show/levels/color/width 是底稿，不能把某次全局渲染结果写回底稿。
   // level-N 表示显示第 N 级，原始 levels 列的则是隐藏级别。
@@ -59,7 +59,8 @@
     return [v.line.rule,z.level,...starts.map(i=>slot(v.bars[i].date,v.period))].join('|');
   }
   function boxStyle(v,z) {
-    const {line}=v, own=line.boxes?.[boxKey(v,z)];
+    // 对照框沿用另一笔规则的构件和逐框开关，图层与级别则取当前线最终生效的设置。
+    const {line}=v, own=line.boxes?.[v.diff?.centers?.keys?.get(z) ?? boxKey(v,z)];
     const enabled=z.level ? line.show.centers && !line.levels.includes(z.level) : line.show.overlaps;
     return {hidden:!enabled || !!line.hidden || own?.hidden===true, color:own?.color};
   }
@@ -84,6 +85,25 @@
     if (!snap) return [];
     const gaps=snap.gaps ?? view?.result.gaps?.map(g=>[g.at,g.skip]) ?? [];
     return gaps.map(([i,skip])=>skip?[snap.rows[i][0]]:[snap.rows[i-1][0],snap.rows[i][0]]);
+  }
+  // 连续分钟柱通常恰好相隔一个周期。跨休市、半日市和短尾桶只保存原来相邻的两个槽。
+  function regularStep(left,right,step) {
+    const minute=t=>Number(t.slice(11,13))*60+Number(t.slice(14,16));
+    return left.slice(0,10)===right.slice(0,10) && minute(right)-minute(left)===step;
+  }
+  function frozenJoins(snap,period,view) {
+    if (!period.endsWith('m') || (!snap.gaps && !view)) return;
+    const step=parseInt(period,10), joins=[], {rows}=snap;
+    const gaps=new Set(snap.gaps?.map(([i])=>i) ?? view.result.gaps.map(g=>g.at));
+    for (let i=1;i<rows.length;i++) {
+      const a=rows[i-1][0], b=rows[i][0];
+      if (!gaps.has(i) && !regularStep(a,b,step)) joins.push([a,b]);
+    }
+    return joins;
+  }
+  function frozenMinuteGap(joins,period) {
+    const linked=new Map(joins), step=parseInt(period,10);
+    return (a,b)=>!regularStep(a.date,b.date,step) && linked.get(a.date)!==b.date;
   }
   // 对此次已揭示的行情重新定位。缺口尚未补齐时 [i,i) 仅在右侧断开，保留实际柱。
   function missingRanges(source,bars,period,view) {
@@ -185,18 +205,33 @@
     return i=>ids[i] ?? (i<first ? offset+i : NaN);
   }
   const analyzers=new WeakMap();
-  function view(line, bars, period, forming, compare=false, calendar) {
+  function centerDiff(v,other) {
+    const alternate={...v,line:{...v.line,rule:other.rule},result:other};
+    const keys=new Map(other.centers.map(z=>[z,boxKey(alternate,z)]));
+    // 两套规则共用同一批 K 线。对齐构件起点后比较价格、状态和证据，避免仅改编号就算成新枢。
+    const signature=(source,z)=>JSON.stringify([
+      boxKey(source,z),z.to,z.low,z.high,z.outerLow,z.outerHigh,z.state,z.confirmed,z.confirmedAt,
+      z.entry!=null,z.extensionAt,z.breakoutAt,z.breakoutDir,z.breakoutPrice,z.retest!=null,z.retestPrice,z.retestAt,
+      z.exitAt,z.expansionAt,z.expansionPending,z.basis,z.pendingReason
+    ]);
+    const here=new Map(v.result.centers.map(z=>[signature(v,z),z]));
+    const there=[];
+    const aligned={...v,result:other};
+    for (const z of other.centers) if (!here.delete(signature(aligned,z))) there.push(z);
+    return {here:[...here.values()],there,keys,rule:other.rule};
+  }
+  function view(line, bars, period, forming, compare=false, calendar, joins) {
     const start=indexOf(bars,line.start,period);
     if (start<0) return null;
     if (!analyzers.has(line)) analyzers.set(line,root.ChanAnalysis.createAnalyzer());
-    const isGap=replay.minuteGap(period,calendar);
+    const isGap=joins ? frozenMinuteGap(joins,period) : replay.minuteGap(period,calendar);
     const calculate=rule=>(rule===line.rule?analyzers.get(line):root.ChanAnalysis.analyze)(bars,{start,rule,forming:!!forming,isGap});
     const result=calculate(line.rule);
     const v={line,bars,result,period};
     if (compare) {
       const other=calculate(line.rule==='old'?'new':'old');
       const key=u=>[u.start.i,u.start.p,u.end.i,u.end.p,+u.confirmed].join(':');
-      v.diff={};
+      v.diff={centers:centerDiff(v,other)};
       for (const type of ['pens','segments']) {
         const a=new Set(result[type].map(key)), b=new Set(other[type].map(key));
         v.diff[type]={here:result[type].filter(u=>!b.has(key(u))),there:other[type].filter(u=>!a.has(key(u)))};
@@ -313,7 +348,7 @@
       return data;
     }
   };
-  const api={colors,settings,create,defaults,styleValue,effective,follow,boxKey,boxStyle,accountStore,slot,indexOf,snapshot,restore,cutoff,resume,frozenGaps,missingRanges,align,view,applyPivots,poly,Store};
+  const api={colors,settings,create,defaults,styleValue,effective,follow,boxKey,boxStyle,accountStore,slot,indexOf,snapshot,restore,cutoff,resume,frozenGaps,frozenJoins,missingRanges,align,view,applyPivots,poly,Store};
   if (typeof module!=='undefined') module.exports=api;
   else root.ChanLines=api;
 })(globalThis);

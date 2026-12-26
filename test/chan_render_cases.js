@@ -4,6 +4,8 @@ global.Drawings=require('../static/js/drawings.js');
 global.ChanAnalysis=require('../static/js/chan-analysis.js');
 global.ChanLines=require('../static/js/chan-lines.js');
 require('../static/js/chan-overlay.js');
+require('../static/js/chan-tooltip.js');
+require('../static/js/chan-panel.js');
 
 const P={grid:{left:0,right:640,top:10,bottom:320},x:i=>10+i*12,y:p=>440-17*p};
 const pane={top:340,bottom:440,y:v=>390-40*v};
@@ -26,6 +28,29 @@ function sample(n=52,zones=false) {
   }));
   return ChanLines.view(line,bars,'1d',n===38);
 }
+// 每段走三笔，每笔四根原始 K。让确认、回试、升级依次发生在不同的真实柱上。
+function centerPath(prices,mirror=false) {
+  const rows=[11,10];
+  for (const end of prices.slice(1)) {
+    const start=rows.at(-1);
+    for (const f of [.875,.125,1]) {
+      const a=rows.at(-1),b=start+(end-start)*f;
+      for (let i=1;i<=4;i++) rows.push(a+(b-a)*i/4);
+    }
+  }
+  rows.push(rows.at(-1)+Math.sign(rows.at(-2)-rows.at(-1)));
+  const bars=rows.map((n,i)=>{
+    const p=mirror?30-n:n;
+    return {date:new Date(Date.UTC(2026,1,i+1)).toISOString().slice(0,10),high:p,low:p};
+  });
+  return ChanLines.view(ChanLines.effective(line,{signals:false}),bars,'1d');
+}
+function panel(v,item=v.result.centers[0],localStyle=false) {
+  const el={querySelectorAll:()=>[]};
+  ChanPanel.render(el,{open:true,line:v.line,lines:[v.line],v,adjust:v.line.adjust,localStyle,
+    focus:item?{kind:'center',item}:null});
+  return el.innerHTML;
+}
 // 记录真正提交到 Canvas 的路径、文字和颜色，同时保留原始分析对象用于命中断言。
 function paint(v,opts={},project=P) {
   const stack=[],drawn=[],hits=[];
@@ -35,7 +60,7 @@ function paint(v,opts={},project=P) {
     beginPath(){path={};},moveTo(x,y){path={x,y};},lineTo(x2,y2){Object.assign(path,{x2,y2});},
     arc(x,y,r,a,b){path={x,y,r,a,b};},rect(){},roundRect(){},clip(){},closePath(){},fill(){},
     stroke(){drawn.push({...path,dash:this.dash,width:this.lineWidth,alpha:this.globalAlpha,ink:this.strokeStyle});},
-    strokeRect(){drawn.push({box:this.strokeStyle});},
+    strokeRect(...rect){drawn.push({box:this.strokeStyle,rect,width:this.lineWidth,dash:this.dash,alpha:this.globalAlpha});},
     fillRect(x,y,w,h){drawn.push({x,y,w,h,fill:this.fillStyle});},
     fillText(text,x,y){drawn.push({text,x,y,ink:this.fillStyle,alpha:this.globalAlpha});}
   };
@@ -208,6 +233,111 @@ const cases={
     assert.ok(!hidden.drawn.some(o=>o.box));
     assert.ok(!hidden.hits.some(h=>h.item===c || h.item===z));
     assert.equal(ChanOverlay.levelColor(4),'#2bbdd4');
+  },
+  centerEvidence() {
+    for (const mirror of [false,true]) {
+      const v=centerPath([10,16,12,20,17,21,18,22],mirror);
+      const [a,b]=v.result.centers,detail=panel(v);
+      const tip=ChanTooltip.format([v],43,{plain:true,blind:true});
+      assert.match(detail,/核心 ZD–ZG .*外围 DD–GG/);
+      assert.match(detail,/第三构件兼离开段/);
+      assert.ok(detail.includes('终点 '+(mirror?10:20)+' · '+v.bars[50].date));
+      assert.ok(detail.includes('离开确认于 '+v.bars[62].date));
+      assert.ok(detail.includes('中枢确认于 '+v.bars[50].date));
+      assert.match(detail,/笔 10　回试段/);
+      assert.match(panel(v,b),/待下级走势成组/);
+      assert.ok(!a.penRelations.some(p=>p.number===10),'展示回试不能改变原枢成员');
+      assert.match(tip,/笔11 回试段[\s\S]*有效离开 · 第63根[\s\S]*笔11 构成段/);
+      assert.match(tip,mirror?/高点 13 < 下沿 14/:/低点 17 > 上沿 16/);
+      assert.doesNotMatch(tip,/2026-/);
+      const touch=centerPath([10,16,12,20,16,18],mirror);
+      const text=ChanTooltip.format([touch],43,{plain:true});
+      assert.match(text,mirror?/高点 14 = 下沿 14 · 回到中枢/:/低点 16 = 上沿 16 · 回到中枢/);
+      assert.match(panel(touch),/延伸中[\s\S]*逐次延伸确认时间/);
+    }
+    const near=centerPath([10,16,12,20,16.0000001,18]);
+    assert.match(ChanTooltip.format([near],43,{plain:true}),/低点 16\.0000001 > 上沿 16/);
+    const v=centerPath([10,16,10,16,10,16,10,16,10,21,16]);
+    assert.match(panel(v),/9（暂列）[\s\S]*回试段10[\s\S]*待确认/);
+    assert.match(panel(v,v.result.centers[1]),/候选[\s\S]*下级突破待回试确认/);
+    assert.ok(paint(v).labels.some(o=>o.text.includes('候选待回试')));
+    const tip=ChanTooltip.format([v],40,{plain:true});
+    assert.match(tip,/上1级中枢 1 · 候选[\s\S]*暂不升级/);
+  },
+  centerDiff() {
+    const {bars}=sample(51,true);
+    const old={...line,rule:'old'};
+    const edit=predicate=>bars.map((b,i)=>predicate(i)?{...bars[i-1],date:b.date}:b);
+    const both=ChanLines.view(line,bars,'1d',false,true);
+    assert.equal(both.diff.centers.here.length+both.diff.centers.there.length,0);
+    assert.ok(paint(both).drawn.find(o=>o.box).alpha<1);
+    // 只减少第10笔的独立柱数。核心相同，当前规则尚未确认、另一规则已确认。
+    const changed=ChanLines.view(old,edit(i=>i===39),'1d',false,true);
+    assert.deepEqual(changed.diff.centers.here.map(z=>z.state),['forming']);
+    assert.deepEqual(changed.diff.centers.there.map(z=>z.state),['pendingRetest']);
+    assert.match(panel(changed),/中枢差异依据[\s\S]*老笔 · 基础中枢 1 · 候选[\s\S]*新笔 · 基础中枢 1 · 待回试/);
+    const rows=edit(i=>i%4===3);
+    const v=ChanLines.view(old,rows,'1d',false,true);
+    const other=ChanLines.view(line,rows,'1d');
+    const key=ChanLines.boxKey(other,other.result.centers[0]);
+    const {hits,drawn}=paint(v);
+    assert.equal(v.result.centers.length,0);
+    assert.deepEqual(drawn.filter(o=>o.box).map(o=>[o.box,o.dash]),[['#c856a5',[5,4]]]);
+    assert.ok(!hits.some(h=>h.kind==='center'),'另一规则不产生可选中枢');
+    const tip=()=>ChanTooltip.format([v],20,{plain:true});
+    assert.match(tip(),/对照新笔 · 基础中枢 1 · 已确认[\s\S]*11 – 16/);
+    for (const settings of [{boxes:{[key]:{hidden:true}}},{levels:[1]},{show:{...old.show,centers:false}}]) {
+      v.line={...old,...settings};
+      assert.ok(!paint(v).drawn.some(o=>o.box));
+      assert.doesNotMatch(tip(),/基础中枢/);
+      assert.doesNotMatch(panel(v),/中枢差异依据/);
+    }
+    assert.deepEqual(v.result,ChanLines.view(old,rows,'1d').result,'对照不写入主线分析');
+  },
+  selectedCenterDiff() {
+    const {bars}=sample(51,true);
+    const rows=bars.map((b,i)=>i===39?{...bars[i-1],date:b.date}:b);
+    const v=ChanLines.view(line,rows,'1d',false,true);
+    const [main]=v.diff.centers.here,[other]=v.diff.centers.there;
+    assert.deepEqual([main.state,other.state],['pendingRetest','forming']);
+    const {drawn,hits}=paint(v,{focus:{kind:'center',item:main}});
+    const [pink,selected]=drawn.filter(o=>o.box);
+    assert.deepEqual(pink.rect,selected.rect,'同一价位和时间应保持相同的投影');
+    assert.deepEqual([pink.box,pink.dash,selected.dash],['#c856a5',[5,4],[]]);
+    assert.ok(pink.width>=selected.width+2,'选中实线两侧各保留至少 1px 的对照虚线');
+    assert.ok(hits.some(h=>h.item===main) && !hits.some(h=>h.item===other));
+    const key=ChanLines.boxKey(v,main);
+    v.line={...line,boxes:{[key]:{hidden:true}}};
+    const visible=paint(v,{focus:{kind:'center',item:main}}).drawn.filter(o=>o.box);
+    assert.deepEqual(visible.map(o=>[o.box,o.width]),[['#c856a5',3]],'隐藏主框后对照线恢复常规宽度');
+  },
+  alternateOnlyLevels() {
+    const {bars}=sample(51,true);
+    const rows=bars.map((b,i)=>i%4===3?{...bars[i-1],date:b.date}:b);
+    const old={...line,rule:'old'};
+    const v=ChanLines.view(old,rows,'1d',false,true);
+    assert.equal(v.result.centers.length,0);
+    assert.deepEqual(v.diff.centers.there.map(z=>z.level),[1]);
+    assert.match(panel(v),/data-act="level-1" aria-pressed="true">基础中枢/);
+    v.line=ChanLines.effective(old,{'level-1':false});
+    assert.match(panel(v,null,true),/data-act="level-1" aria-pressed="false">基础中枢/);
+    assert.ok(!paint(v).drawn.some(o=>o.box));
+    v.line=ChanLines.effective(v.line,{'level-1':true});
+    assert.ok(paint(v).drawn.some(o=>o.box==='#c856a5'));
+    assert.doesNotMatch(panel(ChanLines.view(old,rows,'1d')),/data-act="level-1"/);
+  },
+  compactCenters() {
+    for (const signals of [true,false]) {
+      const v=sample(51,true);
+      v.line=ChanLines.effective(v.line,{signals});
+      assert.equal(ChanTooltip.format([v],34,{plain:true,maxLines:0}),'');
+      for (const maxLines of [1,4,10,20]) {
+        const tip=ChanTooltip.format([v,v,v,v],34,{plain:true,blind:true,maxLines});
+        assert.ok(tip.split('\n').length<=maxLines);
+        assert.doesNotMatch(tip,/2026-/);
+        if (maxLines>=4) assert.match(tip,/基础中枢 1[\s\S]*中枢确认  第51根/);
+      }
+    }
   }
 };
 module.exports=name=>cases[name]();

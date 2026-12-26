@@ -5,6 +5,9 @@
   const evidence=typeof module!=='undefined' ? require('./chan-macd-evidence.js') : root.ChanMacdEvidence;
   const clamp=(x,lo,hi)=>Math.max(lo,Math.min(x,hi));
   const levelName=n=>n===0?'笔重叠':n===1?'基础中枢':'上'+(n-1)+'级中枢';
+  const centerState=z=>!z.confirmed?'候选':
+    ({extending:'延伸中',pendingRetest:'待回试',departed:'已离开'})[z.state] || '已确认';
+  const diffInk='#c856a5';
   const signalTypes={estimate:'预',double:'双',area:'积',dif:'DIF'};
   const suffix=(s,v)=>v && s.unit==='pen' && s.confirmed ? evidence.suffix(v,s) : '';
   const signalName=(s,v)=>signalTypes[s.kind]+suffix(s,v);
@@ -212,6 +215,18 @@
         }
       }
     }
+    const diff=show.centers && v.diff?.centers;
+    const different=diff && new Set(diff.here);
+    const selectedCenter=diff && focus?.kind==='center' && !lines.boxStyle(v,focus.item).hidden ? focus.item : null;
+    // 对照框仅绘制虚线轮廓，先画在当前框下方，不抢占标签或点击区域。
+    if (diff) for (const z of diff.there) {
+      const a=x(z.from)-step*.46,b=x(z.to)+step*.46,h=y(z.high),l=y(z.low);
+      if (!inX(a,b) || !Number.isFinite(h+l) || h>bottom || l<top || lines.boxStyle(v,z).hidden) continue;
+      // 同框异判时让粉色虚线露在选中描边两侧，不移动价格或时间边界。
+      const same=selectedCenter && z.from===selectedCenter.from && z.to===selectedCenter.to &&
+        z.high===selectedCenter.high && z.low===selectedCenter.low;
+      c.strokeStyle=diffInk;c.lineWidth=same?6:3;c.setLineDash([5,4]);c.strokeRect(a,h,b-a,l-h);
+    }
     for (const centers of [show.overlaps?r.overlaps:[],show.centers?r.centers:[]]) {
       for (const z of centers) {
         const pad=z.level?step*.46:0;
@@ -222,16 +237,22 @@
         if (style.hidden) continue;
         const ink=style.color||levelColor(z.level);
         const chosen=focus?.item===z;
-        c.fillStyle=ink;c.globalAlpha=alpha*(chosen ? .20 : z.level ? .13 : .06);
+        const opacity=alpha*(z.level && different && !different.has(z) && !chosen ? .3 : 1);
+        c.fillStyle=ink;c.globalAlpha=opacity*(chosen ? .20 : z.level ? .13 : .06);
         c.fillRect(a,h,b-a,l-h);
-        c.globalAlpha=alpha;c.strokeStyle=ink;c.lineWidth=chosen?3:z.level>1?2:z.level?1.5:1;
+        c.globalAlpha=opacity;c.strokeStyle=ink;c.lineWidth=chosen?3:z.level>1?2:z.level?1.5:1;
         c.setLineDash(z.level&&z.confirmed?[]:[4,3]);c.strokeRect(a,h,b-a,l-h);
         const kind=z.level?'center':'overlap';
         add(kind,z,a,h,b,l,12,true);
-        const label=levelName(z.level)+' '+z.number+(z.confirmed?'':' · 候选');
-        if (z.level) tag(label,clamp(a+42,left+40,right-42),h-10,ink,kind,z,chosen);
-        else if (chosen || b-a>=c.measureText(label).width+8)
+        const label=levelName(z.level)+' '+z.number+
+          (z.confirmed?'':z.level>1?' · 候选待回试':' · 候选');
+        if (z.level) {
+          tag(label,clamp(a+42,left+40,right-42),h-10,ink,kind,z,chosen);
+          if (z.confirmed && z.state && z.state!=='confirmed' && b-a>130)
+            tag(centerState(z),b-26,h-10,ink,kind,z,chosen);
+        } else if (chosen || b-a>=c.measureText(label).width+8)
           tag(label,(a+b)/2,h-10,ink,kind,z,chosen);
+        c.globalAlpha=alpha;
       }
     }
     if (show.merged && step>=2) for (const m of r.merged) {
@@ -266,7 +287,7 @@
         unit(u,kind,base,width,u.confirmed?[]:[5,4],true);
       }
       c.globalAlpha=alpha;
-      for (const u of compare?.there||[]) unit(u,kind,'#c856a5',width+.5,[3,3],false);
+      for (const u of compare?.there||[]) unit(u,kind,diffInk,width+.5,[3,3],false);
     }
     drawUnits('pens','pen',color,line.width);
     drawUnits('segments','segment',ink,line.width+1.6);
@@ -410,5 +431,5 @@
       c.restore();
     }
   }
-  root.ChanOverlay={paint,hit,levelName,levelColor,signalName,signalGroups};
+  root.ChanOverlay={paint,hit,levelName,levelColor,centerState,signalName,signalGroups};
 })(globalThis);

@@ -1,6 +1,53 @@
 /* 复盘仅分析已揭示的原始 K 线和它们的历史预热区。 */
 (function(root) {
   'use strict';
+  // 前驱只参与该线的分型计算。保留原图和稿件各自的下标，避免改变手画框及悬停位置。
+  function restorePrefix(config,rows,period) {
+    const prefix=config.frozenPrefix;
+    if (!prefix) return {rows,shift:0};
+    const at=ChanLines.indexOf(rows,config.start,period);
+    if (at<0) return null;
+    const key=t=>ChanLines.slot(t,period);
+    const shift=at-prefix.length;
+    if (Math.min(2,at)===prefix.length && prefix.every((t,i)=>key(rows[shift+i].date)===key(t)))
+      return {rows,shift:0};
+    const head=[];
+    for (const t of prefix) {
+      const i=ChanLines.indexOf(rows,t,period);
+      if (i>=0) head.push(rows[i]);
+      else {
+        // 起点已揭示，允许补回起点之前的冻结预热柱，绝不插回正文中的缺失行情。
+        const saved=config.frozenOverrides?.find(r=>key(r[0])===key(t)) ??
+          config.frozenBars?.find(r=>key(r[0])===key(t));
+        if (!saved) return null;
+        const [date,high,low,macd_hist,macd_dif]=saved;
+        head.push({date,high,low,macd_hist,macd_dif});
+      }
+    }
+    return {rows:head.concat(rows.slice(at)),shift};
+  }
+  // 例如原图 15:00 紧接次日 09:31。后补的 09:30 竞价柱只属于主图。
+  // 即使尚未揭示右锚，也不能把开区间内的新柱送入冻结线。
+  function frozenTimeline(config,bars,period) {
+    const aligned=restorePrefix(config,bars,period);
+    if (!aligned) return null;
+    const {rows,shift}=aligned;
+    const extra=config.frozenJoins?.length
+      ? ChanLines.missingRanges(config.frozenJoins,rows,period).filter(([a,b])=>a<b) : [];
+    if (!extra.length) return {rows,chartAt:i=>i+shift,lineAt:i=>i-shift};
+    const chart=[], line=[];
+    let j=0;
+    const kept=rows.filter((_,i)=>{
+      if (j<extra.length && i===extra[j][1]) j++;
+      line.push(chart.length);
+      if (j<extra.length && i>=extra[j][0]) return false;
+      chart.push(i+shift);
+      return true;
+    });
+    // 冻结终点之后仍可编辑手画框，后续时间槽延用最后的下标差。
+    const tailShift=shift+rows.length-kept.length;
+    return {rows:kept,chartAt:i=>chart[i] ?? i+tailShift,lineAt:i=>line[i-shift] ?? i-tailShift};
+  }
   function build(doc, visible, period, regions=[]) {
     const mode=doc.chanMode || (doc.chanLines?.length?'source':'off');
     const native=period===doc.period;
@@ -21,7 +68,7 @@
     const lines=mode==='source'?(doc.chanLines||[]):[{start:visible[0].time,rule:mode}];
     // progress 按原始行情计数，复盘图横轴按显示周期计数。即使编辑的是过去的框，
     // 也要等编辑时的那根行情揭示后才能据此更改参照。时间轴不能截到冻结线的终点。
-    function pivotAt(rect,rows,config) {
+    function pivotAt(rect,rows,config,timeline) {
       const index=rect.progress-1;
       const stamped=Number.isInteger(index) && index>=0;
       // 整个预测区都可以在同一根柱上画出。游标走进框内时，不能拿新末柱重定证据时间。
@@ -48,21 +95,27 @@
           }
         }
       }
-      const at=past.length+i;
+      const at=past.length+i, local=timeline.lineAt(at);
       // 右锚点落在冻结时尚未收盘的槽上，沿用该线当时的证据。后来才编辑的框按编辑进度计时。
       if (native && rect.sourcePivot && i===rect.anchorAt) {
-        if (config.until && rows[at]?.through) time=rows[at].through;
+        const visibleBar=bars[at], row=timeline.chartAt(local)===at ? rows[local] : null;
+        if (row?.deferredFrozen || (rect.pivotThrough && visibleBar.partial &&
+            (!visibleBar.through || rect.pivotThrough>visibleBar.through))) return null;
+        if (config.until && row?.through) time=row.through;
         else if (!config.until && mode==='source' && rect.pivotThrough) time=rect.pivotThrough;
       }
-      return {at,time:time || bars[at]?.through || bars[at]?.date};
+      return {at:local,time:time || bars[at]?.through || bars[at]?.date};
     }
     const views=[];
     const slot=t=>ChanLines.slot(t,period);
     for (const config of lines) {
       const until=config.until && slot(config.until);
-      const end=until?bars.findLastIndex(b=>slot(b.date)<=until):bars.length-1;
-      if (end<past.length || slot(config.start)>slot(bars[end].date)) continue;
-      let rows=end===bars.length-1?bars:bars.slice(0,end+1);
+      const last=until?bars.findLastIndex(b=>slot(b.date)<=until):bars.length-1;
+      if (last<past.length || slot(config.start)>slot(bars[last].date)) continue;
+      const timeline=frozenTimeline(config,last===bars.length-1?bars:bars.slice(0,last+1),period);
+      if (!timeline?.rows.length) continue;
+      let {rows}=timeline;
+      const end=rows.length-1;
       // 不让后补行情改变旧线，也不改写与其它折线共享的原始行。
       const missing=config.frozenGaps ? ChanLines.missingRanges(config.frozenGaps,rows,period) : config.missingRanges;
       if (missing?.length) {
@@ -71,6 +124,18 @@
           if (a>end) break;
           if (a===b) rows[a]={...rows[a],gapBefore:true};
           for (let i=a;i<b && i<=end;i++) rows[i]={...rows[i],incomplete:true};
+        }
+      }
+      // 只覆盖已揭示且已收盘的原槽。不能把缺失的柱插回时间轴，也不能影响同图的其它线。
+      if (config.frozenOverrides?.length) {
+        rows=rows.slice();
+        const right=slot(rows[end].date);
+        for (const saved of config.frozenOverrides) {
+          if (slot(saved[0])>right) break;
+          const i=ChanLines.indexOf(rows,saved[0],period);
+          if (i<0 || rows[i].incomplete || rows[i].partial) continue;
+          const [date,high,low,macd_hist,macd_dif]=saved;
+          rows[i]={...rows[i],date,high,low,macd_hist,macd_dif,macd_pending:false};
         }
       }
       // 冻结时仍未完成的柱不能用后来收盘的状态确认。只标记已揭示的交集，
@@ -83,22 +148,28 @@
           const savedBars=config.frozenBars || config.frozenMinutes;
           const frozen=new Map(savedBars?.map(row=>[slot(row[0]),row]));
           for (let i=end;i>=0 && slot(rows[i].date)>=from;i--) {
+            const partial=rows[i].partial;
             const row=rows[i]={...rows[i],partial:true};
             const saved=frozen.get(slot(row.date));
             if (saved) {
+              // 同一槽内订阅预判可能快于原生行情。任一侧进度未知时先沿用本帧行情，等正式柱。
+              if (partial && period.endsWith('m') && (!row.through || !saved[5] || saved[5]>row.through)) {
+                row.deferredFrozen=true;
+                continue;
+              }
               const [date,high,low,macd_hist,macd_dif,through]=saved;
               Object.assign(row,{date,high,low,macd_hist,macd_dif,through,macd_pending:false});
             }
           }
           // 冻结时指标尚未到达。即使截取时已经同步，也不补写旧线或影响同图跟踪线。
-          if (config.macdPending && slot(rows[end].date)===until)
+          if (config.macdPending && !rows[end].deferredFrozen && slot(rows[end].date)===until)
             Object.assign(rows[end],{macd_pending:true,macd_hist:null,macd_dif:null});
         }
       }
-      const v=ChanLines.view(ChanLines.settings(config),rows,period,rows.at(-1).partial,false,doc);
+      const v=ChanLines.view(ChanLines.settings(config),rows,period,rows.at(-1).partial,false,doc,config.frozenJoins);
       if (v) {
-        v.map=i=>i-past.length;
-        v.pivotAt=rect=>pivotAt(rect,rows,config);
+        v.map=i=>timeline.chartAt(i)-past.length;
+        v.pivotAt=rect=>pivotAt(rect,rows,config,timeline);
         v.frozen=!!config.until;
         ChanLines.applyPivots(v,regions);
         views.push(v);

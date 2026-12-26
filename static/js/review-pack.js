@@ -11,7 +11,7 @@
   const fields = ('schema type title name symbol period targetPeriod capturedAt adjust volumeUnit amountUnit ' +
     'tags notes favorite objects indicators maPeriods bollParams macdParams logScale padding view startAt attempts ' +
     'practiceMode startBlind blindUntil timestamp_phase timestamp_phases trading_sessions warmupCloses ' +
-    'start end incomplete finalBar warm length tail chanLines chanMode').split(' ');
+    'start end incomplete finalBar warm length tail chanLines chanMode chanVersion').split(' ');
   const text = (value,n) => typeof value === 'string' && value.length <= n;
   const record = v => v !== null && typeof v === 'object' && !Array.isArray(v);
   const integer = (v,lo,hi) => Number.isInteger(v) && v>=lo && v<=hi;
@@ -92,6 +92,44 @@
     }
   }
 
+  function checkFrozenContext(line,period) {
+    const invalid='缠论冻结上下文无效', minute=period?.endsWith('m');
+    const valid=t=>time(t) && t.length===(minute?16:10);
+    check(valid(line.until) && valid(line.start),invalid);
+    if ('frozenPrefix' in line) {
+      const drawings=typeof module==='object'?require('./drawings.js'):root.Drawings;
+      const slot=t=>drawings.periodBucket(t,period) ?? t;
+      const list=line.frozenPrefix;
+      check(Array.isArray(list) && list.length<=2 && list.every((t,i)=>
+        valid(t) && slot(t)<slot(line.start) && (!i || slot(list[i-1])<slot(t))),invalid);
+    }
+    if ('frozenJoins' in line) {
+      const list=line.frozenJoins;
+      check(minute && Array.isArray(list) && list.length<=100000 && list.every((pair,i)=>
+        Array.isArray(pair) && pair.length===2 && pair.every(valid) &&
+        pair[0]<pair[1] && pair[1]<=line.until && (!i || list[i-1][1]<=pair[0])),invalid);
+    }
+  }
+
+  function checkFrozenOverrides(line,period) {
+    const invalid='缠论已收盘冻结行情无效', rows=line.frozenOverrides;
+    const valid=t=>time(t) && t.length===(period?.endsWith('m')?16:10);
+    check(valid(line.until) && (!line.partialFrom || valid(line.partialFrom)) &&
+      Array.isArray(rows) && integer(rows.length,1,100000),invalid);
+    const drawings=typeof module==='object'?require('./drawings.js'):root.Drawings;
+    const slot=t=>drawings.periodBucket(t,period) ?? t;
+    const end=slot(line.until), partial=line.partialFrom && slot(line.partialFrom);
+    let previous='';
+    for (const row of rows) {
+      check(Array.isArray(row) && row.length===5 && valid(row[0]),invalid);
+      const [date,high,low,hist,dif]=row, key=slot(date);
+      // 可包含起点左侧的预热数据和续播页，不能与冻结时未收盘的范围重叠。
+      check(key>previous && key<=end && (!partial || key<partial) && number(high) && number(low) &&
+        high>=low && [hist,dif].every(v=>v===null || number(v)),invalid);
+      previous=key;
+    }
+  }
+
   function checkChanBoxes(boxes,period) {
     const invalid='缠论逐框设置无效';
     const valid=t=>{
@@ -167,6 +205,7 @@
     const total=doc.length+doc.tail, image=doc.type==='image';
     checkObjects(doc,image);
     if ('chanMode' in doc) check(['off','source','new','old'].includes(doc.chanMode));
+    if ('chanVersion' in doc) check(!image && integer(doc.chanVersion,1,2),'不支持的缠论算法版本');
     if ('chanLines' in doc) {
       check(!image && Array.isArray(doc.chanLines) && doc.chanLines.length<=500);
       for (const line of doc.chanLines) {
@@ -174,9 +213,12 @@
           (line.partialFrom===undefined || (time(line.partialFrom) && time(line.until) && line.partialFrom<=line.until)) &&
           (line.macdPending===undefined || (line.macdPending===true && !!line.partialFrom)) &&
           ['old','new'].includes(line.rule) && Object.keys(line).every(k=>
-            ['start','until','partialFrom','macdPending','missingRanges','frozenGaps','frozenMinutes','frozenBars','rule','color','width','levels','show','boxes'].includes(k)), '缠论折线设置无效');
+            ['start','until','partialFrom','macdPending','missingRanges','frozenGaps','frozenMinutes','frozenBars',
+              'frozenPrefix','frozenJoins','frozenOverrides','rule','color','width','levels','show','boxes'].includes(k)), '缠论折线设置无效');
         if ('boxes' in line) checkChanBoxes(line.boxes,doc.period);
+        if ('frozenPrefix' in line || 'frozenJoins' in line) checkFrozenContext(line,doc.period);
         if ('frozenGaps' in line) checkFrozenGaps(line,doc.period);
+        if ('frozenOverrides' in line) checkFrozenOverrides(line,doc.period);
         if ('frozenBars' in line || 'frozenMinutes' in line) checkFrozenBars(line,doc.period);
         if ('missingRanges' in line) {
           const n=doc.warm+total;
@@ -248,7 +290,9 @@
       doc.localHistory=payload.localHistory;
     }
     validate(doc);
-    check(new Blob([JSON.stringify(doc)]).size<=maxHeader,'批注过多，请拆分稿件');
+    check(new Blob([JSON.stringify(doc)]).size<=maxHeader,doc.chanLines?.length
+      ? '缠论冻结行情和批注超过复盘包容量，请隐藏部分折线后重新截取，或减少批注'
+      : '批注过多，请拆分稿件');
     return doc;
   }
 

@@ -70,6 +70,9 @@ class ChanSyncTest(unittest.TestCase):
     def test_locating_frozen_start_loads_bars_without_changing_snapshot(self):
         self.check("frozenStart")
 
+    def test_relocating_frozen_start_to_warmup_rows_preserves_left_context(self):
+        self.check("frozenStartContext")
+
     def test_same_price_close_and_waiting_for_next_pen_match_full_replay(self):
         self.check("nativeCorrections")
 

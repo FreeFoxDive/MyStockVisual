@@ -127,6 +127,11 @@
     chan.querySelector('[value=source]').disabled=!doc.chanLines?.length || period!==doc.period;
     chan.value=doc.chanMode ?? (doc.chanLines?.length?'source':'off');
     if (chan.value==='source' && period!==doc.period) chan.value='off';
+    const note=$('chan-version-note');
+    note.hidden=blind || privacy || chan.value==='off' || (doc.chanVersion??1)>=ChanAnalysis.VERSION;
+    const message=note.hidden?'':'旧稿按缠论 v'+ChanAnalysis.VERSION+' 重算'+
+      (chan.value==='source'?'，无法恢复当时未保存的冻结行情差异。':'。');
+    if (note.textContent!==message) note.textContent=message;
     if (follow) chart.follow();
     if (!image) {
       view=replay.visible(doc,cursor,period);
@@ -136,7 +141,7 @@
       $('prev').disabled=cursor<=1;
       $('next').disabled=cursor>=total() && exhausted;
     }
-    editor.setContext({period,progress:cursor,practice,blind,image:!!image,
+    editor.setContext({period,progress:cursor,practice,blind,image:!!image,lastBar:!image && view?.bars.at(-1),
       adjust:['none','hfq'].includes(doc.adjust)?doc.adjust:'forward', macd:!!doc.indicators?.macd});
     // 初次打开时，先渲染新行情再装入编辑器，避免用上一份复盘的坐标投影。
     const pivots=editor.pivots(view?.bars.at(-1)?.time,reset?doc.objects:undefined);
@@ -580,7 +585,12 @@
     });
     $('scrub').oninput=()=>{stop();go(+$('scrub').value);};
     $('period').onchange=()=>{stop();period=$('period').value;render(false,true);dirtyNow();};
-    $('chan-mode').onchange=()=>{doc.chanMode=$('chan-mode').value;render();dirtyNow();};
+    $('chan-mode').onchange=()=>{
+      doc.chanMode=$('chan-mode').value;
+      if (!doc.chanLines?.length && doc.chanMode!=='off') doc.chanVersion=ChanAnalysis.VERSION;
+      render();
+      dirtyNow();
+    };
     let debounce;
     $('search').oninput=()=>{clearTimeout(debounce);debounce=setTimeout(action(()=>list()),260);};
     $('kind').onchange=action(()=>list());

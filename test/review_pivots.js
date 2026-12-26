@@ -42,6 +42,7 @@ ChanReview.build=(...args)=>{
 const show=(doc,progress=doc.bars.length,blind=false)=>{
   const ctx={period:doc.period,progress,blind,practice:blind?'p1':''};
   const frame=ReviewReplay.visible(doc,progress,doc.period);
+  ctx.lastBar=frame.bars.at(-1);
   const active=doc.objects.filter(o=>o.type==='pivot' && !o.hidden && editor.canShow(o,ctx,frame.bars.at(-1)?.time));
   chart.set(doc,frame,doc.period,blind,null,true,active);
 };
@@ -108,6 +109,26 @@ async function check(){
       v.result.signals.find(s=>s.unit==='pen' && s.current.number===5)?.confirmedTime);
     assert.deepEqual(proofs(24),[time('11:26'),time('11:27')]);
     assert.deepEqual(proofs(25),n===24?[undefined,undefined]:[time('13:05'),time('13:05')]);
+  }
+  // 截取到 11:27，冻结预判和对应的源框到 11:28。正式槽揭示前不能提前改变参照。
+  const later=time('11:28'), delayed={...frozen,frozenBars:[[...frozen.frozenBars[0].slice(0,5),later]]};
+  const source={...intraday,chanLines:[delayed,tracking],objects:[{id:'late',period:'5m',type:'pivot',
+    progress:24,sourcePivot:true,pivotThrough:later,points:[
+      {time:morning[9].time,index:9,price:11},{time:tail.time,index:26,offset:3,price:13}]}]};
+  const archived=await ReviewPack.importPack(await ReviewPack.exportPack(source));
+  for (const n of [24,25,24]) {
+    const visible=ReviewReplay.visible(archived,n,'5m').bars;
+    const proof=v=>v.result.signals.find(s=>s.unit==='pen' && s.current.number===5)?.confirmedTime;
+    const withTime=build(archived,visible,'5m',[{...pivot,pivotThrough:later}]);
+    assert.deepEqual(withTime.map(proof),n===24?[undefined,undefined]:[later,later]);
+    // 没有单独保存框的时间时，冻结线仍须等待它自己的证据。手工新画的框只依赖当前已见行情。
+    const withoutTime=build(archived,visible,'5m',[pivot]);
+    assert.deepEqual(withoutTime.map(proof),[n===24?undefined:later,time('11:27')]);
+    const [practice]=build(archived,visible,'5m',[{...pivot,sourcePivot:undefined}]);
+    assert.equal(proof(practice),time('11:27'));
+    show(archived,n);
+    assert.equal(regions.length,n===24?0:1);
+    assert.deepEqual(result(),n===24?outside:expected);
   }
   // 11:25 之后的第一格已有合成行情。原图取证不能前移，续播也不能改成正式收盘时刻。
   const raw=morning.slice(0,-1);

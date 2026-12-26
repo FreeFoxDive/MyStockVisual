@@ -477,6 +477,24 @@ const cases={
       ChanDraw.leave();Date.now=clock;global.setTimeout=schedule;global.clearTimeout=cancel;
     }
   },
+  async frozenStartContext() {
+    for (const [oldStart,newStart] of [[3,1],[4,3]]) {
+      const {data,paint,painted}=await starts();
+      paint();openLine();action('relocate');ChanDraw.place(oldStart);ChanDraw.cancel();
+      await flush();paint();
+      ChanDraw.place(newStart);await flush();paint(); // 新建 B，使 A 冻结
+      const original=structuredClone(data.klines);
+      data.klines.at(-1).high=18;
+      panel().onchange({target:{dataset:{select:'line'},value:'0'}});
+      action('relocate');ChanDraw.place(newStart);ChanDraw.cancel();
+      await flush();paint();
+      const old=painted.get('a').v, full=ChanLines.view(old.line,original,'5m',false,false,data);
+      assert.ok(old.frozen);
+      assert.deepEqual(ChanLines.snapshot(old),ChanLines.snapshot(full),'重选预热柱时补充前驱，保留冻结价格');
+      if (newStart===1) assert.equal(price(old),14);
+      ChanDraw.leave();
+    }
+  },
   async frozenStart() {
     const {data,paint,painted,web}=await starts();
     paint();ChanDraw.place(4);paint();await flush();
@@ -917,6 +935,9 @@ const cases={
     const chart=ChanDraw.capture();
     assert.deepEqual(chart[0].previewTimes,[[1,stamp(605),stamp(601)]]);
     assert.deepEqual(chart[1].previewTimes,[[1,stamp(605),stamp(605)],[2,stamp(610),stamp(607)]]);
+    const frozenOnly=capture.payload({bars,offset:0,total:6,symbol,period:'5m',
+      drawings:drawings.slice(0,1),chanLines:chart.slice(0,1)},{start:0,end:5},{draw:true});
+    assert.equal(frozenOnly.objects[0].pivotThrough,stamp(601),'没有跟踪线时也要保留原图框的取证时刻');
     const projected=capture.payload({bars,offset:0,total:6,symbol,period:'5m',drawings,chanLines:chart},
       {start:0,end:5},{draw:true});
     const saved=await ReviewPack.importPack(await ReviewPack.exportPack(projected));

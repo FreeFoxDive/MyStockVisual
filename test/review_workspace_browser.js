@@ -100,7 +100,11 @@
       if (confirmed) check(tip.includes('信号确认于  '+confirmed),action+' / '+tip);
       if (confirmed?.startsWith('第')) check(!/2007-|09:/.test(tip),action+' exposed dates / '+tip);
     };
+    await win.ReviewApp.load({...example,chanVersion:2});
+    check($('chan-version-note').hidden,'current Chan version does not need a migration notice');
     await win.ReviewApp.load(example);
+    check(!$('chan-version-note').hidden && $('chan-version-note').textContent.includes('v2') &&
+      $('chan-version-note').textContent.includes('无法恢复'),'legacy Chan replay warns about unavailable frozen prices');
     checkPivot(true,'captured pivot on initial draw with warmup and reversed time anchors',prices[27].time);
     $('layers').querySelector('.rv-ed-row button[title="隐藏"]').click();
     checkPivot(false,'hide pivot');
@@ -111,9 +115,11 @@
     $('next').click();
     checkPivot(true,'reveal pivot');
     $('privacy').click();
+    check($('chan-version-note').hidden,'hide legacy notice in privacy mode');
     checkPivot(true,'hide identity keeps source pivots','第23根');
     $('privacy').click();
     $('blind').click();
+    check($('chan-version-note').hidden,'hide legacy notice in blind mode');
     $('scrub').value='23';$('scrub').dispatchEvent(new win.Event('input'));
     checkPivot(false,'blind practice cannot read original pivots');
     $('prev').click();
@@ -168,9 +174,18 @@
     const frozenDoc={type:'interval',source:'chart',period:'5m',symbol:'000001.SH',bars:morning,
       chanLines:[{start:morning[0].time,until:tail.time,partialFrom:tail.time,rule:'new',
         frozenBars:[[tail.time,tail.high,tail.low,tail.macd_hist,tail.macd_dif,proof]]}]};
-    await win.ReviewApp.load({...frozenDoc,objects:[{id:'original',type:'pivot',progress:24,
+    const originalPivot={id:'original',type:'pivot',progress:24,
       sourcePivot:true,period:'5m',points:[{time:morning[9].time,index:9,price:12},
-        {time:tail.time,index:23,price:13}]}]});
+        {time:tail.time,index:23,price:13}]};
+    await win.ReviewApp.load({...frozenDoc,incomplete:true,finalBar:tail,
+      bars:morning.slice(0,-1).concat({...tail,through:'2007-06-14 11:25'}),
+      future:[{...prices[24],time:'2007-06-14 13:05'}],objects:[{...originalPivot,pivotThrough:proof}]});
+    for (const n of [24,25,24]) {
+      $('scrub').value=String(n);$('scrub').dispatchEvent(new win.Event('input'));
+      checkPivot(n===25,'same slot preview at '+n,n===25?proof:null,19);
+      check(!!$('layers').querySelector('.rv-ed-row')===(n===25),'same slot pivot layer at '+n);
+    }
+    await win.ReviewApp.load({...frozenDoc,objects:[originalPivot]});
     checkPivot(true,'unmodified source pivot',proof,19);
     gesture('pointerdown',23,13);gesture('pointermove',23,13.5);gesture('pointerup',23,13.5);
     checkPivot(true,'price edit resets original evidence',tail.time,19);

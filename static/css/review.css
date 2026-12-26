@@ -68,6 +68,7 @@ p {color:var(--muted);line-height:1.75}
 #properties {grid-area:props}
 #toolbar {grid-area:tools}
 #work {grid-area:work;display:flex;flex-direction:column;position:relative}
+#chan-version-note {padding:4px 14px;background:var(--tint);color:var(--text);font-size:12px}
 #stage {position:relative;flex:1;min-height:0;touch-action:none;overflow:hidden}
 #chart {position:absolute;inset:0}
 #quote {font:12px/26px ui-monospace,monospace;height:26px;white-space:nowrap;padding:0 14px;overflow:auto;scrollbar-width:none;color:var(--muted)}

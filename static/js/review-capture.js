@@ -114,11 +114,12 @@
     const output = [];
     // 原图末端的留白可能已有连续的分钟合成柱。只把已投影的时间绑定到中枢锚点，
     // 不向复盘行情插入合成柱，纯预测区仍相对最后一个已知槽定位。
-    const slots = new Map(), liveTimes = new Map();
+    const slots = new Map(), liveTimes = new Map(), frozenTimes = new Map();
     if (end === frame.total-1) for (const line of chanLines) {
       for (const [delta,date,through] of line.previewTimes || []) {
         slots.set(end+delta,date);
         if (!line.until) liveTimes.set(date,through);
+        else if (!frozenTimes.has(date) || frozenTimes.get(date)>through) frozenTimes.set(date,through);
       }
     }
     let last = end;
@@ -138,7 +139,8 @@
       if (pivot) {
         copy.sourcePivot = true;
         const date = slots.get(start+progress-1);
-        if (liveTimes.has(date)) copy.pivotThrough = liveTimes.get(date);
+        const through = liveTimes.get(date) ?? frozenTimes.get(date);
+        if (through) copy.pivotThrough = through;
       }
       if (reference) { copy.reference = true; copy.locked = true; }
       // 左裁的锁定中枢仍以可见锚点绘制。判断预热区内的笔时沿用原框宽度，
@@ -191,9 +193,10 @@
     const chanLines = draw ? (frame.chanLines || []).filter(l =>
       slot(l.start) <= slot(end) && (!l.until || slot(l.until) >= slot(start))) : [];
     let low = Math.max(0, a - 249);
+    let index;
     if (chanLines.length) {
       // 周、月 K 线会改标到期内最新交易日。选区、预热与回放统一按所属周期定位。
-      const index = new Map(frame.bars.map((bar,i) => [slot(bar.time), i]));
+      index = new Map(frame.bars.map((bar,i) => [slot(bar.time), i]));
       for (const line of chanLines) {
         const origin = index.get(slot(line.start));
         if (origin == null || a - origin > 4998) throw Error('缠论起点超出复盘预热区，请扩大选区或取消画线图层');
@@ -206,18 +209,31 @@
     if (frame.incomplete && frame.offset + high === frame.total && high > b + 1) high--;
     // 冻结断点只去掉预热区左侧已结束的部分，跨页或尚未读入的时间锚点仍要保留。
     // 只有旧版的下标范围需要按稿件重定位。
-    const base = frame.offset + low;
-    for (const [i,line] of chanLines.entries()) if (line.frozenGaps) {
-      const copy = chanLines[i] = {...line}, first = slot(frame.bars[low].time);
-      copy.frozenGaps = line.frozenGaps.filter(([left,right])=>
-        right ? slot(right)>first : slot(left)>=first);
-      if (!copy.frozenGaps.length) delete copy.frozenGaps;
-    } else if (line.missingRanges) {
+    const base = frame.offset + low, first = chanLines.length && slot(frame.bars[low].time);
+    for (const [i,line] of chanLines.entries()) {
       const copy = chanLines[i] = {...line};
-      copy.missingRanges = line.missingRanges
-        .map(([a,b])=>[Math.max(0,a-base),Math.min(high-low,b-base)])
-        .filter(([a,b])=>a<b);
-      if (!copy.missingRanges.length) delete copy.missingRanges;
+      const boundary = line.frozenPrefix?.length ? slot(line.frozenPrefix[0]) : first;
+      if (line.frozenOverrides) {
+        // 只有原样保存在预热、选区或预读区的收盘柱才可省略。续播重取的槽可能发生更正。
+        copy.frozenOverrides = line.frozenOverrides.filter(([time,h,l,hist,dif])=>{
+          const key=slot(time), j=index.get(key);
+          if (key<boundary) return false;
+          if (j==null || j<low || j>=high || (frame.incomplete && frame.offset+j===frame.total-1)) return true;
+          const bar=frame.bars[j];
+          return bar.high!==h || bar.low!==l || bar.macd_hist!==hist || bar.macd_dif!==dif || bar.macd_pending;
+        });
+        if (!copy.frozenOverrides.length) delete copy.frozenOverrides;
+      }
+      if (line.frozenGaps) {
+        copy.frozenGaps = line.frozenGaps.filter(([left,right])=>
+          right ? slot(right)>boundary : slot(left)>=boundary);
+        if (!copy.frozenGaps.length) delete copy.frozenGaps;
+      } else if (line.missingRanges) {
+        copy.missingRanges = line.missingRanges
+          .map(([a,b])=>[Math.max(0,a-base),Math.min(high-low,b-base)])
+          .filter(([a,b])=>a<b);
+        if (!copy.missingRanges.length) delete copy.missingRanges;
+      }
     }
     const firstDay = frame.bars[low].time.slice(0, 10), lastDay = frame.bars[high - 1].time.slice(0, 10);
     const within = days => days && Object.fromEntries(Object.entries(days)
@@ -228,7 +244,8 @@
       bars: frame.bars.slice(a, b + 1), warmup: frame.bars.slice(low, a),
       warmupCloses: low===0 && a<249 ? frame.warmupCloses?.slice(a-249) : undefined,
       future: frame.bars.slice(b + 1, high), objects: draw ? clipObjects(frame, box, a-low, chanLines) : [],
-      ...(chanLines.length?{chanLines:chanLines.map(({previewTimes,...line})=>line),chanMode:'source'}:{}),
+      ...(chanLines.length?{chanLines:chanLines.map(({previewTimes,...line})=>line),
+        chanMode:'source',chanVersion:ChanAnalysis.VERSION}:{}),
       indicators, maPeriods: frame.maPeriods, bollParams: frame.bollParams, macdParams: frame.macdParams,
       logScale: frame.logScale, timestamp_phase: frame.timestamp_phase,
       timestamp_phases: within(frame.timestamp_phases), trading_sessions: within(frame.trading_sessions),
@@ -596,7 +613,10 @@
     ReviewIO.assertOwner(session.owner);
     const { frame, box, image, flags } = session;
     if (image) return crop(frame, box, $('identity').checked);
-    return { ...payload(frame, box, flags, $('period').value), startBlind: $('blind').checked };
+    const doc = { ...payload(frame, box, flags, $('period').value), startBlind: $('blind').checked };
+    // 超过复盘包头部上限时保留选区并提示，避免先打开一份无法保存的稿件。
+    if (doc.chanLines) ReviewPack.metadata(doc);
+    return doc;
   }
 
   function confirmed() {

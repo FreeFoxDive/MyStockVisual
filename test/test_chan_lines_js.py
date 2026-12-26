@@ -24,6 +24,18 @@ class ChanLinesTest(unittest.TestCase):
     def test_box_settings_survive_capture_pack_and_rewind(self):
         self.check("boxReplay")
 
+    def test_frozen_closed_price_and_macd_corrections_survive_capture_and_rewind(self):
+        self.check("frozenCorrections")
+
+    def test_frozen_replay_preserves_zero_one_or_two_original_predecessors(self):
+        self.check("frozenPrefix")
+
+    def test_frozen_calendar_survives_loss_of_half_day_schedule_but_not_missing_bars(self):
+        self.check("frozenCalendar")
+
+    def test_frozen_calendar_excludes_later_added_auction_and_maps_chart_slots(self):
+        self.check("frozenAuction")
+
     def test_manual_pivots_change_both_directions_and_estimates(self):
         self.check("manualPivots")
 
@@ -80,3 +92,6 @@ class ChanLinesTest(unittest.TestCase):
 
     def test_drill_adjust_and_return(self):
         self.check("drill")
+
+    def test_same_minute_slot_waits_for_frozen_observation_time_and_rewinds(self):
+        self.check("frozenMinuteProgress")

@@ -181,6 +181,130 @@ const cases={
       {[key]:{color:'red;'}},{[key]:{hidden:true,extra:1}},{[key.replace('09:32','09:99')]:{hidden:true}}])
       assert.throws(()=>ReviewPack.metadata({...doc,chanLines:[{...valid,boxes}]}),/缠论/);
   },
+  async frozenPrefix(){
+    const capture=require('../static/js/review-capture.js'), period='1m';
+    const data=sample().map((b,i)=>({...b,
+      date:new Date(Date.UTC(2026,5,1,9,31+i)).toISOString().slice(0,16).replace('T',' ')}));
+    for (const [origin,savedLeft,chartLeft] of [[1,0,1],[1,1,0],[2,0,2],[2,0,1],[2,1,0]]) {
+      const l=ChanLines.create('a',data[origin].date,'forward',0);
+      const original=ChanLines.view(l,data.slice(savedLeft),period);
+      const frame=await captureFrozenFrame(data.slice(chartLeft),l,ChanLines.snapshot(original));
+      const doc=capture.payload(frame,{start:origin-chartLeft,end:frame.total-1},{draw:true,macd:true});
+      const pack=await ReviewPack.importPack(await ReviewPack.exportPack(doc));
+      for (const n of [pack.bars.length,1,pack.bars.length]) {
+        const [v,active]=ChanReview.build(pack,ReviewReplay.visible(pack,n,period).bars,period);
+        const expected=ChanLines.view(l,data.slice(savedLeft,origin+n),period);
+        assert.deepEqual(v.result,expected.result,'冻结线只使用原有的前驱');
+        assert.deepEqual(active.result,ChanLines.view(l,data.slice(chartLeft,origin+n),period).result);
+        assert.equal(v.map(v.result.start),0);
+        assert.equal(v.map(v.pivotAt({anchorAt:n-1}).at),n-1);
+        assert.equal(pack.warmup.length,origin-chartLeft);
+      }
+      const invalid=frozenPrefix=>assert.throws(()=>ReviewPack.metadata({...doc,
+        chanLines:[{...doc.chanLines[0],frozenPrefix}]}),/缠论/);
+      invalid([data[origin].date]); invalid([data[0].date,data[0].date]); invalid('bad');
+    }
+  },
+  async frozenCalendar(){
+    const capture=require('../static/js/review-capture.js'), period='1m',symbol='AAPL.US';
+    const rows=sample().map((b,i)=>({...b,date:new Date(i<25?Date.UTC(2026,10,27,12,36+i)
+      :Date.UTC(2026,10,30,9,31+i-25)).toISOString().slice(0,16).replace('T',' ')}));
+    const l=ChanLines.create('a',rows[1].date,'forward',0);
+    const original=ChanLines.view(l,rows,period,false,false,{symbol,period,trading_sessions:{'2026-11-27':[[570,780]]}});
+    assert.equal(original.result.centers[0].confirmed,true);
+    const frame=await captureFrozenFrame(rows,l,ChanLines.snapshot(original));
+    const doc=capture.payload({...frame,symbol},{start:0,end:50},{draw:true});
+    const pack=await ReviewPack.importPack(await ReviewPack.exportPack(doc));
+    const [frozen,active]=ChanReview.build(pack,pack.bars,period);
+    assert.deepEqual(frozen.result,original.result);
+    assert.deepEqual(active.result.gaps,[{at:25,skip:false}]);
+    // 若跨日接缝或盘中实际少了一槽，不能沿用另一对柱的连续性。
+    for (const k of [12,24,25]) {
+      const [missing]=ChanReview.build(pack,pack.bars.filter((_,i)=>i!==k),period);
+      assert.deepEqual(missing.result.gaps,[{at:k,skip:false}]);
+    }
+    const a=rows[24].date,b=rows[25].date;
+    for (const bad of [true,[[b,a]],[[a,b],[a,b]],[[a]],[[a,'2026-12-01 10:00']]])
+      assert.throws(()=>ReviewPack.metadata({...doc,chanLines:[{...doc.chanLines[0],frozenJoins:bad}]}),/缠论/);
+  },
+  async frozenAuction(){
+    const capture=require('../static/js/review-capture.js'), period='1m';
+    const rows=sample().map((b,i)=>({...b,date:new Date(i<25?Date.UTC(2026,2,9,14,36+i)
+      :Date.UTC(2026,2,10,9,31+i-25)).toISOString().slice(0,16).replace('T',' ')}));
+    const l=ChanLines.create('a',rows[1].date,'forward',0);
+    const original=ChanLines.view(l,rows,period);
+    const actual=rows.slice();
+    actual.splice(25,0,{...rows[25],date:'2026-03-10 09:30',high:30});
+    const frame=await captureFrozenFrame(actual,l,ChanLines.snapshot(original));
+    const doc=capture.payload(frame,{start:0,end:51},{draw:true});
+    const pack=await ReviewPack.importPack(await ReviewPack.exportPack(doc));
+    for (const n of [25,26,27,52,26,52]) {
+      const [v,active]=ChanReview.build(pack,pack.bars.slice(0,n),period);
+      assert.deepEqual(v.result,ChanLines.view(l,rows.slice(0,n>25?n-1:n),period).result);
+      assert.equal(active.bars.length,n);
+      assert.equal(v.map(24),24);
+      if (n>26) {
+        assert.equal(v.map(25),26);
+        assert.equal(v.pivotAt({anchorAt:26}).at,25);
+      }
+    }
+    const [missing]=ChanReview.build(pack,pack.bars.filter((_,i)=>i!==26),period);
+    assert.deepEqual(missing.result.gaps,[{at:25,skip:false}]);
+  },
+  async frozenCorrections(){
+    const period='1m', data=sample().map((b,i)=>({...b,
+      date:new Date(Date.UTC(2026,2,9,9,31+i)).toISOString().slice(0,16).replace('T',' ')}));
+    const l=ChanLines.create('a',data[1].date,'forward',0);
+    data[0].macd_dif=null;
+    const revised=structuredClone(data);
+    revised[0].macd_dif=2;  // 起点前的预热数据
+    revised[13].macd_hist=null;
+    revised[21].high=16;   // 09:52 更正，原已确认的 11–16 中枢消失
+    const original=ChanLines.view(l,data,period), snap=ChanLines.snapshot(original);
+    assert.deepEqual(original.result.centers.map(z=>[z.low,z.high,z.confirmed]),[[11,16,true]]);
+    assert.equal(ChanLines.view(l,revised,period).result.centers.length,0);
+    const capture=require('../static/js/review-capture.js');
+    const frame=await captureFrozenFrame(revised,l,snap);
+    const doc=capture.payload(frame,{start:8,end:50},{draw:true,macd:true});
+    const [{frozenOverrides,...config},active]=doc.chanLines;
+    assert.deepEqual(frozenOverrides,[0,13,21].map(i=>snap.rows[i]));
+    assert.ok(!active.frozenOverrides && !config.partialFrom);
+    const local=await ReviewPack.restore(ReviewPack.metadata(doc),[...ReviewPack.blocks(doc)]);
+    const pack=await ReviewPack.importPack(await ReviewPack.exportPack(doc));
+    for (const d of [doc,local,pack]) {
+      assert.equal(d.chanVersion,2);
+      for (const count of [43,6,13,14,43]) {
+        const visible=ReviewReplay.visible(d,count,period).bars;
+        const [old,live]=ChanReview.build(d,visible,period);
+        assert.deepEqual(old.result,ChanLines.view(l,data.slice(0,8+count),period).result);
+        assert.deepEqual(live.result,ChanLines.view(l,revised.slice(0,8+count),period).result);
+        assert.equal(old.bars[0].macd_dif,null);
+        assert.equal(live.bars[0].macd_dif,2);
+        assert.equal(old.bars.length,8+count);
+      }
+      assert.equal(d.bars[13].high,16,'不改原稿');
+    }
+    const incomplete=doc.bars.slice(0,14);
+    incomplete[13]={...incomplete[13],partial:true};
+    assert.equal(ChanReview.build(doc,incomplete,period)[0].bars.at(-1).high,16,'不能提前读完整收盘柱');
+    const future=[...frozenOverrides[2]];
+    Object.defineProperty(future,1,{get(){throw Error('读到未揭示的价格');}});
+    ChanReview.build({...doc,chanLines:[{...config,frozenOverrides:[future]}]},doc.bars.slice(0,13),period);
+    const {chanVersion,...legacy}=doc;
+    const prior=await ReviewPack.importPack(await ReviewPack.exportPack({...legacy,chanLines:[config]}));
+    assert.equal(prior.chanVersion,undefined);
+    assert.equal(ChanReview.build(prior,prior.bars,period)[0].result.centers.length,0);
+    const [a,b]=frozenOverrides, invalid=line=>assert.throws(()=>ReviewPack.metadata({...doc,chanLines:[line]}),/缠论/);
+    for (const bad of [[],[a,a],[b,a],[[...b,0]],[['bad',1,1,null,null]],[[b[0],1,2,null,null]],
+      [[b[0],1,1,NaN,null]],[['2026-03-09 10:22',1,1,null,null]]]) invalid({...config,frozenOverrides:bad});
+    invalid({...active,frozenOverrides});
+    invalid({...config,partialFrom:b[0],frozenOverrides});
+    for (const version of [0,'2',3]) assert.throws(()=>ReviewPack.metadata({...doc,chanVersion:version}),/缠论/);
+    const huge=Array.from({length:20000},(_,i)=>[
+      new Date(Date.UTC(2026,2,9,9,31+i)).toISOString().slice(0,16).replace('T',' '),12.1,11,0.123456,0.654321]);
+    assert.throws(()=>ReviewPack.metadata({...doc,chanLines:[{...config,frozenOverrides:huge,
+      until:huge.at(-1)[0]}]}),/超过复盘包容量/);
+  },
   manualPivots(){
     // 第 5 笔高于第 1 笔、低于第 3 笔。参照变化应使面积与 DIF 结论一起改变。
     for (const d of [1,-1]) {
@@ -333,7 +457,7 @@ const cases={
     assert.match(plain(34),/Δ \+0\.151/);
     assert.match(plain(2),/无参照/);
     assert.match(plain(47),/底背离 · DIF/);
-    assert.doesNotMatch(plain(47),/基础中枢/);
+    assert.match(plain(47),/基础中枢 1 · 已确认 · 待回试[\s\S]*笔12 回试段/);
     const html=ChanTooltip.format([v],11);
     assert.match(html,/class="bar-tip-section ch-tip"/);
     assert.match(html,/ch-line signal/);
@@ -660,16 +784,39 @@ const cases={
     });
     const rows=data.map(({time,...b})=>({date:time,...b}));
     const period='1m',l=ChanLines.create('a',rows[0].date,'forward',0);
-    const original=ChanLines.view(l,rows.filter((_,i)=>i!==571),period);
-    assert.equal(original.result.pens.length,5);
-    const frame=await captureFrozenFrame(rows,l,ChanLines.snapshot(original));
+    // 截取时全图和冻结线完全相同，但 533 之后不在稿件内。续播时行情源会更正历史。
+    const before=ChanLines.view(l,rows,period);
+    const same=await captureFrozenFrame(rows,l,ChanLines.snapshot(before));
     const capture=require('../static/js/review-capture.js');
     const roundtrip=async doc=>ReviewPack.importPack(await ReviewPack.exportPack(doc));
+    const paged=await roundtrip(capture.payload(same,{start:0,end:20},{draw:true,macd:true}));
+    const views=(d,n)=>ChanReview.build(d,ReviewReplay.visible(d,n,period).bars,period);
+    const changes=structuredClone(data);
+    changes[573].high=30; changes[570].macd_dif=42;
+    ReviewReplay.applyPage(paged,{bars:changes.slice(533)});
+    for (const d of [paged,await roundtrip(paged)]) {
+      const [saved,tracking]=views(d,605);
+      assert.deepEqual(saved.result,before.result);
+      assert.equal(saved.bars[570].macd_dif,0);
+      assert.equal(tracking.bars[570].macd_dif,42);
+      assert.equal(tracking.result.pens[2].end.p,30);
+      assert.equal(views(d,533)[0].bars.length,533);
+    }
+    // 被排除的未收盘尾柱在续播时也会重新读取。
+    const skippedTail=await roundtrip(capture.payload({...same,incomplete:true},{start:0,end:600},{draw:true}));
+    assert.equal(skippedTail.future.length,3);
+    ReviewReplay.applyPage(skippedTail,{bars:[{...data.at(-1),high:31}]});
+    assert.deepEqual(views(skippedTail,605).map(v=>v.bars.at(-1).high),[data.at(-1).high,31]);
+    const frozenRows=rows.map((b,i)=>i===12 || i===570 ? {...b,macd_dif:42} : b);
+    const original=ChanLines.view(l,frozenRows.filter((_,i)=>i!==571),period);
+    assert.equal(original.result.pens.length,5);
+    const frame=await captureFrozenFrame(rows,l,ChanLines.snapshot(original));
     const doc=await roundtrip(capture.payload(frame,{start:0,end:20},{draw:true,macd:true}));
     assert.equal(doc.future.length,512);
     ReviewReplay.applyPage(doc,{bars:data.slice(533)});
-    const views=(d,n)=>ChanReview.build(d,ReviewReplay.visible(d,n,period).bars,period);
     const [frozen,live]=views(doc,605);
+    assert.equal(frozen.bars[570].macd_dif,42,'预读区之外的冻结差异应在续播时恢复');
+    assert.equal(live.bars[570].macd_dif,0);
     assert.equal(frozen.result.pens.length,5);
     assert.equal(live.result.pens.length,6);
     assert.deepEqual(frozen.result.gaps,[{at:571,skip:true}]);
@@ -693,8 +840,11 @@ const cases={
     assert.deepEqual(skipped(partial,532),[531]);
     assert.ok(!partial.future.some(b=>b.incomplete || b.gapBefore));
     // 预热区被截断后，单点跟随新下标，开区间落在预热区之前，只保留相交部分。
-    const anchored={...config,start:time(355),frozenGaps:[[time(12)],[time(352),time(355)],...gaps]};
+    // 旧稿没有起点前驱记录，模拟重定位时不能移植原起点（第 0 根）的空前驱列表。
+    const {frozenPrefix,...legacyConfig}=config;
+    const anchored={...legacyConfig,start:time(355),frozenGaps:[[time(12)],[time(352),time(355)],...gaps]};
     const clipped=capture.payload({...frame,chanLines:[anchored]},{start:602,end:604},{draw:true});
+    assert.deepEqual(clipped.chanLines[0].frozenOverrides.map(r=>r[0]),[time(570)]);
     assert.deepEqual(clipped.chanLines[0].frozenGaps,anchored.frozenGaps.slice(1));
     assert.deepEqual(skipped(await roundtrip(clipped),3),[0,1,178,179,180,181,182,218]);
     // 原图仍未补入任何柱时，断点不能吞掉实际柱。
@@ -764,12 +914,15 @@ const cases={
     ]) {
       const times=labels.map(s=>'2026-'+s);
       const data=actual.map(s=>({time:'2026-'+s,open:10,low:9,high:12,close:11}));
-      const config={start:times[0],until:times[4],rule:'new',
+      const config={start:times[0],until:times[4],rule:'new',frozenOverrides:[[times[0],13,9,null,.2]],
         frozenGaps:[[times[0],times[2]],[times[3]]]};
       const frame={symbol:'600001.SH',period,bars:data,offset:0,total:5,chanLines:[config],drawings:[]};
       const doc=capture.payload(frame,{start:0,end:4},{draw:true});
       const restored=await ReviewPack.importPack(await ReviewPack.exportPack(doc));
       const [v]=ChanReview.build(restored,restored.bars,period);
+      assert.deepEqual([v.bars[0].date,v.bars[0].high,v.bars[0].macd_dif],[times[0],13,.2]);
+      const duplicate={...config,frozenOverrides:[...config.frozenOverrides,[data[0].time,14,9,null,.2]]};
+      assert.throws(()=>ReviewPack.metadata({...doc,chanLines:[duplicate]}),/缠论/);
       assert.deepEqual(v.result.gaps,[{at:1,skip:true},{at:3,skip:true}]);
       for (const i of [0,2,4]) assert.ok(!v.bars[i].incomplete);
       const sameBucket=[[times[0],data[0].time]];
@@ -887,6 +1040,48 @@ const cases={
       const blind=ChanTooltip.format(views,i,{plain:true,blind:true});
       assert.match(blind,/→ 第7根 15/);
       assert.doesNotMatch(blind,/2026-|10:/);
+    }
+  },
+  async frozenMinuteProgress(){
+    const stamp=n=>new Date(Date.UTC(2026,2,9,9,n)).toISOString().slice(0,16).replace('T',' ');
+    const period='5m', symbol='600001.SH';
+    const read=(doc,n)=>ChanReview.build(doc,ReviewReplay.visible(doc,n,period).bars,period);
+    for (const phase of ['start','end']) {
+      const bars=[11,10,11,12,13,14,15].map((p,i)=>({time:stamp((phase==='start'?30:35)+5*i),
+        open:p,close:p,low:p,high:p,macd_hist:1,macd_dif:2}));
+      const tail=bars.at(-1);
+      tail.through=stamp(61);
+      const live={start:bars[0].time,rule:'new'}, frozen={...live,until:tail.time,partialFrom:tail.time};
+      const saved=[tail.time,22,15,101,102,stamp(63)];
+      const doc={type:'interval',source:'chart',symbol,period,timestamp_phase:phase,bars,
+        incomplete:true,chanMode:'source',chanVersion:2};
+      for (const field of ['frozenBars','frozenMinutes']) {
+        const packed=await ReviewPack.importPack(await ReviewPack.exportPack({...doc,
+          chanLines:[{...frozen,[field]:[saved]},live]}));
+        const {through,...finalBar}=tail;
+        ReviewReplay.applyPage(packed,{finalBar:{...finalBar,high:24},
+          bars:[{...finalBar,time:stamp(phase==='start'?65:70)}]});
+        for (const n of [7,8,7]) {
+          const [old,active]=read(packed,n);
+          const b=old.bars[6];
+          assert.deepEqual([b.high,b.macd_hist,b.macd_dif,b.through],n===7?[15,1,2,through]:[22,101,102,stamp(63)]);
+          assert.equal(active.bars[6].high,n===7?15:24);
+          assert.ok(b.partial);
+          const tip=ChanTooltip.format([old],6,{plain:true,blind:true});
+          assert.match(tip,n===7?/→ 第7根 15/:/→ 第7根 22/);
+          assert.doesNotMatch(tip,/2026-|10:/);
+        }
+      }
+      // 同槽实际进度已追平就可采用冻结值。任一方缺少截止时间时需等待正式柱。
+      const price=(raw,copy)=>read({...doc,bars:bars.slice(0,-1).concat(raw),
+        chanLines:[{...frozen,frozenBars:[copy]}]},7)[0].bars[6].high;
+      assert.equal(price({...tail,through:stamp(63)},saved),22);
+      assert.equal(price({...tail,through:stamp(64)},saved),22);
+      assert.equal(price({...tail,through:undefined},saved),15);
+      assert.equal(price(tail,saved.slice(0,5)),15);
+      const guarded=[...saved];
+      Object.defineProperty(guarded,1,{get(){throw Error('不能读取未揭示的冻结价格');}});
+      assert.equal(price(tail,guarded),15);
     }
   },
   async sync(){

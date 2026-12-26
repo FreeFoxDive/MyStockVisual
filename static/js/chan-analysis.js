@@ -7,7 +7,7 @@
 })(globalThis, function () {
   'use strict';
 
-  const VERSION = 1;
+  const VERSION = 2;
   const finite = Number.isFinite;
   const intersects = (a, b) => a.low <= b.high && b.low <= a.high;
   const direction = (a, b) => b.high > a.high && b.low > a.low ? 1
@@ -188,6 +188,8 @@
   // 检验峰/谷 e 两侧的反向笔。gap 时另建反向特征序列，不能把缺口回补当确认。
   function inspectTurn(pens, e, left) {
     const peak = pens[e], d = peak.dir, first = pens[e + 1];
+    // 分界两侧可包含（方向为 0），但不能把连续上升的三个元素当成底，反之亦然。
+    const validLeft = direction(left, first) !== -d;
     const gap = !intersects(left, first);
     const boundary = d > 0 ? left.high : left.low;
     const second = [];
@@ -196,31 +198,38 @@
       breakAt: broken ? crossingAt(first, boundary, true) : null, reverseFeatures: [] };
     for (let j = e + 2; j < pens.length; j++) {
       const pen = pens[j];
+      let at;
       if (pen.dir === d) {
-        // 新极值先出现，原候选转折作废。相同价位遵守最晚优先。
-        if (d * (pen.end.p - peak.end.p) >= 0) return { next: j };
         if (gap && !reverse) {
           appendFeature(second, pen, -d);
           const n = second.length;
           if (n >= 3 && second[n - 2].dir === -d && second[n - 1].dir === d) {
+            const middle = second[n - 2];
+            at = crossingAt(pen, d > 0 ? middle.high : middle.low, false);
             reverse = true;
             evidence.reverseFeatures = second.slice(-3).map(x => x.to);
           }
         }
+        // 同一笔可先确认反向分型，再因同类极值替换而越过原峰谷。按两次
+        // 越界的首个已确认落点排序，只有反向证据严格在先才保留原转折。
+        if (d * (pen.end.p - peak.end.p) >= 0 &&
+            !(fx && at != null && at < crossingAt(pen, peak.end.p, true))) return { next: j };
       } else {
         if (!broken && (d === 1 ? pen.low <= left.high : pen.high >= left.low)) {
           broken = true;
           evidence.breakAt = crossingAt(pen, boundary, true);
         }
         // 第三笔若缩在第一笔内，须等待真正越过第一笔终点。合并不能制造越界。
-        if (!fx && d * (pen.end.p - first.end.p) < 0) {
+        if (!fx && validLeft && direction(first, pen) === -d) {
           fx = true;
+          at = crossingAt(pen, first.end.p, false);
+          evidence.nextPeak = j;
           evidence.features.push(pen.number);
         }
       }
       evidence.candidate = broken || fx;
       if (fx && (!gap || reverse)) {
-        evidence.confirmedAt = gap ? pen.confirmedAt : crossingAt(pen, first.end.p, false);
+        evidence.confirmedAt = at;
         return evidence;
       }
     }
@@ -241,7 +250,7 @@
         }
         if (p.dir !== d && d * (p.end.p - first.start.p) <= 0) {
           // 先反穿了起点。换用原首笔终点作新的起点，原笔仍保留给笔图层。
-          knownAt = Math.max(knownAt, p.confirmedAt ?? Infinity);
+          knownAt = Math.max(knownAt, crossingAt(p, first.start.p, true) ?? Infinity);
           s++;
           restart = true;
           break;
@@ -256,13 +265,13 @@
     const segments = [];
     const seed = initialSegment(pens);
     if (!seed) return segments;
-    let s = seed.start, priorAt = seed.knownAt;
+    let s = seed.start, priorAt = seed.knownAt, peak = seed.peak;
     while (s + 2 < pens.length) {
       // 仅在同一价位相切且第三笔止于第一笔起点时没有段方向（第 78 课）。
       if (!commonRange(pens[s], pens[s + 1], pens[s + 2]) ||
           pens[s].dir * (pens[s + 2].end.p - pens[s].start.p) <= 0) { s++; continue; }
       const d = pens[s].dir, left = [];
-      let e = segments.length ? s + 2 : seed.peak, used = s - 1, evidence = {};
+      let e = peak, used = s - 1, evidence = {};
       while (e + 1 < pens.length) {
         for (let j = used + 2; j < e; j += 2) appendFeature(left, pens[j], d);
         used = e - 1;
@@ -277,10 +286,12 @@
         line.high = Math.max(line.high, pens[j].high);
         line.low = Math.min(line.low, pens[j].low);
       }
+      // 先成反向分型、后确认主分型时，末笔继续延伸才回补的缺口不属于原段证据。
+      const breakAt = at != null && evidence.breakAt > at ? null : evidence.breakAt ?? null;
       Object.assign(line, {
         firstPen: s + 1, lastPen: e + 1, candidate: !line.confirmed && !!evidence.candidate,
         gap: !!evidence.gap, features: evidence.features || [],
-        reverseFeatures: evidence.reverseFeatures || [], breakAt: evidence.breakAt ?? null,
+        reverseFeatures: evidence.reverseFeatures || [], breakAt,
       });
       line.reason = line.confirmed
         ? (line.gap ? '有缺口，反向特征序列分型已确认' : '无缺口，反向笔构成特征序列分型')
@@ -291,6 +302,9 @@
       if (!line.confirmed) break;
       priorAt = at;
       s = e + 1;
+      // 前段的反向特征序列已找到首次突破首笔的那一笔。下一段从该极值
+      // 开始找转折，跳过尚未突破的内缩第三笔，避免在同一段内提前切段。
+      peak = evidence.nextPeak;
     }
     return segments;
   }
@@ -308,22 +322,43 @@
 
   function addMembers(z, units, pens) {
     z.penRelations = [];
+    z.retestRelations = [];
     const first = z.formingUnits[0], third = z.formingUnits[2];
     const end = z.exit ?? last(z.extensions) ?? third;
-    for (let n = z.entry ?? first; n <= end; n++) {
+    function append(rows, n, role, memberAt) {
       const u = units[n - 1];
-      const role = n === z.entry ? '进入段' : n === z.exit ? '离开段' : n <= third ? '构成段' : '延伸段';
-      // 延伸在所属段确认时生效。离开段在回试确认前也可能暂时算作延伸。
-      const memberAt = n <= third ? z.confirmedAt : u.confirmedAt;
       for (let k = u.firstPen ?? n; k <= (u.lastPen ?? n); k++) {
-        z.penRelations.push({ number: k, role, memberAt, relation: priceRelation(pens[k - 1], z) });
+        rows.push({ number: k, role, memberAt, relation: priceRelation(pens[k - 1], z) });
       }
     }
+    for (let n = z.entry ?? first; n <= end; n++) {
+      // 第三段可以突破，但永远是本枢构成段。笔参照沿用待回试时的临时归属。
+      const role = n === z.entry ? '进入段' : n <= third ? '构成段' : n === z.exit ? '离开段' : '延伸段';
+      append(z.penRelations, n, role, n <= third ? z.confirmedAt : Math.max(z.confirmedAt, units[n-1].confirmedAt));
+    }
+    // 回试是突破的证据，不能仅凭它让这些笔入枢。回试失败时另有正式的延伸归属。
+    if (z.retest) append(z.retestRelations, z.retest, '回试段', z.retestAt);
   }
 
-  function leaves(zone, out, retest) {
-    return retest?.confirmed && out.confirmed && retest.dir === -out.dir &&
-      (out.dir > 0 ? retest.low > zone.high : retest.high < zone.low);
+  function checkBreakout(z, out, next) {
+    const d = out.dir;
+    if (!(d > 0 ? out.end.p > z.high : d < 0 && out.end.p < z.low)) return;
+    const test = next?.dir === -d ? next : null;
+    z.breakout = out.number;
+    z.breakoutDir = d;
+    z.breakoutPrice = out.end.p;
+    z.breakoutAt = Math.max(z.confirmedAt, out.confirmedAt);
+    z.retest = test?.number ?? null;
+    z.retestPrice = test ? (d > 0 ? test.low : test.high) : null;
+    z.retestAt = test?.confirmed ? Math.max(z.breakoutAt, test.confirmedAt) : null;
+    if (!next?.confirmed) {
+      z.state = 'pendingRetest';
+      z.pendingReason = (d > 0 ? '向上突破，等待回试确认' : '向下突破，等待回试确认');
+    } else if (test && (d > 0 ? test.low > z.high : test.high < z.low)) {
+      z.state = 'departed';
+      z.exit = out.number;
+      z.exitAt = z.retestAt;
+    }
   }
 
   // 先判两个同级中枢的核心分离，再判 Z 走势波动范围。触及也构成扩张证据。
@@ -364,109 +399,159 @@
 
   function scanCenters(units, pens, level) {
     const centers = [];
+    const connected = u => level === 1 || u?.joins;
     let i = 0, entry = null;
     while (i + 2 < units.length) {
       const a = units[i], b = units[i + 1], c = units[i + 2];
       // 每组三段自身必须连续。禁止把无扩张关系的两个下级中枢拼在一起。
-      const core = level > 1 && (!b.joins || !c.joins) ? null : commonRange(a, b, c);
+      const core = connected(b) && connected(c) ? commonRange(a, b, c) : null;
       if (!core) { i++; entry = null; continue; }
+      const prev = last(centers);
       const confirmed = a.confirmed && b.confirmed && c.confirmed;
-      const at = confirmed ? Math.max(a.confirmedAt, b.confirmedAt, c.confirmedAt) : null;
+      const at = confirmed ? Math.max(a.confirmedAt, b.confirmedAt, c.confirmedAt, entry ? prev.exitAt : -1) : null;
       const z = {
         ...core, level, number: centers.length + 1, confirmed, confirmedAt: at,
+        state: confirmed ? 'confirmed' : 'forming', pendingReason: null,
         from: a.start.i, to: c.end.i, entry, exit: null, retest: null,
-        formingUnits: [a.number, b.number, c.number], extensions: [],
+        formingUnits: [a.number, b.number, c.number], extensions: [], extensionAt: [],
         outerLow: Math.min(a.low, c.low), outerHigh: Math.max(a.high, c.high),
         reason: '连续三个已完成线段重叠',
       };
-      const prev = last(centers);
-      if (confirmed && prev && expands(prev, z)) z.expansionAt = at;
-      if (!confirmed) z.reason = '第三个构件仍在延伸，中枢待确认';
+      // 只有紧邻的连通区间能扩张。高层重新起组后不得借用断点前的外围。
+      const adjacent = prev && (level === 1 || (entry && connected(a)));
+      if (confirmed && adjacent && expands(prev, z)) z.expansionAt = at;
       if (level > 1) {
         z.sources = [...new Set([a, b, c].flatMap(u => u.sources))];
         z.reason = z.sources.length === 1 ? '同一中枢内连续九个构件分成三组，三组走势重叠'
           : '相邻同级中枢扩张，三个已完成下级走势重叠';
         z.basis = [a, b, c].map(u => ({ from: u.start.i, to: u.end.i, low: u.low, high: u.high }));
       }
-      // 离开后反向回试也不回核心，才把离开单独划出。否则仍保留初始核心。
-      let j = i + 3;
+      if (!confirmed) z.reason = z.pendingReason = c.pendingReason || '第三个构件仍在延伸，中枢待确认';
+      // 第三段完成时核心已确定。若其终点在枢外，下一段本身就是第一次回试。
+      let j = i + 2;
       for (; confirmed && j < units.length; j++) {
-        const u = units[j], next = units[j + 1];
-        if (!u.confirmed || (level > 1 && !u.joins)) break;
-        if ((level < 2 || next?.joins) && leaves(z, u, next)) {
-          z.exit = u.number;
-          z.retest = next.number;
-          z.exitAt = next.confirmedAt;
-          break;
-        }
-        if (!intersects(z, u) && !intersects(z, units[j - 1])) break;
+        const u = units[j], next = units[j+1];
+        if (!u.confirmed || !connected(u) || !intersects(z, u)) break;
+        checkBreakout(z, u, connected(next) ? next : null);
+        if (z.exit) break;
+        if (u === c) continue;
+        const pending = z.state === 'pendingRetest';
+        if (!pending) z.state = 'extending';
+        // 暂列延伸只供笔参照和候选展示，正式升级与外围必须等待回试。
+        // 上级相邻组的首尾方向可能相同。即使后组不构成反向回试，
+        // 排除“下一组回试不回枢”也要等它确认，不能回填到突破时。
+        const memberAt = pending ? null : Math.max(at, u.confirmedAt,
+          z.breakout === u.number ? next.confirmedAt : -1);
         z.extensions.push(u.number);
+        z.extensionAt.push(memberAt);
         z.to = u.end.i;
-        if (u.dir === a.dir) {
+        if (!pending && u.dir === a.dir) {
           z.outerLow = Math.min(z.outerLow, u.low);
           z.outerHigh = Math.max(z.outerHigh, u.high);
-          if (prev && expands(prev, z)) z.expansionAt ??= u.confirmedAt;
+          if (adjacent && expands(prev, z)) z.expansionAt ??= memberAt;
         }
       }
       if (z.expansionAt != null) {
         z.expandsFrom = prev.number;
+        z.expansionPending = true;
         z.reason += '，与前枢核心分离、外围波动相交';
       }
       addMembers(z, units, pens);
       centers.push(z);
       // 仅明确的上个中枢离开段可兼做下一个中枢的独立进入段，不能假设首段有此前提。
       entry = z.exit;
-      i = entry ? j + 1 : j;
+      i = entry ? j + 1 : Math.max(i + 3, j);
     }
     return centers;
   }
 
-  // 在形成/延伸区间内按时间组成无重用的完整下级走势。上一级取各组的整个
-  // 价格区间，不能直接取两个框的并集或九段交集。扩张也须三组完整走势。
+  // 扩张可能到后枢的某次延伸才出现。先按当时的独立分组判定，如果已经成枢，
+  // 保留这些分组及其时间。否则才把连接走势计入后组，沿连续链传递证据下限。
+  function bridgeExpansion(result, start, units, from, z) {
+    let end = start + 1;
+    while (end < result.length && result[end].joins) end++;
+    for (let i = start + 2; i < end; i++) {
+      const c = result[i];
+      if (!c.confirmed || c.confirmedAt >= z.expansionAt) break;
+      if (commonRange(result[i-2], result[i-1], c)) {
+        z.expansionPending = false;
+        z.reason += '，扩张证据晚于独立成枢，保留原分组';
+        return;
+      }
+    }
+    const u = result[start];
+    u.joins = true;
+    u.start = units[from].start;
+    u.firstPen = units[from].firstPen;
+    u.dir = Math.sign(u.end.p - u.start.p);
+    for (let k = from; k < z.formingUnits[0] - 1; k++) {
+      u.high = Math.max(u.high, units[k].high);
+      u.low = Math.min(u.low, units[k].low);
+    }
+    const knownAt = Math.max(z.expansionAt, result[start-1].confirmedAt);
+    for (let i = start; i < end; i++) {
+      if (result[i].confirmed) result[i].confirmedAt = Math.max(knownAt, result[i].confirmedAt);
+    }
+  }
+
+  // 同一组只使用一次。上一级取各组的整个价格区间，不能直接取两个框的并集或九段交集。
   function higherUnits(units, centers) {
     const result = [];
     let previousEnd = -1;
     for (const z of centers) {
       if (!z.confirmed) continue;
       const first = z.formingUnits[0] - 1, limit = last(z.extensions) ?? z.formingUnits[2];
+      const start = result.length, from = previousEnd + 1;
+      const expansion = previousEnd >= 0 && z.expandsFrom != null && last(result)?.sources[0] === z.expandsFrom;
       let j = first;
       while (j + 3 <= limit) {
         const a = units[j], b = units[j + 1], c = units[j + 2];
         // 各段都触及原枢，连续三段仍可能互无交集。后移重试，同时切断向后组和下一中枢的连接。
         if (!commonRange(a, b, c)) { previousEnd = -1; j++; continue; }
-        const adjacent = j > first && j === previousEnd + 1;
-        const expansion = j === first && previousEnd >= 0 && z.expandsFrom != null &&
-          last(result)?.sources[0] === z.expandsFrom;
-        const joins = adjacent || expansion;
-        // 两个中枢之间的连接走势归后组，保证上层三个走势连续，不能跳过中间的笔。
-        const from = joins ? previousEnd + 1 : j;
-        const u = makeLine(result.length + 1, units[from].start, c.end,
-          Math.max(a.confirmedAt, b.confirmedAt, c.confirmedAt, expansion ? z.expansionAt : -1));
-        for (let k = from; k <= j + 2; k++) {
+        const at = j === first ? z.confirmedAt : z.extensionAt[c.number - z.formingUnits[2] - 1];
+        const u = makeLine(result.length + 1, a.start, c.end, at);
+        if (at === null) u.pendingReason = '下级突破待回试确认，暂不升级';
+        for (let k = j; k <= j + 2; k++) {
           u.high = Math.max(u.high, units[k].high);
           u.low = Math.min(u.low, units[k].low);
         }
-        u.firstPen = units[from].firstPen;
+        u.firstPen = a.firstPen;
         u.lastPen = c.lastPen;
         u.sources = [z.number];
-        u.joins = joins;
+        u.joins = j > first && j === previousEnd + 1;
         result.push(u);
         previousEnd = j + 2;
         j += 3;
       }
+      if (expansion) bridgeExpansion(result, start, units, from, z);
     }
     return result;
   }
 
   function findCenters(segments, pens, levels) {
-    let units = segments;
+    let units = segments, lower;
     const result = [];
-    for (let level = 1; units.length >= 3; level++) {
+    // 两个同向的已完成下级走势已可做指标比较，不必等到第三组才补出早先信号。
+    for (let level = 1; units.length >= 2; level++) {
       const centers = scanCenters(units, pens, level);
+      if (lower) for (const z of centers) {
+        if (!z.confirmed) continue;
+        // 核心的三个形成来源保持不变。跨枢的连接组也可能在上级枢形成后才正式并入。
+        const sources = new Set(z.sources);
+        for (const [i,n] of z.extensions.entries()) {
+          if (z.extensionAt[i] == null) continue;
+          for (const source of units[n-1].sources) sources.add(source);
+        }
+        for (const n of sources) {
+          const source = lower[n-1];
+          if (sources.has(source.expandsFrom)) source.expansionPending = false;
+        }
+      }
       if (levels) levels.push({ units, centers });
       result.push(...centers);
       // 一个下级构件最多使用一次，因此每轮长度至多是上一轮的三分之一。
       units = higherUnits(units, centers);
+      lower = centers;
     }
     return result;
   }
@@ -488,18 +573,19 @@
     return a > 0 && b > a && c > b && (b - a) - (c - b) > Number.EPSILON * 4 * c;
   }
 
-  function classifySignal(unit, current, reference, owner, exit, centers) {
-    if (unit === 'pen') return '指标比较';
+  // 结构类型和所需证据一起确定。后续单方入枢不改变一直可比的指标信号。
+  const indicatorsOnly = {structure:'指标比较', structureAt:-1};
+  function classifySignal(current, reference, owner, exit, centers, joined) {
     if (owner[current.number] && owner[current.number] === owner[reference.number]) {
-      return '盘整背驰';
+      return {structure:'盘整背驰', structureAt:Math.max(joined[current.number],joined[reference.number])};
     }
     const z = exit[current.number];
-    if (!z || z.entry !== reference.number) return '指标比较';
+    if (!z || z.entry !== reference.number) return indicatorsOnly;
     const prev = centers[z.number - 2];
     const trend = prev && (current.dir > 0
       ? z.outerLow > prev.outerHigh && current.end.p > z.outerHigh
       : z.outerHigh < prev.outerLow && current.end.p < z.outerLow);
-    return trend && z.retest ? '趋势背驰' : '盘整背驰';
+    return {structure:trend && z.retest ? '趋势背驰' : '盘整背驰', structureAt:z.exitAt};
   }
 
   // 证据时间使用原始柱下标。合成周期内的手画框还可携带更精确的实际分钟。
@@ -554,24 +640,27 @@
           }
         }
       } else {
-        if (z.exit) {
-          exit[z.exit] = z;
-          joined[z.exit] = units[z.exit-1].confirmedAt;
-          departed[z.exit] = z.exitAt;
-        }
+        // 暂列延伸只影响笔。段在回试前后均属外部，不补记一段临时入枢时间。
+        // 进入、离开比较依赖的回试时刻由 classifySignal 计入。
+        if (z.exit && z.exit !== z.formingUnits[2]) exit[z.exit] = z;
         for (const n of z.formingUnits) { owner[n] = z; joined[n] = z.confirmedAt; }
-        for (const n of z.extensions) { owner[n] = z; joined[n] = units[n-1].confirmedAt; }
+        for (const [i,n] of z.extensions.entries()) {
+          // 待回试的段可以暂作笔参照，但不能据此确认结构背驰。
+          if (z.extensionAt?.[i] === null) continue;
+          owner[n] = z;
+          joined[n] = z.extensionAt?.[i] ?? units[n-1].confirmedAt;
+        }
       }
     }
     for (const current of units) {
       // 手动标注可以在整条线完成分析后变化。重新比较时不能越过两个连续区间之间的断点。
-      if (unit === 'pen' && previous && previous.end.i !== current.start.i) {
+      if (previous && (previous.end.i !== current.start.i || current.joins === false)) {
         all = {};
         outside = {};
         skipped = {};
       }
       previous = current;
-      const d = current.dir, n = current.number, inside = owner[n];
+      const d = current.dir, n = current.number;
       // 旧调用只传笔号集合，表示该标注从分析起点就可用。
       const manual = manualPens?.get ? manualPens.get(n) : manualPens?.has(n) ? initial : null;
       const periods = membership(joined[n],departed[n],manual);
@@ -600,13 +689,14 @@
       } else if (smaller || weaker) {
         kind = smaller ? (weaker ? 'double' : 'area') : 'dif';
       } else continue;
-      const structure = classifySignal(unit, current, reference, owner, exit, centers);
+      const {structure, structureAt} = unit === 'pen' ? indicatorsOnly
+        : classifySignal(current, reference, owner, exit, centers, joined);
       const reason = kind === 'estimate' ? '连续同向柱增幅放缓，以累计面积的两倍预估'
         : kind === 'double' ? '同向柱面积缩小且终点 DIF 走弱'
           : kind === 'area' ? '同向柱面积缩小' : '终点 DIF 走弱';
       let at = current.confirmedAt, confirmedTime;
       if (at !== null) {
-        at = Math.max(at,reference.confirmedAt,inside?.confirmedAt ?? -1,exit[n]?.exitAt ?? -1);
+        at = Math.max(at,reference.confirmedAt,structureAt);
         // 跳过多笔时每一笔都必须已入枢，且参照与当前都已经在枢外。
         const since = nearest === choice ? nearestSince(choice.periods,periods)
           : latest(excluded,latest(last(choice.periods)?.stop || initial,last(periods)?.stop || initial));
@@ -632,8 +722,8 @@
     const turns = macdTurns(bars, merged, start, closed);
     const comparisons = [];
     const signals = divergences(pens, 'pen', centers, bars, 1, comparisons);
-    for (const { units, centers: zones } of levels) {
-      if (zones.length) signals.push(...divergences(units, 'segment', zones, bars, zones[0].level));
+    for (const [i, { units, centers: zones }] of levels.entries()) {
+      signals.push(...divergences(units, 'segment', zones, bars, i+1));
     }
     return { knownAt, levels, structures: { merged, fractals, pens, segments, centers, overlaps, turns, signals, comparisons } };
   }
@@ -657,10 +747,11 @@
         z.number += prior.centers;
         if (z.expandsFrom) z.expandsFrom += prior.centers;
         if (z.sources) z.sources = z.sources.map(n => n + (counts[level - 1]?.centers || 0));
-        for (const key of ['entry', 'exit', 'retest']) if (z[key]) z[key] += prior.units;
+        for (const key of ['entry', 'exit', 'breakout', 'retest']) if (z[key]) z[key] += prior.units;
         z.formingUnits = z.formingUnits.map(n => n + prior.units);
         z.extensions = z.extensions.map(n => n + prior.units);
         for (const p of z.penRelations) p.number += penOffset;
+        for (const p of z.retestRelations || []) p.number += penOffset;
       }
       for (const u of units) {
         u.number += prior.units;
@@ -746,5 +837,5 @@
     return (bars, options = {}) => calculate(bars, options, cache);
   }
 
-  return { analyze, createAnalyzer, findSegments, findCenters, divergences };
+  return { VERSION, analyze, createAnalyzer, findSegments, findCenters, divergences };
 });

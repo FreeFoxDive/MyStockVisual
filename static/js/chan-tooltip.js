@@ -14,6 +14,32 @@
   const {formatArea}=typeof module!=='undefined'?require('./macd-ellipses.js'):root.MacdEllipses;
   const pct=(v,digits)=>Number.isFinite(v)?(v<0?'−':v>0?'+':'')+(Math.abs(v)*100).toFixed(digits)+'%':'';
 
+  // 面板和回放共用阈值解释。回试触边不算离开，候选的极值不能提前给出结论。
+  function centerEvidence(z,stamp) {
+    const notes=[];
+    const when=i=>Number.isInteger(i)?' · '+stamp(i):'';
+    if (z.breakout!=null) {
+      const up=z.breakoutDir===1, side=up?'上沿':'下沿', edge=up?z.high:z.low;
+      const price=up?'低点':'高点', type=z.level===1?'段':'走势';
+      const third=z.breakout===z.formingUnits[2]?(z.exit!=null?'（第三构件兼离开段）':'（第三构件）'):'';
+      // 原价判断严格越界。显示舍入会把差异抹平时，保留这组读数的原始精度。
+      const exact=[z.breakoutPrice,z.retestPrice].some(p=>p!==edge && fmt(p)===fmt(edge));
+      const value=p=>exact && Number.isFinite(p)?String(p):fmt(p);
+      notes.push((up?'向上':'向下')+'突破 · '+type+z.breakout+third+' · 终点 '+value(z.breakoutPrice)+when(z.breakoutAt));
+      notes.push('有效离开需回试'+price+(up?'高于':'低于')+side+' '+value(edge));
+      if (z.retest!=null) {
+        const p=z.retestPrice;
+        const relation=!Number.isFinite(p)?'':(p>edge?' > ':p<edge?' < ':' = ')+side+' '+value(edge);
+        const verdict=z.retestAt==null?'待确认':z.exit!=null?'有效离开':'回到中枢';
+        notes.push('回试'+type+z.retest+' · '+price+' '+value(p)+relation+' · '+verdict+when(z.retestAt));
+      }
+    }
+    if (z.pendingReason && z.breakout==null) notes.push(z.pendingReason);
+    if (z.expandsFrom!=null) notes.push('与同级第 '+z.expandsFrom+' 枢外围相交'+when(z.expansionAt)+
+      (z.expansionPending?' · 待下级走势成组':''));
+    return notes;
+  }
+
   // 面板和两种悬停共用最终参照。只传下标给当前视图的时间投影，盲练不拼原日期。
   function penRows(v,m,stamp,detailed=false) {
     const e=evidence.compare(v,m);
@@ -118,7 +144,7 @@
         const change=delta==null?'':'  Δ '+(delta>0?'+':'')+macd(delta);
         row('终点 DIF',pair(m.referenceDif,m.dif)+change);
       }
-      if (!sameTime && s?.confirmed && Number.isInteger(s.confirmedAt)) row('信号确认于',confirmation(s));
+      if (!sameTime && s?.confirmed && Number.isInteger(s.confirmedAt)) row('信号确认于',confirmation(s),'signal-time');
     };
     const penTitle=p=>{
       const note=r.comparisons?.[p.number-1]?.pivotNote;
@@ -140,14 +166,28 @@
       if (s.unit==='pen') row(penTitle(s.current),'','pen');
       compare(s,s);
     }
-    if (sameTime) row('以上信号均确认于',confirmation(confirmed[0]));
-    if (show.centers) for (const z of r.centers) {
+    if (sameTime) row('以上信号均确认于',confirmation(confirmed[0]),'signal-time');
+    function center(z,other=false) {
       const style=ChanLines.boxStyle(v,z);
-      if (style.hidden) continue;
-      const roles=z.penRelations.filter(m=>pens.some(p=>p.number===m.number));
-      if (!spans(z.from,z.to) && !roles.length) continue;
-      row(ChanOverlay.levelName(z.level)+' '+z.number+' · '+(z.confirmed?'已确认':'候选'),fmt(z.low)+' – '+fmt(z.high),'center',style.color);
-      if (roles.length) row(roles.map(m=>'笔'+m.number+' '+m.role+' · '+m.relation).join(' / '));
+      if (style.hidden) return;
+      // 对照框只比较结构，不用当前规则的笔号去解释另一套分笔。
+      const matches=m=>pens.some(p=>p.number===m.number);
+      const roles=other?[]:z.penRelations.filter(matches);
+      const retests=other?[]:z.retestRelations?.filter(matches) || [];
+      if (!spans(z.from,z.to) && !roles.length && !retests.length) return;
+      const prefix=other?'对照'+(v.diff.centers.rule==='old'?'老笔':'新笔')+' · ':'';
+      const state=ChanOverlay.centerState(z);
+      const title=prefix+ChanOverlay.levelName(z.level)+' '+z.number+' · '+(z.confirmed?'已确认':'候选');
+      const extra=z.confirmed && state!=='已确认'?' · '+state:'';
+      row(title+extra,fmt(z.low)+' – '+fmt(z.high),'center',other?'#c856a5':style.color);
+      if (z.confirmed) row('中枢确认',stamp(z.confirmedAt),'center-time');
+      if (roles.length) row(roles.map(m=>'笔'+m.number+' '+m.role+' · '+m.relation).join(' / '),'','center-role');
+      if (retests.length) row(retests.map(m=>'笔'+m.number+' 回试段 · '+m.relation).join(' / '),'','center-role');
+      for (const text of centerEvidence(z,stamp)) row(text,'','center-evidence');
+    }
+    if (show.centers) {
+      for (const z of r.centers) center(z);
+      for (const z of v.diff?.centers?.there || []) center(z,true);
     }
     if (show.overlaps) for (const z of r.overlaps) {
       if (!spans(z.from,z.to)) continue;
@@ -167,6 +207,7 @@
   }
 
   function format(views,idx,{plain=false,blind=false,focus,maxLines=Infinity}={}) {
+    if (plain && maxLines<1) return '';
     const blocks=[];
     let count=0;
     for (const v of views) {
@@ -190,15 +231,29 @@
           (r.value?'<b>'+esc(r.value)+'</b>':'')+'</div>').join('')+'</div>');
     }
     if (!plain) return blocks.join('');
-    // 复盘画布提示不能滚动。高度不足时先收起其它笔的四项明细，保留对比结论。
+    // 复盘画布不能滚动。先保留选中的折线、结构结论和时间，再用剩余行显示力度明细。
     let lines=blocks.flat();
-    const first=lines.length>maxLines && lines.find(r=>r.pen)?.pen;
-    if (first) {
-      const concise=lines.filter(r=>!r.pen || r.pen===first);
-      lines=concise.slice(0,Math.max(0,maxLines-1));
-      lines.push({title:concise.length>lines.length?'… 更多内容已折叠':'… 其他笔明细已折叠'});
+    if (lines.length>maxLines) {
+      const first=lines.find(r=>r.pen)?.pen;
+      const priority=new Set(['center-role','signal','signal-time','pen','segment']);
+      const limit=Math.max(1,maxLines-1);
+      lines=[];
+      for (const block of blocks) {
+        const left=limit-lines.length;
+        if (left<2 && lines.length) break;
+        const concise=block.filter(r=>!r.pen || r.pen===first);
+        if (concise.length<=left) {lines.push(...concise);continue;}
+        // 先挑行再按原顺序输出，避免一条线上的读数被接到另一条线的标题下。
+        const keep=new Set([block[0]]);
+        for (const test of [r=>r.kind==='center' || r.kind==='center-time',
+          r=>priority.has(r.kind),r=>!r.pen,()=>true])
+          for (const r of concise) if (keep.size<left && test(r)) keep.add(r);
+        lines.push(...concise.filter(r=>keep.has(r)));
+        break;
+      }
+      if (maxLines>1) lines.push({title:'… 更多内容已折叠'});
     }
     return lines.map(r=>[r.title,r.value].filter(Boolean).join('  ')).join('\n');
   }
-  root.ChanTooltip={format,penRows};
+  root.ChanTooltip={format,penRows,centerEvidence};
 })(globalThis);

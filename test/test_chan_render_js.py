@@ -31,3 +31,18 @@ class ChanRenderTest(unittest.TestCase):
 
     def test_custom_and_hidden_center_overlap(self):
         self.check("boxes")
+
+    def test_center_retest_timing_boundaries_and_pending_upgrade(self):
+        self.check("centerEvidence")
+
+    def test_center_rule_comparison_visibility_and_hit_isolation(self):
+        self.check("centerDiff")
+
+    def test_selected_center_keeps_coincident_comparison_outline_visible(self):
+        self.check("selectedCenterDiff")
+
+    def test_comparison_only_levels_can_be_toggled(self):
+        self.check("alternateOnlyLevels")
+
+    def test_compact_replay_keeps_center_confirmation(self):
+        self.check("compactCenters")

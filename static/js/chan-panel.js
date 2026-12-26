@@ -108,18 +108,22 @@
         '中间笔 '+time(m.from)+' 至 '+time(m.to),'只标记三笔重叠，不参与中枢升级或背驰判断');
     } else if (kind==='center') {
       const unit=m.level===1?'线段':'下级走势';
-      lines.push(time(m.from)+' 至 '+time(m.to), '核心 '+band(m)+'　外围 '+fmt(m.outerLow)+' – '+fmt(m.outerHigh),
+      lines.push(ChanOverlay.centerState(m)+' · '+time(m.from)+' 至 '+time(m.to),
+        '核心 ZD–ZG '+band(m)+'　外围 DD–GG '+fmt(m.outerLow)+' – '+fmt(m.outerHigh),
         (m.entry?'进入 '+m.entry:'无独立进入')+'　构成'+unit+' '+m.formingUnits.join('、'),
-        '延伸 '+(m.extensions.join('、')||'无')+'　离开 '+(m.exit??'未确定'));
-      if (m.retest) lines.push('回试 '+m.retest+'　离开确认于 '+time(m.exitAt));
-      if (m.expandsFrom) lines.push('与同级第 '+m.expandsFrom+' 枢扩张于 '+time(m.expansionAt));
+        '延伸 '+(m.extensions.map((n,i)=>n+(m.extensionAt?.[i]===null?'（暂列）':'')).join('、')||'无')+
+        '　离开 '+(m.exit??'未确定'),...ChanTooltip.centerEvidence(m,time));
+      if (m.exit!=null) lines.push('离开确认于 '+time(m.exitAt));
+      if (m.extensionAt?.length) extra+='<details><summary>逐次延伸确认时间</summary><div class="ch-list">'+
+        m.extensions.map((n,i)=>note(unit+' '+n+' · '+time(m.extensionAt[i]))).join('')+'</div></details>';
       if (m.sources) {
         lines.push('来源 '+ChanOverlay.levelName(m.level-1)+' '+m.sources.join('、'));
         m.basis.forEach((b,i)=>lines.push('走势 '+m.formingUnits[i]+'　'+time(b.from)+' 至 '+time(b.to),
           '　　　　'+band(b)));
       }
-      extra='<details><summary>逐笔归属与价格关系</summary><div class="ch-list">'+
-        m.penRelations.map(p=>note('笔 '+p.number+'　'+p.role+' · '+p.relation)).join('')+'</div></details>';
+      extra+='<details><summary>逐笔归属与价格关系</summary><div class="ch-list">'+
+        m.penRelations.map(p=>note('笔 '+p.number+'　'+p.role+' · '+p.relation)).join('')+
+        (m.retestRelations || []).map(p=>note('笔 '+p.number+'　回试段 · '+p.relation)).join('')+'</div></details>';
     } else if (kind==='signal') {
       const name=m.unit==='pen'?'笔':m.level===1?'段':'走势';
       lines.push(m.structure==='指标比较'?'仅指标比较，尚无结构背驰依据':m.structure+' · '+ChanOverlay.levelName(m.level),
@@ -168,8 +172,9 @@
     }
     if (reading?.pivotNote) lines.push(reading.pivotNote+' · '+
       (reading.reference?'参照笔 '+reading.reference.number:'无可用同向参照'));
-    if (m.reason) lines.push(m.reason);
-    if (kind!=='merged') lines.push(m.confirmed?'确认于 '+(m.confirmedTime || time(m.confirmedAt)):'尚未确认');
+    if (m.reason && m.reason!==m.pendingReason) lines.push(m.reason);
+    if (kind!=='merged') lines.push(m.confirmed?(kind==='center'?'中枢确认于 ':'确认于 ')+
+      (m.confirmedTime || time(m.confirmedAt)):'尚未确认');
     return '<strong>'+esc(itemTitle(kind,m))+'</strong>'+
       (kind==='center'||kind==='overlap'?boxControls(v,m):'')+lines.map(note).join('')+extra+
       (['signal','segment','pen'].includes(kind)?signalLinks(v,kind,m):'');
@@ -180,6 +185,7 @@
     const value=ChanLines.styleValue;
     const pinned=line.overrides || {};
     const levels=new Set(v.result.centers.map(z=>z.level));
+    for (const z of v.diff?.centers?.there || []) levels.add(z.level);
     // 该图尚未形成某个级别时，已有偏好仍可以撤回。
     for (const key of Object.keys({...preferences,...pinned}))
       if (key.startsWith('level-')) levels.add(Number(key.slice(6)));
@@ -244,9 +250,24 @@
         if (!r.pens.length) html+=note('等待满足间距和极值条件的有效分型');
         html+='<div><span class="ch-key" style="background:'+line.color+'"></span>笔　<span class="ch-key" style="background:#da8627"></span>线段　○ 候选　● 确认</div>';
         if (v.diff) {
-          const {pens,segments}=v.diff;
+          const {pens,segments,centers}=v.diff;
           html+=note('原色为当前规则，粉色虚线为另一规则。仅当前 / 仅另一规则')+
             note('笔 '+pens.here.length+' / '+pens.there.length+'　段 '+segments.here.length+' / '+segments.there.length);
+          if (centers && line.show.centers) {
+            const visible=z=>!ChanLines.boxStyle(v,z).hidden;
+            const here=centers.here.filter(visible), there=centers.there.filter(visible);
+            const describeBox=(rule,z)=>note((rule==='old'?'老笔':'新笔')+' · '+itemTitle('center',z)+
+              ' · '+ChanOverlay.centerState(z)+'　'+fmt(z.low)+' – '+fmt(z.high))+
+              note('外围 '+fmt(z.outerLow)+' – '+fmt(z.outerHigh)+'　构成 '+z.formingUnits.join('、'))+
+              note(barTime(v.bars[z.from])+' 至 '+barTime(v.bars[z.to])+
+                (z.confirmed?' · 确认 '+barTime(v.bars[z.confirmedAt]):''))+
+              (z.extensionAt || []).map((at,i)=>note('延伸 '+z.extensions[i]+' · '+(at==null?'暂列':barTime(v.bars[at])))).join('')+
+              ChanTooltip.centerEvidence(z,i=>barTime(v.bars[i])).map(note).join('');
+            html+=note('可见中枢（含判定变化） '+here.length+' / '+there.length);
+            if (here.length || there.length) html+='<details><summary>中枢差异依据</summary><div class="ch-list">'+
+              here.map(z=>describeBox(line.rule,z)).join('')+there.map(z=>describeBox(centers.rule,z)).join('')+
+              '</div></details>';
+          }
         }
         html+='</section>';
         const groups=line.show.signals?items(r):{...items(r),signal:[]};

@@ -310,8 +310,8 @@ function compact() {
   first.line.show.signals=false;
   const original=ChanTooltip.format([first],21,{plain:true});
   assert.ok(original.includes('笔 5'));
-  assert.equal(ChanTooltip.format([first],21,{plain:true,maxLines:1}),original,
-    '没有笔力度明细时不改变原有提示');
+  const brief=ChanTooltip.format([first],21,{plain:true,blind:true,maxLines:1});
+  assert.match(brief,/^缠论 #1 · 新笔$/,'关闭力度明细时也必须遵守复盘提示高度');
 }
 
 module.exports=key=>({pivots,replay,frozen,corrections,display,boundaries,absent,preserve,precision,compact})[key]();

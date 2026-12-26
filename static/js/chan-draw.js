@@ -731,7 +731,9 @@
         info('起点不能晚于冻结时间');return false;
       }
       const join=ChanLines.indexOf(STATE.klineData.klines,frozen[0].date,period);
-      bars=from>=0&&join>from?STATE.klineData.klines.slice(0,join).concat(frozen):frozen;
+      // 新起点也可能恰好落在旧快照最左侧的两根预热柱。只补缺少的前驱，不覆盖冻结行情。
+      const begin=Math.max(0,from-startLookback);
+      bars=from>=0 && join>begin ? STATE.klineData.klines.slice(begin,join).concat(frozen) : frozen;
       forming=line.snapshot.forming;
     }
     const changed=bars && ChanLines.view({...line,start},bars,period,forming,false,STATE.klineData);
@@ -1004,6 +1006,7 @@
   }
   function capture() {
     if (!ready() || !visible()) return [];
+    const slot=t=>ChanLines.slot(t,STATE.period);
     return store.lines.filter(l=>l.adjust===adjust()&&!l.hidden).map(l=>{
       const config=ChanLines.settings(ChanLines.effective(l,profile.preferences));
       if (STATE.draw.polyNumbers===false) config.show.numbers=false;
@@ -1022,6 +1025,16 @@
         config.until=l.snapshot?.rows?.at(-1)?.[0];
         const gaps=ChanLines.frozenGaps(l.snapshot,v);
         if (gaps.length) config.frozenGaps=gaps;
+        // 选区和预读边界尚未确定，先交给截取工具，按最终写入稿件的行情做差分。
+        if (config.until) {
+          const {rows,partialCount=0}=l.snapshot;
+          const joins=ChanLines.frozenJoins(l.snapshot,STATE.period,v);
+          if (joins) config.frozenJoins=joins;
+          const origin=slot(config.start);
+          config.frozenPrefix=rows.slice(0,2).map(r=>r[0]).filter(t=>slot(t)<origin);
+          if (rows.length>partialCount) config.frozenOverrides=rows.slice(0,rows.length-partialCount)
+            .map(([date,high,low,hist,dif])=>[date,high,low,hist??null,dif??null]);
+        }
         // 未完成柱在盘中可能改价、换标或补齐指标。各周期都用冻结时的输入，
         // through 只描述分钟柱的实际进度，不能用它判断是否需要保留行情。
         if (l.snapshot?.partialCount>0) {

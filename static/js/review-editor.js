@@ -53,6 +53,9 @@
     if (o.period && o.period !== ctx.period) return false;
     if (o.practice ? o.practice !== ctx.practice : ctx.blind) return false;
     if (o.progress != null && o.progress > ctx.progress) return false;
+    // 预判框和原生柱的标签相同，框的实际取证时刻仍可能晚于当前进度。
+    if (o.pivotThrough && ctx.lastBar?.partial && o.points.some(p=>p.time===ctx.lastBar.time) &&
+        (!ctx.lastBar.through || o.pivotThrough>ctx.lastBar.through)) return false;
     if (isMacd(o)) {
       if (!lastTime || ctx.image || !ctx.macd || ctx.adjust!==o.adjust) return false;
       const slot=t=>D.periodBucket(t,ctx.period) ?? t;
